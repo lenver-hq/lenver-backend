@@ -713,7 +713,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         if (statement === 'COMMIT') phases.push('commit-start');
         try {
           const result = await execute(sql, values);
-          if (statement.startsWith('UPDATE auth_identities')) {
+          if (statement.startsWith('UPDATE public.auth_identities')) {
             phases.push('update-completed');
             transactionState = (
               await pool.query<{ state: string }>(
@@ -950,7 +950,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       const insertIndex = querySpies[loserIndex].mock.calls.findIndex(
         ([sql]) =>
           typeof sql === 'string' &&
-          sql.trim().startsWith('INSERT INTO auth_identities'),
+          sql.trim().startsWith('INSERT INTO public.auth_identities'),
       );
       expect(insertIndex).toBeGreaterThanOrEqual(0);
       await expect(
@@ -1302,7 +1302,7 @@ async function waitForAdvisoryWait(
 }
 
 async function waitForBlockedUserInsert(pool: Pool): Promise<void> {
-  return waitForBlockedQuery(pool, 'INSERT INTO users');
+  return waitForBlockedQuery(pool, 'INSERT INTO public.users');
 }
 
 async function waitForBlockedQuery(

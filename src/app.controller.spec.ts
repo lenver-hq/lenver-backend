@@ -22,9 +22,9 @@ describe('AppController', () => {
   });
 
   it('reports ready only for the compatible database schema', async () => {
-    const queryWithTimeout = jest
-      .fn()
-      .mockResolvedValue({ rows: [{ version: '20261127_v1_method_receipts' }] });
+    const queryWithTimeout = jest.fn().mockResolvedValue({
+      rows: [{ version: '20261128_v1_qualified_relations' }],
+    });
     const database = { queryWithTimeout } as unknown as DatabaseService;
     const controller = new AppController(database);
 
@@ -32,14 +32,14 @@ describe('AppController', () => {
       status: 'ready',
     });
     expect(queryWithTimeout).toHaveBeenCalledWith(
-      'SELECT version FROM lenver_schema_version WHERE singleton = true',
+      'SELECT version FROM public.lenver_schema_version WHERE singleton = true',
       1_500,
     );
   });
 
   it.each([
     { rows: [] },
-    { rows: [{ version: 'older' }] },
+    { rows: [{ version: '20261127_v1_method_receipts' }] },
     new Error('database details must not escape'),
   ])(
     'returns a generic unavailable response for incompatible readiness',

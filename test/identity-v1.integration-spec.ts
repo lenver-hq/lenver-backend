@@ -516,7 +516,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const result = await pool.query<{ waiting: string }>(
         `SELECT count(*)::text AS waiting FROM pg_stat_activity
          WHERE datname = current_database() AND wait_event_type = 'Lock'
-           AND query LIKE 'SELECT id FROM users WHERE id = %FOR UPDATE'`,
+           AND query LIKE 'SELECT id FROM public.users WHERE id = %FOR UPDATE'`,
       );
       if (Number(result.rows[0].waiting) >= expected) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -530,7 +530,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const result = await pool.query<{ waiting: boolean }>(
         `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname = current_database()
            AND wait_event = 'advisory' AND query ILIKE $1) AS waiting`,
-        [`%INSERT INTO ${table}%`],
+        [`%INSERT INTO public.${table}%`],
       );
       if (result.rows[0].waiting) return;
       await new Promise((resolve) => setTimeout(resolve, 10));

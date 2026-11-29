@@ -496,7 +496,7 @@ async function waitForBlockedAuthOperations(
           AND wait_event_type = 'Lock'
           AND (
             query LIKE '%refresh_sessions%'
-            OR query LIKE '%FROM users WHERE id = %FOR UPDATE%'
+            OR query LIKE '%FROM public.users WHERE id = %FOR UPDATE%'
           )
       `,
     );

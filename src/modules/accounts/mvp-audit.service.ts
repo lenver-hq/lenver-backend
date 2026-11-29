@@ -37,59 +37,59 @@ const isI5Action = (action: MvpAuditInput['action']) =>
 const movementPreviewSql = `
   WITH current AS (
     SELECT t.*, a.revision, a.coverage_start, a.base_minor, a.base_suspended,
-      COALESCE($4::integer, t.amount_minor) AS next_amount,
-      CASE WHEN $5::boolean THEN $6::text ELSE t.description END AS next_description,
-      COALESCE($7::timestamptz, t.occurred_at) AS next_time,
+      COALESCE($4::pg_catalog.int4, t.amount_minor) AS next_amount,
+      CASE WHEN $5::pg_catalog.bool THEN $6::pg_catalog.text ELSE t.description END AS next_description,
+      COALESCE($7::pg_catalog.timestamptz, t.occurred_at) AS next_time,
       CASE WHEN $7 IS NULL THEN t.latest_occurrence_at END AS next_last
-    FROM mvp_accounts a JOIN mvp_effective_movements t ON (t.user_id, t.account_id) = (a.user_id, a.account_id)
+    FROM public.mvp_accounts a JOIN public.mvp_effective_movements t ON (t.user_id, t.account_id) = (a.user_id, a.account_id)
     WHERE a.user_id = $1 AND a.account_id = $2 AND t.id = $3
   ), impacts AS (
     SELECT t.*,
-      CASE WHEN NOT t.base_suspended THEN mvp_balance_at(t.user_id, t.account_id, t.base_minor, t.coverage_start, statement_timestamp()) END AS balance,
-      mvp_movement_effect(t.type, t.next_amount, t.next_time, t.next_last, t.coverage_start, statement_timestamp(), $8::boolean)
-      - mvp_movement_effect(t.type, t.amount_minor, t.occurred_at, t.latest_occurrence_at,
+      CASE WHEN NOT t.base_suspended THEN public.mvp_balance_at(t.user_id, t.account_id, t.base_minor, t.coverage_start, statement_timestamp()) END AS balance,
+      public.mvp_movement_effect(t.type, t.next_amount, t.next_time, t.next_last, t.coverage_start, statement_timestamp(), $8::pg_catalog.bool)
+      - public.mvp_movement_effect(t.type, t.amount_minor, t.occurred_at, t.latest_occurrence_at,
           t.coverage_start, statement_timestamp(), t.invalidated) AS delta
     FROM current t
   )
-  SELECT t.revision::text, t.invalidated AS blocked, t.base_suspended AND NOT $9 AS suspended,
+  SELECT t.revision::pg_catalog.text, t.invalidated AS blocked, t.base_suspended AND NOT $9 AS suspended,
     CASE WHEN $9 THEN t.latest_occurrence_at IS NOT NULL AND t.next_time BETWEEN t.occurred_at AND t.latest_occurrence_at
       ELSE $8 OR $7 IS NULL OR t.next_time BETWEEN t.coverage_start AND statement_timestamp() END AS covered,
     ($8 OR ROW(t.next_amount, t.next_description, t.next_time, t.next_last)
       IS DISTINCT FROM ROW(t.amount_minor, t.description, t.occurred_at, t.latest_occurrence_at)) AS changed,
-    t.balance::text AS "balanceMinor", (t.balance + t.delta)::text AS "projectedBalanceMinor",
+    t.balance::pg_catalog.text AS "balanceMinor", (t.balance + t.delta)::pg_catalog.text AS "projectedBalanceMinor",
     COALESCE((
       SELECT jsonb_agg(jsonb_build_object('id', c.id, 'referenceAt', ${timestamp('c.reference_at')},
-        'originalDifferenceMinor', c.original_difference_minor::text, 'beforeMinor', d.before::text,
-        'afterMinor', (d.before + d.delta)::text) ORDER BY c.reference_at DESC, c.id)
-      FROM mvp_balance_checks c
+        'originalDifferenceMinor', c.original_difference_minor::pg_catalog.text, 'beforeMinor', d.before::pg_catalog.text,
+        'afterMinor', (d.before + d.delta)::pg_catalog.text) ORDER BY c.reference_at DESC, c.id)
+      FROM public.mvp_balance_checks c
       CROSS JOIN LATERAL (
-        SELECT CASE WHEN NOT t.base_suspended THEN mvp_balance_at(t.user_id, t.account_id, t.base_minor, t.coverage_start, c.reference_at)
+        SELECT CASE WHEN NOT t.base_suspended THEN public.mvp_balance_at(t.user_id, t.account_id, t.base_minor, t.coverage_start, c.reference_at)
           - c.observed_minor END AS before,
-          mvp_movement_effect(t.type, t.next_amount, t.next_time, t.next_last, t.coverage_start, c.reference_at, $8)
-          - mvp_movement_effect(t.type, t.amount_minor, t.occurred_at, t.latest_occurrence_at,
+          public.mvp_movement_effect(t.type, t.next_amount, t.next_time, t.next_last, t.coverage_start, c.reference_at, $8)
+          - public.mvp_movement_effect(t.type, t.amount_minor, t.occurred_at, t.latest_occurrence_at,
               t.coverage_start, c.reference_at, t.invalidated) AS delta
       ) d
       WHERE (c.user_id, c.account_id) = (t.user_id, t.account_id) AND d.delta <> 0
-    ), '[]'::jsonb) AS checks
+    ), '[]'::pg_catalog.jsonb) AS checks
   FROM impacts t
 `;
 
 const replacementPreviewSql = `
-  SELECT a.revision::text, a.base_suspended AS suspended,
-    EXISTS (SELECT 1 FROM mvp_check_replacements x WHERE x.original_id = c.id) AS blocked,
-    $4::timestamptz BETWEEN a.coverage_start AND statement_timestamp() AS covered,
-    ($4 <> c.reference_at OR $5::bigint <> c.observed_minor) AS changed,
-    mvp_cut_needs_occurrence_time(a.user_id, a.account_id, $4) AS ambiguous,
-    b.current::text AS "balanceMinor", b.current::text AS "projectedBalanceMinor",
-    jsonb_build_array(jsonb_build_object('id', c.id, 'referenceAt', ${timestamp('$4::timestamptz')},
-      'originalDifferenceMinor', c.original_difference_minor::text,
-      'beforeMinor', (b.previous - c.observed_minor)::text, 'afterMinor', (b.proposed - $5::bigint)::text)) AS checks
-  FROM mvp_accounts a
-  JOIN mvp_balance_checks c ON (c.user_id, c.account_id) = (a.user_id, a.account_id) AND c.id = $3
+  SELECT a.revision::pg_catalog.text, a.base_suspended AS suspended,
+    EXISTS (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id) AS blocked,
+    $4::pg_catalog.timestamptz BETWEEN a.coverage_start AND statement_timestamp() AS covered,
+    ($4 <> c.reference_at OR $5::pg_catalog.int8 <> c.observed_minor) AS changed,
+    public.mvp_cut_needs_occurrence_time(a.user_id, a.account_id, $4) AS ambiguous,
+    b.current::pg_catalog.text AS "balanceMinor", b.current::pg_catalog.text AS "projectedBalanceMinor",
+    jsonb_build_array(jsonb_build_object('id', c.id, 'referenceAt', ${timestamp('$4::pg_catalog.timestamptz')},
+      'originalDifferenceMinor', c.original_difference_minor::pg_catalog.text,
+      'beforeMinor', (b.previous - c.observed_minor)::pg_catalog.text, 'afterMinor', (b.proposed - $5::pg_catalog.int8)::pg_catalog.text)) AS checks
+  FROM public.mvp_accounts a
+  JOIN public.mvp_balance_checks c ON (c.user_id, c.account_id) = (a.user_id, a.account_id) AND c.id = $3
   CROSS JOIN LATERAL (
-    SELECT mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, statement_timestamp()) AS current,
-      mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, c.reference_at) AS previous,
-      mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, $4) AS proposed
+    SELECT public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, statement_timestamp()) AS current,
+      public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, c.reference_at) AS previous,
+      public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, $4) AS proposed
   ) b
   WHERE a.user_id = $1 AND a.account_id = $2
 `;
@@ -178,7 +178,7 @@ export class MvpAuditService {
 
   async baseVersions(userId: string, accountId: string) {
     const { rows } = await this.db.query(
-      `SELECT ${baseVersionFields} FROM mvp_base_versions
+      `SELECT ${baseVersionFields} FROM public.mvp_base_versions
        WHERE user_id = $1 AND account_id = $2 ORDER BY mvp_base_versions.revision DESC`,
       [userId, accountId],
     );
@@ -191,18 +191,18 @@ export class MvpAuditService {
     const { rows } = await this.db.query(
       `WITH versions AS (
          SELECT t.id, 'original' AS action, t.user_id AS "authorId", NULL AS reason,
-           t.amount_minor::text AS "amountMinor", t.description, t.occurrence_day::text AS "occurrenceDay",
+           t.amount_minor::pg_catalog.text AS "amountMinor", t.description, t.occurrence_day::pg_catalog.text AS "occurrenceDay",
            ${timestamp('t.occurred_at')} AS "occurredAt", ${timestamp('t.created_at')} AS "createdAt",
            t.mvp_revision
-         FROM transactions t JOIN mvp_accounts a USING (user_id, account_id)
+         FROM public.transactions t JOIN public.mvp_accounts a USING (user_id, account_id)
          WHERE t.user_id = $1 AND t.account_id = $2 AND t.id = $3
          UNION ALL
-         SELECT v.id, v.action, v.user_id, v.reason, v.amount_minor::text, v.description, v.occurrence_day::text,
+         SELECT v.id, v.action, v.user_id, v.reason, v.amount_minor::pg_catalog.text, v.description, v.occurrence_day::pg_catalog.text,
            ${timestamp('v.occurred_at')}, ${timestamp('v.created_at')}, v.mvp_revision
-         FROM mvp_movement_versions v WHERE v.user_id = $1 AND v.account_id = $2 AND v.transaction_id = $3
+         FROM public.mvp_movement_versions v WHERE v.user_id = $1 AND v.account_id = $2 AND v.transaction_id = $3
        )
        SELECT id, action, "authorId", reason, "amountMinor", description, "occurrenceDay", "occurredAt", "createdAt",
-         mvp_revision::text AS revision
+         mvp_revision::pg_catalog.text AS revision
        FROM versions ORDER BY mvp_revision NULLS FIRST`,
       [userId, accountId, targetId],
     );
@@ -239,7 +239,7 @@ export class MvpAuditService {
       const {
         rows: [previous],
       } = await client.query<{ request_hash: string; response: AuditReceipt }>(
-        'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
         [userId, key],
       );
       if (previous) {
@@ -251,7 +251,7 @@ export class MvpAuditService {
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::text FROM mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
         [userId, input.accountId],
       );
       if (!active) throw new NotFoundException('Account not found');
@@ -294,9 +294,9 @@ export class MvpAuditService {
         const {
           rows: [version],
         } = await client.query<AuditReceipt>(
-          `INSERT INTO mvp_base_versions
+          `INSERT INTO public.mvp_base_versions
            (id,user_id,account_id,revision,action,base_minor,coverage_start,reason,write_key)
-           VALUES ($1,$2,$3,$4::bigint + 1,$5,$6,$7,$8,$9)
+           VALUES ($1,$2,$3,$4::pg_catalog.int8 + 1,$5,$6,$7,$8,$9)
            RETURNING ${baseVersionFields}`,
           [
             id,
@@ -315,8 +315,8 @@ export class MvpAuditService {
         const {
           rows: [check],
         } = await client.query<AuditReceipt>(
-          `INSERT INTO mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
-           VALUES ($1, $2, $3, $4, $5, $6::bigint + 1, $7) RETURNING ${receiptFields}`,
+          `INSERT INTO public.mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
+           VALUES ($1, $2, $3, $4, $5, $6::pg_catalog.int8 + 1, $7) RETURNING ${receiptFields}`,
           [
             id,
             userId,
@@ -328,7 +328,7 @@ export class MvpAuditService {
           ],
         );
         await client.query(
-          'INSERT INTO mvp_check_replacements (user_id, account_id, original_id, replacement_id, reason) VALUES ($1,$2,$3,$4,$5)',
+          'INSERT INTO public.mvp_check_replacements (user_id, account_id, original_id, replacement_id, reason) VALUES ($1,$2,$3,$4,$5)',
           [userId, input.accountId, input.targetId, id, input.reason],
         );
         receipt = {
@@ -341,15 +341,15 @@ export class MvpAuditService {
         const {
           rows: [version],
         } = await client.query<AuditReceipt>(
-          `INSERT INTO mvp_movement_versions
+          `INSERT INTO public.mvp_movement_versions
            (id,user_id,account_id,transaction_id,mvp_revision,mvp_write_key,reason,action,
              amount_minor,description,occurred_at,occurrence_day)
-           SELECT $1,$2,$3,$4,$5::bigint + 1,$6,$7,$8,COALESCE($9::integer,t.amount_minor),
-             CASE WHEN $10::boolean THEN NULLIF($11::text, '') ELSE t.description END,
-             COALESCE($12::timestamptz,t.occurred_at), CASE WHEN $12 IS NULL THEN t.occurrence_day END
-           FROM mvp_effective_movements t WHERE t.user_id = $2 AND t.account_id = $3 AND t.id = $4
+           SELECT $1,$2,$3,$4,$5::pg_catalog.int8 + 1,$6,$7,$8,COALESCE($9::pg_catalog.int4,t.amount_minor),
+             CASE WHEN $10::pg_catalog.bool THEN NULLIF($11::pg_catalog.text, '') ELSE t.description END,
+             COALESCE($12::pg_catalog.timestamptz,t.occurred_at), CASE WHEN $12 IS NULL THEN t.occurrence_day END
+           FROM public.mvp_effective_movements t WHERE t.user_id = $2 AND t.account_id = $3 AND t.id = $4
            RETURNING id, account_id AS "accountId", user_id AS "authorId", action, reason, transaction_id AS "transactionId",
-             mvp_revision::text AS revision, ${timestamp('created_at')} AS "createdAt"`,
+             mvp_revision::pg_catalog.text AS revision, ${timestamp('created_at')} AS "createdAt"`,
           [
             ...params,
             input.action,
@@ -362,7 +362,7 @@ export class MvpAuditService {
         receipt = version;
       }
       await client.query(
-        'INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1,$2,$3,$4,$5)',
+        'INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1,$2,$3,$4,$5)',
         [randomUUID(), userId, key, hash, JSON.stringify(receipt)],
       );
       await commitFinancialWrite(client, principal);

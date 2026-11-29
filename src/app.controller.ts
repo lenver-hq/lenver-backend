@@ -27,7 +27,7 @@ export class AppController {
   async getReadiness() {
     try {
       const result = await this.database.queryWithTimeout<{ version: string }>(
-        'SELECT version FROM lenver_schema_version WHERE singleton = true',
+        'SELECT version FROM public.lenver_schema_version WHERE singleton = true',
         READINESS_QUERY_TIMEOUT_MILLISECONDS,
       );
 

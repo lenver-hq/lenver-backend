@@ -24,7 +24,7 @@ export class AccountsService {
     const result = await this.db.query<AccountPersistenceRecord>(
       `
         SELECT id, name, currency, created_at
-        FROM accounts
+        FROM public.accounts
         WHERE user_id = $1
         ORDER BY created_at ASC, id ASC
       `,
@@ -46,7 +46,7 @@ export class AccountsService {
       await client.query('BEGIN');
       await authorizeFinancialWrite(client, userId, principal);
       const result = await client.query<AccountPersistenceRecord>(
-        `INSERT INTO accounts (id, user_id, name, currency)
+        `INSERT INTO public.accounts (id, user_id, name, currency)
          VALUES ($1, $2, $3, $4)
          RETURNING id, name, currency, created_at`,
         [randomUUID(), userId, dto.name, dto.currency],

@@ -152,7 +152,7 @@ if [[ "${VALIDATE_NODE24_DOCKER:-0}" == "1" ]]; then
 fi
 
 SCHEMA_VERSION="$(node -p "require('./dist/common/database/schema-compatibility').COMPATIBILITY_SCHEMA_VERSION")"
-[[ "$SCHEMA_VERSION" == "20261127_v1_method_receipts" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
+[[ "$SCHEMA_VERSION" == "20261128_v1_qualified_relations" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
 
 CURRENT_STEP="starting isolated PostgreSQL"
 PGPORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -228,7 +228,8 @@ for migration in \
   migrations/20261123_correct_mvp_opening_balance.sql \
   migrations/20261126_compatibility_schema_version.sql \
   migrations/20261127_identity_session.sql \
-  migrations/20261127_identity_method_receipts.sql; do
+  migrations/20261127_identity_method_receipts.sql \
+  migrations/20261128_qualify_v1_relations.sql; do
   psql_db lenver_upgrade_test -f "$migration" >"${TEMP_ROOT}/migration.log" 2>&1 || {
     cat "${TEMP_ROOT}/migration.log" >&2
     fail "Upgrade failed at $migration."
@@ -338,6 +339,7 @@ const migrationNames = [
   'migrations/20261126_compatibility_schema_version.sql',
   'migrations/20261127_identity_session.sql',
   'migrations/20261127_identity_method_receipts.sql',
+  'migrations/20261128_qualify_v1_relations.sql',
 ];
 const manifest = {
   formatVersion: 1,
@@ -389,7 +391,7 @@ const manifest = {
     docs: repository(docs),
   },
   fileSha256: {
-    backend: hashFiles(backend, ['Dockerfile', 'package-lock.json', 'db.sql', 'openapi.yaml', 'scripts/verify-compatibility.sh', 'src/app.controller.ts', 'src/app.controller.spec.ts', 'src/common/database/database.service.ts', 'src/common/database/schema-compatibility.ts', 'test/app.e2e-spec.ts', 'test/compatibility-upgrade.spec.ts', 'test/jest-upgrade.json', 'test/fixtures/compatibility/legacy-data.sql', 'test/fixtures/compatibility/bootstrap-invariants.sql', 'test/fixtures/compatibility/missing-schema-marker.sql', 'test/fixtures/compatibility/upgrade-account.sql', 'test/fixtures/compatibility/upgrade-assertions.sql']),
+    backend: hashFiles(backend, ['Dockerfile', 'package-lock.json', 'db.sql', 'openapi.yaml', 'scripts/verify-compatibility.sh', 'src/app.controller.ts', 'src/app.controller.spec.ts', 'src/common/database/database.service.ts', 'src/common/database/schema-compatibility.ts', 'test/app.e2e-spec.ts', 'test/compatibility-upgrade.spec.ts', 'test/jest-upgrade.json', 'test/fixtures/compatibility/legacy-data.sql', 'test/fixtures/compatibility/bootstrap-invariants.sql', 'test/fixtures/compatibility/missing-schema-marker.sql', 'test/fixtures/compatibility/upgrade-account.sql', 'test/fixtures/compatibility/upgrade-assertions.sql', 'test/fixtures/compatibility/restricted-runtime.sql']),
     ios: hashFiles(ios || '', ['Lenver.xcodeproj/project.pbxproj', 'StagingRelease-Info.plist', 'Lenver/AppEnvironment.swift', 'Lenver/LenverApp.swift', 'LenverTests/AppEnvironmentTests.swift', 'LenverTests/Authentication/AuthenticationTests.swift']),
     docs: hashFiles(docs || '', ['README.md', 'architecture/eng01/README.md', 'architecture/eng01/architecture.md', 'architecture/eng01/data-and-contracts.md', 'architecture/eng01/delivery-and-verification.md', 'architecture/eng01/security-and-privacy.md', 'architecture/eng01/v0.1-compatibility-closure.pt-BR.md']),
   },

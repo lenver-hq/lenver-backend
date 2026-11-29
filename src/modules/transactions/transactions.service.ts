@@ -87,7 +87,7 @@ export class TransactionsService {
         request_hash: string;
         response: MvpTransactionReceipt;
       }>(
-        'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
         [userId, key],
       );
       if (receipt) {
@@ -103,7 +103,7 @@ export class TransactionsService {
       }
 
       const { rowCount } = await client.query(
-        "SELECT 1 FROM accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL' FOR NO KEY UPDATE",
+        "SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL' FOR NO KEY UPDATE",
         [userId, accountId],
       );
       if (!rowCount) throw new NotFoundException('Account not found');
@@ -113,11 +113,11 @@ export class TransactionsService {
       const {
         rows: [response],
       } = await client.query<MvpTransactionReceipt>(
-        `INSERT INTO transactions (id, user_id, account_id, type, amount_minor,
+        `INSERT INTO public.transactions (id, user_id, account_id, type, amount_minor,
             currency, description, occurred_at, mvp_write_key, mvp_revision)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         RETURNING id, account_id AS "accountId", type, amount_minor::text AS "amountMinor",
-           currency, description, mvp_revision::text AS revision,
+         RETURNING id, account_id AS "accountId", type, amount_minor::pg_catalog.text AS "amountMinor",
+           currency, description, mvp_revision::pg_catalog.text AS revision,
            to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt",
            to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"`,
         [
@@ -134,8 +134,8 @@ export class TransactionsService {
         ],
       );
       await client.query(
-        `INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
+         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
         [randomUUID(), userId, key, hash, JSON.stringify(response)],
       );
       await commitFinancialWrite(client, principal);
@@ -218,7 +218,7 @@ export class TransactionsService {
       const idempotencyResult = await client.query<IdempotencyKeyRow>(
         `
             SELECT response, request_hash
-            FROM idempotency_keys
+            FROM public.idempotency_keys
             WHERE user_id = $1 AND idempotency_key = $2
             FOR UPDATE
           `,
@@ -247,7 +247,7 @@ export class TransactionsService {
       const accountResult = await client.query<AccountRow>(
         `
           SELECT currency
-          FROM accounts
+          FROM public.accounts
           WHERE user_id = $1 AND id = $2
           FOR KEY SHARE
         `,
@@ -267,7 +267,7 @@ export class TransactionsService {
         const categoryResult = await client.query(
           `
             SELECT 1
-            FROM categories
+            FROM public.categories
             WHERE user_id = $1 AND id = $2
             FOR KEY SHARE
           `,
@@ -281,7 +281,7 @@ export class TransactionsService {
       const transactionResult =
         await client.query<TransactionPersistenceRecord>(
           `
-            INSERT INTO transactions (
+            INSERT INTO public.transactions (
               id,
               user_id,
               account_id,
@@ -314,14 +314,14 @@ export class TransactionsService {
 
       await client.query(
         `
-            INSERT INTO idempotency_keys (
+            INSERT INTO public.idempotency_keys (
               id,
               user_id,
               idempotency_key,
               request_hash,
               response
             )
-            VALUES ($1, $2, $3, $4, $5::jsonb)
+            VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)
           `,
         [
           randomUUID(),

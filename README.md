@@ -70,10 +70,14 @@ session for a receipt-tracked Apple unlink so that the initiating family
 remains usable.
 
 Upgrade the schema in order using the tracked migrations. The receipt
-migration requires `20261127_v1` and advances the readiness marker to
-`20261127_v1_method_receipts`. Rehearse migration and verify the target
-runtime role can read and insert method receipts before connecting this
-candidate to an existing database.
+migration requires `20261127_v1` and advances the marker to
+`20261127_v1_method_receipts`. Then apply
+`20261128_qualify_v1_relations.sql`, which requires that marker and advances it
+to `20261128_v1_qualified_relations`. The current API and clean bootstrap
+require the final marker. The migration replaces routines in place with
+schema-qualified references, preserving their ownership, grants and trigger
+bindings. Rehearse the upgrade and verify the restricted runtime can read and
+insert method receipts before connecting the candidate to an existing database.
 
 ## Why Idempotency Matters
 

@@ -74,7 +74,7 @@ export class IdentityService {
         )
           return false;
         await client.query(
-          'UPDATE users SET email_verified_at = clock_timestamp() WHERE id = $1',
+          'UPDATE public.users SET email_verified_at = clock_timestamp() WHERE id = $1',
           [principal.userId],
         );
         return true;
@@ -144,7 +144,7 @@ export class IdentityService {
       );
       if (status.email !== email) {
         await client.query(
-          `UPDATE identity_email_proofs SET consumed_at = clock_timestamp()
+          `UPDATE public.identity_email_proofs SET consumed_at = clock_timestamp()
            WHERE user_id = $1 AND purpose = 'verify' AND consumed_at IS NULL`,
           [principal.userId],
         );
@@ -234,20 +234,20 @@ export class IdentityService {
       proof,
       async (client) => {
         await client.query(
-          'UPDATE users SET password_hash = NULL, email_verified_at = NULL WHERE id = $1',
+          'UPDATE public.users SET password_hash = NULL, email_verified_at = NULL WHERE id = $1',
           [principal.userId],
         );
         await client.query(
-          `UPDATE refresh_sessions SET revoked_at = clock_timestamp()
+          `UPDATE public.refresh_sessions SET revoked_at = clock_timestamp()
          WHERE user_id = $1 AND auth_identity_id IS NULL AND revoked_at IS NULL`,
           [principal.userId],
         );
         await client.query(
-          'DELETE FROM identity_email_proofs WHERE user_id = $1',
+          'DELETE FROM public.identity_email_proofs WHERE user_id = $1',
           [principal.userId],
         );
         await client.query(
-          'DELETE FROM identity_password_changes WHERE user_id = $1 AND committed_at IS NULL',
+          'DELETE FROM public.identity_password_changes WHERE user_id = $1 AND committed_at IS NULL',
           [principal.userId],
         );
         await receipt?.record(client);
@@ -260,7 +260,7 @@ export class IdentityService {
     const {
       rows: [receipt],
     } = await this.db.query<{ action: string }>(
-      `SELECT action FROM identity_method_receipts
+      `SELECT action FROM public.identity_method_receipts
        WHERE user_id = $1 AND family_id = $2 AND operation_id = $3`,
       [principal.userId, principal.familyId, operationId],
     );
@@ -278,7 +278,7 @@ export class IdentityService {
   ) {
     try {
       const result = await client.query(
-        `UPDATE users SET email = $2, password_hash = $3,
+        `UPDATE public.users SET email = $2, password_hash = $3,
                           email_verified_at = CASE WHEN $4 THEN clock_timestamp() ELSE NULL END
          WHERE id = $1 AND (CASE WHEN $4 THEN password_hash IS NULL ELSE password_hash = $3 END)
          RETURNING id`,
@@ -305,12 +305,12 @@ export class IdentityService {
       await sessionAuthority(client, principal, true);
       await this.auth.assertPasswordUnchanged(client, principal.userId, hash);
       await client.query(
-        `DELETE FROM identity_password_changes
+        `DELETE FROM public.identity_password_changes
          WHERE user_id = $1 AND committed_at IS NULL AND expires_at <= clock_timestamp()`,
         [principal.userId],
       );
       const result = await client.query(
-        `INSERT INTO identity_password_changes (user_id, family_id, operation_id, proof_hash, expires_at)
+        `INSERT INTO public.identity_password_changes (user_id, family_id, operation_id, proof_hash, expires_at)
          VALUES ($1, $2, $3, $4, clock_timestamp() + interval '5 minutes')
          ON CONFLICT DO NOTHING`,
         [
@@ -336,7 +336,7 @@ export class IdentityService {
     await this.auth.holderTransaction(principal.userId, async (client) => {
       await sessionAuthority(client, principal, true);
       const receipt = await client.query(
-        `UPDATE identity_password_changes SET committed_at = clock_timestamp()
+        `UPDATE public.identity_password_changes SET committed_at = clock_timestamp()
          WHERE user_id = $1 AND family_id = $2 AND operation_id = $3 AND proof_hash = $4
            AND committed_at IS NULL AND clock_timestamp() < expires_at RETURNING operation_id`,
         [
@@ -360,7 +360,7 @@ export class IdentityService {
   async changeOutcome(principal: AuthPrincipal, operationId: string) {
     await sessionAuthority(this.db, principal, true);
     const result = await this.db.query(
-      `SELECT 1 FROM identity_password_changes
+      `SELECT 1 FROM public.identity_password_changes
        WHERE user_id = $1 AND family_id = $2 AND operation_id = $3 AND committed_at IS NOT NULL`,
       [principal.userId, principal.familyId, operationId],
     );
@@ -372,7 +372,7 @@ export class IdentityService {
     db: Pick<DatabaseService, 'query'> = this.db,
   ) {
     const result = await db.query<{ id: string }>(
-      'SELECT id FROM users WHERE email = $1 AND password_hash IS NOT NULL AND email_verified_at IS NOT NULL',
+      'SELECT id FROM public.users WHERE email = $1 AND password_hash IS NOT NULL AND email_verified_at IS NOT NULL',
       [email],
     );
     return result.rows[0]?.id;
@@ -388,7 +388,7 @@ export class IdentityService {
     const code = String(randomInt(1_000_000)).padStart(6, '0');
     const hash = this.digest(`${userId}:${purpose}:${email}`, code);
     const result = await client.query(
-      `INSERT INTO identity_email_proofs (user_id, purpose, email, proof_hash, family_id, expires_at)
+      `INSERT INTO public.identity_email_proofs (user_id, purpose, email, proof_hash, family_id, expires_at)
        VALUES ($1, $2, $3, $4, $5, clock_timestamp() + interval '15 minutes')
        ON CONFLICT (user_id, purpose) DO UPDATE SET
          email = EXCLUDED.email, proof_hash = EXCLUDED.proof_hash, family_id = EXCLUDED.family_id,
@@ -416,7 +416,7 @@ export class IdentityService {
     } catch (error) {
       await this.auth.holderTransaction(delivery.userId, async (client) => {
         await client.query(
-          `UPDATE identity_email_proofs SET consumed_at = clock_timestamp(),
+          `UPDATE public.identity_email_proofs SET consumed_at = clock_timestamp(),
              expires_at = LEAST(expires_at, clock_timestamp() + interval '14 minutes')
            WHERE user_id = $1 AND purpose = $2 AND proof_hash = $3 AND consumed_at IS NULL`,
           [delivery.userId, delivery.purpose, delivery.hash],
@@ -436,11 +436,11 @@ export class IdentityService {
   ) {
     const hash = this.digest(`${userId}:${purpose}:${email}`, code);
     const result = await client.query<{ valid: boolean }>(
-      `UPDATE identity_email_proofs SET attempts = attempts + 1,
+      `UPDATE public.identity_email_proofs SET attempts = attempts + 1,
            consumed_at = CASE WHEN proof_hash = $4 THEN clock_timestamp() ELSE NULL END
        WHERE user_id = $1 AND purpose = $2 AND email = $3 AND attempts < 5
          AND consumed_at IS NULL AND clock_timestamp() < expires_at
-         AND family_id IS NOT DISTINCT FROM $5::uuid
+         AND family_id IS NOT DISTINCT FROM $5::pg_catalog.uuid
        RETURNING consumed_at IS NOT NULL AS valid`,
       [userId, purpose, email, hash, familyId ?? null],
     );
@@ -453,22 +453,22 @@ export class IdentityService {
     hash: string,
     preserveFamily: string | null,
   ) {
-    await client.query('UPDATE users SET password_hash = $2 WHERE id = $1', [
-      userId,
-      hash,
-    ]);
     await client.query(
-      `UPDATE refresh_sessions SET revoked_at = clock_timestamp()
+      'UPDATE public.users SET password_hash = $2 WHERE id = $1',
+      [userId, hash],
+    );
+    await client.query(
+      `UPDATE public.refresh_sessions SET revoked_at = clock_timestamp()
        WHERE user_id = $1 AND auth_identity_id IS NULL AND revoked_at IS NULL
-         AND family_id IS DISTINCT FROM $2::uuid`,
+         AND family_id IS DISTINCT FROM $2::pg_catalog.uuid`,
       [userId, preserveFamily],
     );
     await client.query(
-      'DELETE FROM identity_password_changes WHERE user_id = $1 AND committed_at IS NULL',
+      'DELETE FROM public.identity_password_changes WHERE user_id = $1 AND committed_at IS NULL',
       [userId],
     );
     await client.query(
-      `UPDATE identity_email_proofs SET consumed_at = clock_timestamp()
+      `UPDATE public.identity_email_proofs SET consumed_at = clock_timestamp()
        WHERE user_id = $1 AND purpose = 'recover' AND consumed_at IS NULL`,
       [userId],
     );

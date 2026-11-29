@@ -37,7 +37,7 @@ VALUES (
 
 DO $$
 BEGIN
-  IF (SELECT version FROM lenver_schema_version WHERE singleton = true) IS DISTINCT FROM '20261127_v1_method_receipts' THEN
+  IF (SELECT version FROM lenver_schema_version WHERE singleton = true) IS DISTINCT FROM '20261128_v1_qualified_relations' THEN
     RAISE EXCEPTION 'bootstrap schema marker does not match';
   END IF;
   IF NOT EXISTS (SELECT 1 FROM mvp_base_versions WHERE account_id = '20000000-0000-4000-8000-000000000001' AND revision = 1 AND base_minor = 10000) THEN

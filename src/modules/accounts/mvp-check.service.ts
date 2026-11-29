@@ -44,47 +44,47 @@ export interface MvpCheckEntry extends MvpCheckReceipt {
 
 export const receiptFields = `
   id, account_id AS "accountId", user_id AS "authorId",
-  observed_minor::text AS "observedMinor", mvp_revision::text AS revision,
+  observed_minor::pg_catalog.text AS "observedMinor", mvp_revision::pg_catalog.text AS revision,
   to_char(reference_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "referenceAt",
   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
   to_char(base_confirmed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "baseConfirmedAt",
-  original_calculated_minor::text AS "originalCalculatedMinor",
-  original_difference_minor::text AS "originalDifferenceMinor"
+  original_calculated_minor::pg_catalog.text AS "originalCalculatedMinor",
+  original_difference_minor::pg_catalog.text AS "originalDifferenceMinor"
 `;
 
 const checksSql = `
   WITH summary AS (${summarySql()}), anchor AS (
-    SELECT reference_at, created_at, id FROM mvp_balance_checks
+    SELECT reference_at, created_at, id FROM public.mvp_balance_checks
     WHERE user_id = $1 AND account_id = $2 AND id = $3
   )
   SELECT to_jsonb(s) AS summary, EXISTS (SELECT 1 FROM anchor) AS "hasAnchor",
-    COALESCE(page.entries, '[]'::jsonb) AS entries
+    COALESCE(page.entries, '[]'::pg_catalog.jsonb) AS entries
   FROM summary s
   LEFT JOIN LATERAL (
     SELECT jsonb_agg(to_jsonb(entry) ORDER BY entry."referenceAt" DESC, entry."createdAt" DESC, entry.id DESC) AS entries
     FROM (
-      SELECT ${receiptFields}, cut.balance::text AS "calculatedAtReferenceMinor",
-        (cut.balance - c.observed_minor)::text AS "remainingDifferenceMinor",
+      SELECT ${receiptFields}, cut.balance::pg_catalog.text AS "calculatedAtReferenceMinor",
+        (cut.balance - c.observed_minor)::pg_catalog.text AS "remainingDifferenceMinor",
         CASE WHEN cut.balance IS NULL THEN 'unavailable'
           WHEN cut.balance = c.observed_minor THEN 'coincident' ELSE 'open' END AS status,
         CASE WHEN cut.balance IS NULL THEN 'unavailable' ELSE
-          mvp_recovery_status(c.original_difference_minor, cut.balance - c.observed_minor,
-            mvp_recovery_delta(c.id, c.mvp_revision)) END AS "resolutionStatus",
-        (SELECT x.replacement_id FROM mvp_check_replacements x WHERE x.original_id = c.id) AS "supersededBy",
-        (SELECT x.original_id FROM mvp_check_replacements x WHERE x.replacement_id = c.id) AS "replacesCheckId",
-        (SELECT x.reason FROM mvp_check_replacements x WHERE x.replacement_id = c.id OR x.original_id = c.id
+          public.mvp_recovery_status(c.original_difference_minor, cut.balance - c.observed_minor,
+            public.mvp_recovery_delta(c.id, c.mvp_revision)) END AS "resolutionStatus",
+        (SELECT x.replacement_id FROM public.mvp_check_replacements x WHERE x.original_id = c.id) AS "supersededBy",
+        (SELECT x.original_id FROM public.mvp_check_replacements x WHERE x.replacement_id = c.id) AS "replacesCheckId",
+        (SELECT x.reason FROM public.mvp_check_replacements x WHERE x.replacement_id = c.id OR x.original_id = c.id
           ORDER BY (x.original_id = c.id) DESC LIMIT 1) AS "replacementReason"
-      FROM mvp_balance_checks c
+      FROM public.mvp_balance_checks c
       CROSS JOIN LATERAL (
         SELECT CASE WHEN s.status = 'available' THEN
-          mvp_balance_at(c.user_id, c.account_id, (s.base->>'baseMinor')::bigint,
-            (s.base->>'coverageStart')::timestamptz, c.reference_at) END AS balance
+          public.mvp_balance_at(c.user_id, c.account_id, (s.base->>'baseMinor')::pg_catalog.int8,
+            (s.base->>'coverageStart')::pg_catalog.timestamptz, c.reference_at) END AS balance
       ) cut
       WHERE c.user_id = $1 AND c.account_id = $2 AND s.revision IS NOT NULL
-        AND ($4::text IS NULL OR s.revision = $4)
-        AND (NOT $5::boolean OR (cut.balance <> c.observed_minor AND NOT EXISTS
-          (SELECT 1 FROM mvp_check_replacements x WHERE x.original_id = c.id)))
-        AND ($3::uuid IS NULL OR (c.reference_at, c.created_at, c.id) <
+        AND ($4::pg_catalog.text IS NULL OR s.revision = $4)
+        AND (NOT $5::pg_catalog.bool OR (cut.balance <> c.observed_minor AND NOT EXISTS
+          (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id)))
+        AND ($3::pg_catalog.uuid IS NULL OR (c.reference_at, c.created_at, c.id) <
           (SELECT reference_at, created_at, id FROM anchor))
       ORDER BY c.reference_at DESC, c.created_at DESC, c.id DESC
       LIMIT 51
@@ -108,15 +108,15 @@ export class MvpCheckService {
       calculatedMinor: string;
       differenceMinor: string;
     }>(
-      `SELECT m.revision::text, m.base_suspended AS suspended,
-        $3::timestamptz BETWEEN m.coverage_start AND statement_timestamp() AS covered,
-        mvp_cut_needs_occurrence_time(a.user_id, a.id, $3) AS ambiguous,
-        cut.balance::text AS "calculatedMinor",
-        (cut.balance - $4::bigint)::text AS "differenceMinor"
-       FROM accounts a
-       LEFT JOIN mvp_accounts m ON m.user_id = a.user_id AND m.account_id = a.id
+      `SELECT m.revision::pg_catalog.text, m.base_suspended AS suspended,
+        $3::pg_catalog.timestamptz BETWEEN m.coverage_start AND statement_timestamp() AS covered,
+        public.mvp_cut_needs_occurrence_time(a.user_id, a.id, $3) AS ambiguous,
+        cut.balance::pg_catalog.text AS "calculatedMinor",
+        (cut.balance - $4::pg_catalog.int8)::pg_catalog.text AS "differenceMinor"
+       FROM public.accounts a
+       LEFT JOIN public.mvp_accounts m ON m.user_id = a.user_id AND m.account_id = a.id
        CROSS JOIN LATERAL (
-         SELECT mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, $3) AS balance
+         SELECT public.mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, $3) AS balance
        ) cut
        WHERE a.user_id = $1 AND a.id = $2 AND a.currency = 'BRL'`,
       [userId, input.accountId, input.referenceAt, input.observedMinor],
@@ -211,7 +211,7 @@ export class MvpCheckService {
         request_hash: string;
         response: MvpCheckReceipt;
       }>(
-        'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
         [userId, key],
       );
       if (receipt) {
@@ -229,12 +229,12 @@ export class MvpCheckService {
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::text FROM mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
         [userId, input.accountId],
       );
       if (!active) {
         const owned = await client.query(
-          "SELECT 1 FROM accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL'",
+          "SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL'",
           [userId, input.accountId],
         );
         this.requireBase(owned.rowCount ? null : undefined);
@@ -243,8 +243,8 @@ export class MvpCheckService {
       const {
         rows: [created],
       } = await client.query<MvpCheckReceipt>(
-        `INSERT INTO mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
-         VALUES ($1, $2, $3, $4, $5, $6::bigint + 1, $7) RETURNING ${receiptFields}`,
+        `INSERT INTO public.mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
+         VALUES ($1, $2, $3, $4, $5, $6::pg_catalog.int8 + 1, $7) RETURNING ${receiptFields}`,
         [
           randomUUID(),
           userId,
@@ -256,8 +256,8 @@ export class MvpCheckService {
         ],
       );
       await client.query(
-        `INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
+         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
         [randomUUID(), userId, key, hash, JSON.stringify(created)],
       );
       await commitFinancialWrite(client, principal);

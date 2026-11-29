@@ -23,9 +23,9 @@ function fixture(apple = true, validationDue = true) {
     revoked_at: null as Date | null,
   };
   const query = jest.fn((sql: string): Promise<{ rows: unknown[] }> => {
-    if (sql.includes('FROM auth_identities'))
+    if (sql.includes('FROM public.auth_identities'))
       return Promise.resolve({ rows: [identity] });
-    if (sql.includes('FROM refresh_sessions'))
+    if (sql.includes('FROM public.refresh_sessions'))
       return Promise.resolve({ rows: [session] });
     return Promise.resolve({ rows: [], rowCount: 1 });
   });
@@ -95,7 +95,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
       sql.findIndex((s) => s.includes('AS validation_due')),
     );
     expect(success).toBeLessThan(
-      sql.findIndex((s) => s.includes('INSERT INTO refresh_sessions')),
+      sql.findIndex((s) => s.includes('INSERT INTO public.refresh_sessions')),
     );
     expect(sql.indexOf('COMMIT')).toBeGreaterThan(success);
     expect(f.validateRefreshToken.mock.invocationCallOrder[0]).toBeLessThan(
@@ -103,7 +103,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
     );
     expect(
       sql.findIndex((statement) =>
-        statement.includes('FROM users WHERE id = $1 FOR UPDATE'),
+        statement.includes('FROM public.users WHERE id = $1 FOR UPDATE'),
       ),
     ).toBeLessThan(success);
   });
@@ -165,9 +165,9 @@ describe('Apple refresh decisions and transaction cleanup', () => {
     expect(sql.some((s) => s.includes('SET last_provider_validation_at'))).toBe(
       false,
     );
-    expect(sql.some((s) => s.includes('INSERT INTO refresh_sessions'))).toBe(
-      false,
-    );
+    expect(
+      sql.some((s) => s.includes('INSERT INTO public.refresh_sessions')),
+    ).toBe(false);
     expect(sql.at(-1)).toBe('COMMIT');
   });
 

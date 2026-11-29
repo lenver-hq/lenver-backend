@@ -59,35 +59,35 @@ export interface RecoveryReceipt {
 
 const receiptFields = `
   id, account_id AS "accountId", check_id AS "checkId", user_id AS "authorId",
-  action, transaction_id AS "transactionId", mvp_revision::text AS revision,
+  action, transaction_id AS "transactionId", mvp_revision::pg_catalog.text AS revision,
   to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
 `;
 
 const previewSql = `
-  SELECT c.id AS "checkId", m.account_id AS "accountId", m.revision::text,
+  SELECT c.id AS "checkId", m.account_id AS "accountId", m.revision::pg_catalog.text,
     m.reference_zone AS "referenceZone",
     eligibility.status AS "dateStatus",
-    balances.current::text AS "balanceMinor",
-    balances.remaining::text AS "remainingDifferenceMinor",
+    balances.current::pg_catalog.text AS "balanceMinor",
+    balances.remaining::pg_catalog.text AS "remainingDifferenceMinor",
     CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL
-      THEN (balances.current - $4::integer)::text END AS "projectedBalanceMinor",
+      THEN (balances.current - $4::pg_catalog.int4)::pg_catalog.text END AS "projectedBalanceMinor",
     CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL
-      THEN (balances.remaining - $4::integer)::text END AS "projectedRemainingDifferenceMinor",
+      THEN (balances.remaining - $4::pg_catalog.int4)::pg_catalog.text END AS "projectedRemainingDifferenceMinor",
     cuts.ids AS "ambiguousCheckIds",
     candidates.items AS candidates,
     existing.receipt AS "existingRecovery"
-  FROM mvp_accounts m
-  JOIN mvp_balance_checks c ON c.user_id = m.user_id AND c.account_id = m.account_id AND c.id = $3
+  FROM public.mvp_accounts m
+  JOIN public.mvp_balance_checks c ON c.user_id = m.user_id AND c.account_id = m.account_id AND c.id = $3
   CROSS JOIN LATERAL (
-    SELECT mvp_civil_day_start($5::date, m.reference_zone) AS start,
-      mvp_civil_day_start($5::date + 1, m.reference_zone) AS next
+    SELECT public.mvp_civil_day_start($5::pg_catalog.date, m.reference_zone) AS start,
+      public.mvp_civil_day_start($5::pg_catalog.date + 1, m.reference_zone) AS next
   ) day
   CROSS JOIN LATERAL (
-    SELECT COALESCE($6::timestamptz, day.start) AS first,
-      COALESCE($6::timestamptz, LEAST(day.next - interval '1 microsecond', statement_timestamp())) AS last
+    SELECT COALESCE($6::pg_catalog.timestamptz, day.start) AS first,
+      COALESCE($6::pg_catalog.timestamptz, LEAST(day.next - interval '1 microsecond', statement_timestamp())) AS last
   ) occurrence
   CROSS JOIN LATERAL (
-    SELECT ARRAY(SELECT other.id FROM mvp_balance_checks other
+    SELECT ARRAY(SELECT other.id FROM public.mvp_balance_checks other
       WHERE other.user_id = m.user_id AND other.account_id = m.account_id
         AND other.reference_at >= occurrence.first AND other.reference_at < occurrence.last
       ORDER BY other.reference_at, other.id) AS ids
@@ -96,7 +96,7 @@ const previewSql = `
     SELECT CASE
       WHEN day.start >= day.next OR occurrence.first > occurrence.last
         OR occurrence.last < m.coverage_start OR occurrence.last > statement_timestamp()
-        OR ($6::timestamptz IS NOT NULL AND ($6 AT TIME ZONE m.reference_zone)::date <> $5::date)
+        OR ($6::pg_catalog.timestamptz IS NOT NULL AND ($6 AT TIME ZONE m.reference_zone)::pg_catalog.date <> $5::pg_catalog.date)
         THEN 'outside_coverage'
       WHEN occurrence.first < m.coverage_start OR cardinality(cuts.ids) > 0 THEN 'time_required'
       WHEN occurrence.last > c.reference_at THEN 'after_check'
@@ -104,23 +104,23 @@ const previewSql = `
     END AS status
   ) eligibility
   CROSS JOIN LATERAL (
-    SELECT mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, statement_timestamp()) AS current,
-      mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, c.reference_at) - c.observed_minor AS remaining
+    SELECT public.mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, statement_timestamp()) AS current,
+      public.mvp_balance_at(m.user_id, m.account_id, m.base_minor, m.coverage_start, c.reference_at) - c.observed_minor AS remaining
   ) balances
   CROSS JOIN LATERAL (
     SELECT COALESCE(jsonb_agg(to_jsonb(match) - 'description_match' - 'sort_at'
-      ORDER BY description_match DESC, sort_at DESC, id DESC), '[]'::jsonb) AS items
+      ORDER BY description_match DESC, sort_at DESC, id DESC), '[]'::pg_catalog.jsonb) AS items
     FROM (
-      SELECT t.id, t.amount_minor::text AS "amountMinor", t.description,
+      SELECT t.id, t.amount_minor::pg_catalog.text AS "amountMinor", t.description,
         CASE WHEN t.occurrence_day IS NULL
           THEN to_char(t.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END AS "occurredAt",
-        t.occurrence_day::text AS "occurrenceDay", t.occurrence_zone AS "occurrenceZone",
+        t.occurrence_day::pg_catalog.text AS "occurrenceDay", t.occurrence_zone AS "occurrenceZone",
         t.occurred_at AS sort_at,
         COALESCE(lower(regexp_replace(t.description, '\\s+', ' ', 'g')) =
-          lower(regexp_replace($7::text, '\\s+', ' ', 'g')), false) AS description_match,
-        EXISTS (SELECT 1 FROM mvp_expense_recoveries r
+          lower(regexp_replace($7::pg_catalog.text, '\\s+', ' ', 'g')), false) AS description_match,
+        EXISTS (SELECT 1 FROM public.mvp_expense_recoveries r
           WHERE r.check_id = c.id AND r.transaction_id = t.id) AS "alreadyLinked"
-      FROM mvp_effective_movements t
+      FROM public.mvp_effective_movements t
       WHERE t.user_id = m.user_id AND t.account_id = m.account_id AND t.type = 'expense'
         AND NOT t.invalidated AND t.amount_minor = $4 AND t.occurred_at < day.next
         AND COALESCE(t.latest_occurrence_at, t.occurred_at) >= day.start
@@ -130,14 +130,14 @@ const previewSql = `
     ) match
   ) candidates
   LEFT JOIN LATERAL (
-    SELECT k.response AS receipt FROM mvp_expense_recoveries r
-    JOIN idempotency_keys k ON k.user_id = r.user_id AND k.idempotency_key = r.mvp_write_key
+    SELECT k.response AS receipt FROM public.mvp_expense_recoveries r
+    JOIN public.idempotency_keys k ON k.user_id = r.user_id AND k.idempotency_key = r.mvp_write_key
     WHERE r.user_id = m.user_id AND r.account_id = m.account_id
       AND r.external_source = $8 AND r.external_reference = $9
   ) existing ON true
   WHERE m.user_id = $1 AND m.account_id = $2 AND NOT m.base_suspended
     AND c.reference_at >= m.coverage_start
-    AND NOT EXISTS (SELECT 1 FROM mvp_check_replacements x WHERE x.original_id = c.id)
+    AND NOT EXISTS (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id)
 `;
 
 @Injectable()
@@ -205,7 +205,7 @@ export class MvpRecoveryService {
         request_hash: string;
         response: RecoveryReceipt;
       }>(
-        'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
         [userId, key],
       );
       if (receipt) {
@@ -221,7 +221,7 @@ export class MvpRecoveryService {
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::text FROM mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
         [userId, input.accountId],
       );
       if (!active)
@@ -246,7 +246,7 @@ export class MvpRecoveryService {
       const id = randomUUID();
       if (target) {
         const { rowCount } = await client.query(
-          'SELECT 1 FROM transactions WHERE user_id = $1 AND account_id = $2 AND id = $3',
+          'SELECT 1 FROM public.transactions WHERE user_id = $1 AND account_id = $2 AND id = $3',
           [userId, input.accountId, target],
         );
         if (!rowCount) throw new NotFoundException('Movement not found');
@@ -263,16 +263,16 @@ export class MvpRecoveryService {
           );
         }
         await client.query(
-          `INSERT INTO transactions
+          `INSERT INTO public.transactions
             (id, user_id, account_id, type, amount_minor, currency, description, occurred_at,
              occurrence_day, occurrence_zone, latest_occurrence_at, mvp_revision, mvp_write_key, mvp_recovery_id)
            VALUES ($1, $2, $3, 'expense', $4, 'BRL', $5,
-             COALESCE($6::timestamptz, mvp_civil_day_start($7::date, $8)),
-             CASE WHEN $6 IS NULL THEN $7::date END,
+             COALESCE($6::pg_catalog.timestamptz, public.mvp_civil_day_start($7::pg_catalog.date, $8)),
+             CASE WHEN $6 IS NULL THEN $7::pg_catalog.date END,
              CASE WHEN $6 IS NULL THEN $8 END,
              CASE WHEN $6 IS NULL THEN LEAST(statement_timestamp(),
-               mvp_civil_day_start($7::date + 1, $8) - interval '1 microsecond') END,
-             $9::bigint + 1, $10, $1)`,
+               public.mvp_civil_day_start($7::pg_catalog.date + 1, $8) - interval '1 microsecond') END,
+             $9::pg_catalog.int8 + 1, $10, $1)`,
           [
             id,
             userId,
@@ -291,10 +291,10 @@ export class MvpRecoveryService {
       const {
         rows: [created],
       } = await client.query<RecoveryReceipt>(
-        `INSERT INTO mvp_expense_recoveries
+        `INSERT INTO public.mvp_expense_recoveries
           (id, user_id, account_id, check_id, transaction_id, action, declaration, evidence,
            external_source, external_reference, mvp_revision, mvp_write_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::bigint + 1, $12)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::pg_catalog.jsonb, $8, $9, $10, $11::pg_catalog.int8 + 1, $12)
          RETURNING ${receiptFields}`,
         [
           id,
@@ -385,7 +385,7 @@ export class MvpRecoveryService {
     } = await client.query<{ compatible: boolean }>(
       `SELECT declaration->>'amountMinor' = $2 AND declaration->>'day' = $3
          AND declaration->>'occurredAt' IS NOT DISTINCT FROM $4 AS compatible
-       FROM mvp_expense_recoveries WHERE id = $1`,
+       FROM public.mvp_expense_recoveries WHERE id = $1`,
       [existing.id, input.amountMinor, input.day, input.occurredAt],
     );
     if (
@@ -409,7 +409,7 @@ export class MvpRecoveryService {
     receipt: RecoveryReceipt,
   ) {
     await client.query(
-      'INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1, $2, $3, $4, $5::jsonb)',
+      'INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)',
       [randomUUID(), owner, key, hash, JSON.stringify(receipt)],
     );
   }

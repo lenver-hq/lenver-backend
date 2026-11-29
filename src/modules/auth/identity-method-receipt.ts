@@ -17,7 +17,7 @@ export class IdentityMethodReceipt {
     const {
       rows: [receipt],
     } = await db.query<{ action: IdentityMethodAction }>(
-      `SELECT action FROM identity_method_receipts
+      `SELECT action FROM public.identity_method_receipts
        WHERE user_id = $1 AND family_id = $2 AND operation_id = $3`,
       this.scope,
     );
@@ -31,7 +31,7 @@ export class IdentityMethodReceipt {
 
   async record(client: PoolClient): Promise<void> {
     await client.query(
-      `INSERT INTO identity_method_receipts (user_id, family_id, operation_id, action)
+      `INSERT INTO public.identity_method_receipts (user_id, family_id, operation_id, action)
        VALUES ($1, $2, $3, $4)`,
       [...this.scope, this.action],
     );

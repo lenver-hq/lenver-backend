@@ -18,9 +18,9 @@ describe('Accounts API (e2e)', () => {
 
   let app: INestApplication<App>;
   const query = jest.fn((text: string, parameters?: unknown[]) => {
-    if (text.includes('FROM refresh_sessions s'))
+    if (text.includes('FROM public.refresh_sessions s'))
       return Promise.resolve({ rows: [{ financialAccess: true }] });
-    if (text.includes('INSERT INTO accounts')) {
+    if (text.includes('INSERT INTO public.accounts')) {
       return Promise.resolve({
         rows: [
           {
@@ -93,7 +93,7 @@ describe('Accounts API (e2e)', () => {
       .expect(400);
     expect(
       query.mock.calls.filter(
-        ([sql]) => !sql.includes('FROM refresh_sessions s'),
+        ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
       ),
     ).toHaveLength(0);
   });
@@ -130,7 +130,7 @@ describe('Accounts API (e2e)', () => {
     expect(body.createdAt).toBe(account.created_at.toISOString());
     expect(
       query.mock.calls.find(([sql]) =>
-        sql.includes('INSERT INTO accounts'),
+        sql.includes('INSERT INTO public.accounts'),
       )?.[1],
     ).toEqual([expect.any(String), userId, 'Main', 'BRL']);
   });
@@ -177,7 +177,7 @@ describe('Accounts API (e2e)', () => {
         .expect(401);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
         ),
       ).toHaveLength(0);
     });
@@ -198,7 +198,7 @@ describe('Accounts API (e2e)', () => {
         .expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
         ),
       ).toHaveLength(0);
     });
@@ -221,7 +221,7 @@ describe('Accounts API (e2e)', () => {
         .expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
         ),
       ).toHaveLength(0);
     });
@@ -235,7 +235,7 @@ describe('Accounts API (e2e)', () => {
       await list().query({ view: 'resolved' }).expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
         ),
       ).toHaveLength(0);
     });

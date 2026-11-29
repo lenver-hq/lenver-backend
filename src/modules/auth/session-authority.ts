@@ -8,7 +8,7 @@ import type { DatabaseService } from '../../common/database/database.service';
 import type { AuthPrincipal } from './auth.types';
 
 export function lockHolder(client: PoolClient, userId: string) {
-  return client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [
+  return client.query('SELECT id FROM public.users WHERE id = $1 FOR UPDATE', [
     userId,
   ]);
 }
@@ -37,13 +37,13 @@ export async function sessionAuthority(
       `SELECT u.email,
             u.email_verified_at IS NOT NULL AS "passwordVerified",
             u.password_hash IS NOT NULL AS "hasPassword",
-            EXISTS (SELECT 1 FROM auth_identities i
+            EXISTS (SELECT 1 FROM public.auth_identities i
                     WHERE i.user_id = u.id AND i.revoked_at IS NULL
                       AND i.unlinked_at IS NULL) AS "hasApple",
             (i.id IS NOT NULL OR u.email_verified_at IS NOT NULL) AS "financialAccess"
-       FROM refresh_sessions s
-       JOIN users u ON u.id = s.user_id
-       LEFT JOIN auth_identities i ON i.id = s.auth_identity_id AND i.user_id = u.id
+       FROM public.refresh_sessions s
+       JOIN public.users u ON u.id = s.user_id
+       LEFT JOIN public.auth_identities i ON i.id = s.auth_identity_id AND i.user_id = u.id
        WHERE s.user_id = $1 AND s.family_id = $2 AND s.revoked_at IS NULL
          AND clock_timestamp() < LEAST(s.expires_at, s.family_expires_at)
          AND s.family_expires_at IS NOT NULL

@@ -45,7 +45,7 @@ describe('Application contract (e2e)', () => {
         });
       }
 
-      if (sql.includes('FROM refresh_sessions s')) {
+      if (sql.includes('FROM public.refresh_sessions s')) {
         return Promise.resolve({ rows: [{ financialAccess: true }] });
       }
 
@@ -57,11 +57,13 @@ describe('Application contract (e2e)', () => {
         return Promise.resolve({ rows: [{ exists: 1 }] });
       }
 
-      if (sql.startsWith('SELECT version FROM lenver_schema_version')) {
-        return Promise.resolve({ rows: [{ version: '20261127_v1_method_receipts' }] });
+      if (sql.startsWith('SELECT version FROM public.lenver_schema_version')) {
+        return Promise.resolve({
+          rows: [{ version: '20261128_v1_qualified_relations' }],
+        });
       }
 
-      if (sql.startsWith('INSERT INTO transactions')) {
+      if (sql.startsWith('INSERT INTO public.transactions')) {
         return Promise.resolve({
           rows: [
             {
@@ -79,7 +81,7 @@ describe('Application contract (e2e)', () => {
         });
       }
 
-      if (sql.startsWith('INSERT INTO idempotency_keys')) {
+      if (sql.startsWith('INSERT INTO public.idempotency_keys')) {
         const responseJSON = parameters?.[4] as string;
         const response: unknown = JSON.parse(responseJSON);
         idempotencyResults.set(
@@ -218,7 +220,7 @@ describe('Application contract (e2e)', () => {
     );
     expect(
       query.mock.calls.filter(([sql]) =>
-        String(sql).includes('INSERT INTO transactions'),
+        String(sql).includes('INSERT INTO public.transactions'),
       ),
     ).toHaveLength(1);
   });

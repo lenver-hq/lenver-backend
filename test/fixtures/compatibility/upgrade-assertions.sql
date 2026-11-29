@@ -27,7 +27,7 @@ BEGIN
     RAISE EXCEPTION 'upgrade did not preserve the confirmed opening base';
   END IF;
 
-  IF (SELECT version FROM lenver_schema_version WHERE singleton = true) IS DISTINCT FROM '20261127_v1_method_receipts' THEN
+  IF (SELECT version FROM lenver_schema_version WHERE singleton = true) IS DISTINCT FROM '20261128_v1_qualified_relations' THEN
     RAISE EXCEPTION 'upgrade schema marker does not match';
   END IF;
 END

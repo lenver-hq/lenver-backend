@@ -96,7 +96,7 @@ export class AuthService {
     try {
       await client.query('BEGIN');
       await client.query(
-        `INSERT INTO users (id, email, password_hash) VALUES ($1, $2, $3)`,
+        `INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, $3)`,
         [userId, dto.email, passwordHash],
       );
       await this.insertRefreshSession(
@@ -122,7 +122,7 @@ export class AuthService {
 
   async login(dto: CredentialsDto): Promise<AuthResponse> {
     const result = await this.db.query<UserRow>(
-      `SELECT id, password_hash FROM users WHERE email = $1`,
+      `SELECT id, password_hash FROM public.users WHERE email = $1`,
       [dto.email],
     );
     const user = result.rows[0];
@@ -136,7 +136,7 @@ export class AuthService {
 
     return this.holderTransaction(user.id, async (client) => {
       const current = await client.query<UserRow>(
-        'SELECT id, password_hash FROM users WHERE id = $1 AND email = $2',
+        'SELECT id, password_hash FROM public.users WHERE id = $1 AND email = $2',
         [user.id, dto.email],
       );
       if (current.rows[0]?.password_hash !== user.password_hash) {
@@ -219,8 +219,8 @@ export class AuthService {
       await sessionAuthority(client, principal);
       if (await receipt?.exists(client)) return;
       const result = await client.query(
-        `SELECT 1 FROM refresh_sessions s
-         JOIN auth_identities i ON i.id = s.auth_identity_id
+        `SELECT 1 FROM public.refresh_sessions s
+         JOIN public.auth_identities i ON i.id = s.auth_identity_id
          WHERE s.user_id = $1 AND s.family_id = $2 AND s.revoked_at IS NULL
            AND i.provider = 'apple' AND i.provider_subject = $3`,
         [principal.userId, principal.familyId, authorization.subject],
@@ -314,7 +314,7 @@ export class AuthService {
           !identity.unlinked_at
         ) {
           await client.query(
-            'UPDATE auth_identities SET revoked_at = clock_timestamp() WHERE id = $1',
+            'UPDATE public.auth_identities SET revoked_at = clock_timestamp() WHERE id = $1',
             [identity.id],
           );
           await this.revokeAppleSessions(client, identity.id);
@@ -337,20 +337,20 @@ export class AuthService {
               );
             }
             await client.query(
-              'UPDATE auth_identities SET last_provider_validation_at = clock_timestamp() WHERE id = $1',
+              'UPDATE public.auth_identities SET last_provider_validation_at = clock_timestamp() WHERE id = $1',
               [identity.id],
             );
           }
         } else {
           const password = await client.query(
-            'SELECT 1 FROM users WHERE id = $1 AND password_hash IS NOT NULL',
+            'SELECT 1 FROM public.users WHERE id = $1 AND password_hash IS NOT NULL',
             [session.user_id],
           );
           if (!password.rowCount) return;
         }
 
         await client.query(
-          'UPDATE refresh_sessions SET revoked_at = clock_timestamp() WHERE token_hash = $1',
+          'UPDATE public.refresh_sessions SET revoked_at = clock_timestamp() WHERE token_hash = $1',
           [hash],
         );
         const next = this.newRefreshToken();
@@ -383,7 +383,7 @@ export class AuthService {
     const result = await db.query<RefreshSessionRow>(
       `SELECT user_id, auth_identity_id, family_id, family_expires_at, revoked_at,
               clock_timestamp() >= LEAST(expires_at, family_expires_at) AS expired
-       FROM refresh_sessions WHERE token_hash = $1`,
+       FROM public.refresh_sessions WHERE token_hash = $1`,
       [hash],
     );
     return result.rows[0];
@@ -396,7 +396,7 @@ export class AuthService {
     const result = await db.query<AppleIdentityRefreshRow>(
       `SELECT id, provider_subject, provider_refresh_token_ciphertext, revoked_at, unlinked_at,
               COALESCE(last_provider_validation_at <= clock_timestamp() - interval '24 hours', true) AS validation_due
-       FROM auth_identities WHERE id = $1 AND provider = 'apple'`,
+       FROM public.auth_identities WHERE id = $1 AND provider = 'apple'`,
       [id],
     );
     return result.rows[0];
@@ -467,7 +467,7 @@ export class AuthService {
     identityId: string,
   ): Promise<void> {
     await client.query(
-      `UPDATE refresh_sessions SET revoked_at = COALESCE(revoked_at, now())
+      `UPDATE public.refresh_sessions SET revoked_at = COALESCE(revoked_at, now())
        WHERE auth_identity_id = $1`,
       [identityId],
     );
@@ -490,7 +490,7 @@ export class AuthService {
     familyId: string,
   ): Promise<void> {
     await client.query(
-      `UPDATE refresh_sessions SET revoked_at = clock_timestamp()
+      `UPDATE public.refresh_sessions SET revoked_at = clock_timestamp()
        WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL`,
       [userId, familyId],
     );
@@ -600,7 +600,7 @@ export class AuthService {
       const existing = await client.query<AuthIdentityRow>(
         `
           SELECT id, user_id, unlinked_at
-          FROM auth_identities
+          FROM public.auth_identities
           WHERE provider = 'apple' AND provider_subject = $1
         `,
         [authorization.subject],
@@ -618,7 +618,7 @@ export class AuthService {
         );
         await client.query(
           `
-            UPDATE auth_identities
+            UPDATE public.auth_identities
             SET provider_email = COALESCE($1, provider_email),
                 is_private_email = CASE
                   WHEN $1 IS NULL THEN is_private_email
@@ -639,7 +639,7 @@ export class AuthService {
       } else {
         if (authorization.email) {
           const collision = await client.query(
-            'SELECT 1 FROM users WHERE email = $1',
+            'SELECT 1 FROM public.users WHERE email = $1',
             [authorization.email],
           );
           if (collision.rowCount) throw accountLinkRequired();
@@ -652,12 +652,12 @@ export class AuthService {
           identityId,
         );
         await client.query(
-          'INSERT INTO users (id, email, password_hash) VALUES ($1, $2, NULL)',
+          'INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, NULL)',
           [userId, authorization.email ?? null],
         );
         await client.query(
           `
-            INSERT INTO auth_identities (
+            INSERT INTO public.auth_identities (
               id, user_id, provider, provider_subject, provider_email,
               is_private_email, provider_refresh_token_ciphertext,
               last_provider_validation_at
@@ -722,7 +722,7 @@ export class AuthService {
       const existing = await client.query<AuthIdentityRow>(
         `
           SELECT id, user_id, unlinked_at
-          FROM auth_identities
+          FROM public.auth_identities
           WHERE provider = 'apple' AND provider_subject = $1
         `,
         [authorization.subject],
@@ -742,7 +742,7 @@ export class AuthService {
       if (identity) {
         await client.query(
           `
-            UPDATE auth_identities
+            UPDATE public.auth_identities
             SET provider_email = COALESCE($1, provider_email),
                 is_private_email = CASE
                   WHEN $1 IS NULL THEN is_private_email
@@ -765,7 +765,7 @@ export class AuthService {
       } else {
         await client.query(
           `
-            INSERT INTO auth_identities (
+            INSERT INTO public.auth_identities (
               id, user_id, provider, provider_subject, provider_email,
               is_private_email, provider_refresh_token_ciphertext,
               last_provider_validation_at
@@ -856,7 +856,7 @@ export class AuthService {
     verified = true,
   ): Promise<string> {
     const result = await this.db.query<UserRow>(
-      'SELECT password_hash FROM users WHERE id = $1 AND ($2 = false OR email_verified_at IS NOT NULL)',
+      'SELECT password_hash FROM public.users WHERE id = $1 AND ($2 = false OR email_verified_at IS NOT NULL)',
       [userId, verified],
     );
     const hash = result.rows[0]?.password_hash;
@@ -872,7 +872,7 @@ export class AuthService {
     hash: string,
   ): Promise<void> {
     const result = await client.query(
-      'SELECT 1 FROM users WHERE id = $1 AND password_hash = $2 AND email_verified_at IS NOT NULL',
+      'SELECT 1 FROM public.users WHERE id = $1 AND password_hash = $2 AND email_verified_at IS NOT NULL',
       [userId, hash],
     );
     if (!result.rowCount) throw new ForbiddenException('Invalid method proof');
@@ -898,7 +898,7 @@ export class AuthService {
       if (await receipt?.exists(client)) return;
       await this.assertPasswordUnchanged(client, principal.userId, hash);
       const result = await client.query<{ id: string }>(
-        `UPDATE auth_identities SET unlinked_at = clock_timestamp(),
+        `UPDATE public.auth_identities SET unlinked_at = clock_timestamp(),
                 revoked_at = COALESCE(revoked_at, clock_timestamp()),
                 provider_refresh_token_ciphertext = NULL
          WHERE user_id = $1 AND provider = 'apple' AND unlinked_at IS NULL
@@ -952,7 +952,7 @@ export class AuthService {
   ): Promise<void> {
     await client.query(
       `
-        INSERT INTO refresh_sessions (
+        INSERT INTO public.refresh_sessions (
           id, user_id, auth_identity_id, family_id, token_hash, expires_at, family_expires_at
         ) VALUES ($1, $2, $3, $4, $5, clock_timestamp() + interval '720 hours',
                   COALESCE($6, clock_timestamp() + interval '2160 hours'))

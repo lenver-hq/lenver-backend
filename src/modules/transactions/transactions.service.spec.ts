@@ -63,7 +63,7 @@ describe('TransactionsService', () => {
       .fn<Promise<{ query: typeof query; release: typeof release }>, []>()
       .mockResolvedValue({
         query: (text: string, params?: unknown[]) =>
-          text.startsWith('SELECT id FROM users')
+          text.startsWith('SELECT id FROM public.users')
             ? Promise.resolve({ rows: [{ id: userId }] })
             : params
               ? query(text, params)
@@ -100,7 +100,7 @@ describe('TransactionsService', () => {
     ).resolves.toEqual(response);
 
     const idempotencyInsertParameters = query.mock.calls.find(([sql]) =>
-      sql.includes('INSERT INTO idempotency_keys'),
+      sql.includes('INSERT INTO public.idempotency_keys'),
     )?.[1];
     if (typeof idempotencyInsertParameters?.[4] !== 'string') {
       throw new Error('Expected a serialized idempotency response');
@@ -202,7 +202,7 @@ describe('TransactionsService', () => {
 
     await service.createTransaction(dto, idempotencyKey, userId);
     const parameters = query.mock.calls.find(([sql]) =>
-      sql.includes('INSERT INTO idempotency_keys'),
+      sql.includes('INSERT INTO public.idempotency_keys'),
     )?.[1];
     if (typeof parameters?.[3] !== 'string') {
       throw new Error('Expected the request hash insert parameter');

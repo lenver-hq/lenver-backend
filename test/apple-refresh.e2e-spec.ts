@@ -30,11 +30,11 @@ describe('Refresh public contract (e2e)', () => {
   const query = jest.fn((sql: string): Promise<{ rows: unknown[] }> => {
     if (sql === 'BEGIN') originalRevocation = session.revoked_at;
     if (sql === 'ROLLBACK') session.revoked_at = originalRevocation;
-    if (sql.includes('FROM auth_identities'))
+    if (sql.includes('FROM public.auth_identities'))
       return Promise.resolve({ rows: [{ ...identity, validation_due: due }] });
-    if (sql.includes('FROM refresh_sessions'))
+    if (sql.includes('FROM public.refresh_sessions'))
       return Promise.resolve({ rows: [session] });
-    if (sql.includes('UPDATE refresh_sessions'))
+    if (sql.includes('UPDATE public.refresh_sessions'))
       session.revoked_at = new Date();
     return Promise.resolve({ rows: [], rowCount: 1 });
   });

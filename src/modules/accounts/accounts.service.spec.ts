@@ -68,7 +68,7 @@ describe('AccountsService', () => {
     });
 
     const match = query.mock.calls.find(([sql]) =>
-      sql.includes('INSERT INTO accounts'),
+      sql.includes('INSERT INTO public.accounts'),
     );
     const [sql, parameters] = match ?? [];
     if (!parameters) {
@@ -76,7 +76,7 @@ describe('AccountsService', () => {
     }
 
     expect(parameters).toEqual([expect.any(String), userId, 'Main', 'BRL']);
-    expect(sql).toContain('INSERT INTO accounts');
+    expect(sql).toContain('INSERT INTO public.accounts');
     expect(sql).not.toContain('categories');
     expect(sql).not.toContain('transactions');
   });

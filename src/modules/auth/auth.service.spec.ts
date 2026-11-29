@@ -56,11 +56,11 @@ describe('AuthService Apple linking', () => {
     const client = {
       query: jest.fn((text: string) => {
         queries.push(text);
-        if (text.includes('FROM refresh_sessions s'))
+        if (text.includes('FROM public.refresh_sessions s'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
-        if (text.includes('FROM auth_identities'))
+        if (text.includes('FROM public.auth_identities'))
           return Promise.resolve({ rows: [] });
         return Promise.resolve({ rows: [] });
       }),
@@ -92,7 +92,9 @@ describe('AuthService Apple linking', () => {
       dto.nonce,
     );
     expect(
-      queries.some((query) => query.includes('INSERT INTO refresh_sessions')),
+      queries.some((query) =>
+        query.includes('INSERT INTO public.refresh_sessions'),
+      ),
     ).toBe(false);
     expect(client.query).toHaveBeenCalledWith('COMMIT');
   });
@@ -103,13 +105,13 @@ describe('AuthService Apple linking', () => {
   ])('maps only expected identity constraint %s to 409', async (constraint) => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM refresh_sessions s'))
+        if (text.includes('FROM public.refresh_sessions s'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
-        if (text.includes('FROM auth_identities'))
+        if (text.includes('FROM public.auth_identities'))
           return Promise.resolve({ rows: [] });
-        if (text.includes('INSERT INTO auth_identities')) {
+        if (text.includes('INSERT INTO public.auth_identities')) {
           const error = new Error('unique violation') as Error & {
             code: string;
             constraint: string;
@@ -147,13 +149,13 @@ describe('AuthService Apple linking', () => {
   it('keeps unexpected unique violations internal', async () => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM refresh_sessions s'))
+        if (text.includes('FROM public.refresh_sessions s'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
-        if (text.includes('FROM auth_identities'))
+        if (text.includes('FROM public.auth_identities'))
           return Promise.resolve({ rows: [] });
-        if (text.includes('INSERT INTO auth_identities')) {
+        if (text.includes('INSERT INTO public.auth_identities')) {
           const error = new Error('unique violation') as Error & {
             code: string;
             constraint: string;

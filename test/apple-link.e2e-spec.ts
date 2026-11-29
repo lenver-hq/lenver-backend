@@ -17,11 +17,11 @@ let testApp: INestApplication<App>;
 describe('Apple linking API (e2e)', () => {
   const exchangeAuthorizationCode = jest.fn();
   const query = jest.fn((text: string) => {
-    if (text.includes('FROM refresh_sessions s'))
+    if (text.includes('FROM public.refresh_sessions s'))
       return Promise.resolve({ rows: [{ financialAccess: true }] });
     if (text.includes('password_hash = $2'))
       return Promise.resolve({ rowCount: 1 });
-    if (text.includes('FROM auth_identities'))
+    if (text.includes('FROM public.auth_identities'))
       return Promise.resolve({ rows: [] });
     return Promise.resolve({ rows: [] });
   });

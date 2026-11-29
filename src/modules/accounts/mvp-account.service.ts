@@ -37,7 +37,7 @@ export interface MvpAccountSummary {
 
 export const summarySql = (cut = 'statement_timestamp()') => `
   WITH params AS (
-    SELECT $1::uuid AS principal, $2::uuid AS target, ${cut} AS cut
+    SELECT $1::pg_catalog.uuid AS principal, $2::pg_catalog.uuid AS target, ${cut} AS cut
   )
   SELECT p.principal AS "principalId",
     to_char(p.cut AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "asOf",
@@ -48,8 +48,8 @@ export const summarySql = (cut = 'statement_timestamp()') => `
     CASE WHEN p.target IS NULL AND a.id IS NULL THEN COALESCE((
       SELECT jsonb_agg(jsonb_build_object('id', l.id, 'name', l.name,
         'currency', l.currency, 'createdAt', l.created_at) ORDER BY l.created_at, l.id)
-      FROM accounts l WHERE l.user_id = p.principal AND l.currency = 'BRL'
-    ), '[]'::jsonb) ELSE '[]'::jsonb END AS "legacyAccounts",
+      FROM public.accounts l WHERE l.user_id = p.principal AND l.currency = 'BRL'
+    ), '[]'::pg_catalog.jsonb) ELSE '[]'::pg_catalog.jsonb END AS "legacyAccounts",
     CASE
       WHEN a.id IS NULL THEN 'no_account'
       WHEN m.account_id IS NULL THEN 'base_required'
@@ -57,18 +57,18 @@ export const summarySql = (cut = 'statement_timestamp()') => `
       ELSE 'available'
     END AS status,
     CASE WHEN m.account_id IS NOT NULL THEN
-      jsonb_build_object('baseMinor', m.base_minor::text,
+      jsonb_build_object('baseMinor', m.base_minor::pg_catalog.text,
         'coverageStart', to_char(m.coverage_start AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'),
         'referenceZone', m.reference_zone, 'confirmedAt', m.confirmed_at)
     END AS base,
     CASE WHEN m.base_suspended THEN true END AS "baseSuspended",
     CASE WHEN NOT m.base_suspended THEN
-      mvp_balance_at(p.principal, m.account_id, m.base_minor, m.coverage_start, p.cut)::text END AS "balanceMinor",
-    m.revision::text AS revision
+      public.mvp_balance_at(p.principal, m.account_id, m.base_minor, m.coverage_start, p.cut)::pg_catalog.text END AS "balanceMinor",
+    m.revision::pg_catalog.text AS revision
   FROM params p
-  LEFT JOIN mvp_accounts m ON m.user_id = p.principal
+  LEFT JOIN public.mvp_accounts m ON m.user_id = p.principal
     AND (p.target IS NULL OR m.account_id = p.target)
-  LEFT JOIN accounts a ON a.id = COALESCE(p.target, m.account_id)
+  LEFT JOIN public.accounts a ON a.id = COALESCE(p.target, m.account_id)
     AND a.user_id = p.principal AND a.currency = 'BRL'
 `;
 
@@ -89,32 +89,32 @@ interface HistoryCursor {
 
 const historySql = `
   WITH summary AS (
-    ${summarySql('COALESCE($3::timestamptz, statement_timestamp())')}
+    ${summarySql('COALESCE($3::pg_catalog.timestamptz, statement_timestamp())')}
   )
   SELECT to_jsonb(s) AS summary,
     COALESCE(s.revision, (
-      SELECT md5(COALESCE(string_agg(t.id::text || ':' || t.xmin::text, ',' ORDER BY t.id), ''))
-      FROM transactions t WHERE t.user_id = $1 AND t.account_id = $2
+      SELECT md5(COALESCE(string_agg(t.id::pg_catalog.text || ':' || t.xmin::pg_catalog.text, ',' ORDER BY t.id), ''))
+      FROM public.transactions t WHERE t.user_id = $1 AND t.account_id = $2
     )) AS version,
-    COALESCE(entries.items, '[]'::jsonb) AS entries
+    COALESCE(entries.items, '[]'::pg_catalog.jsonb) AS entries
   FROM summary s
   LEFT JOIN LATERAL (
     SELECT jsonb_agg(to_jsonb(page) ORDER BY page."occurredAt" DESC, page.id DESC) AS items
     FROM (
-      SELECT t.id, t.account_id AS "accountId", t.type, t.amount_minor::text AS "amountMinor",
-        t.currency, t.description, t.audit_action AS "auditAction", t.occurrence_day::text AS "occurrenceDay",
+      SELECT t.id, t.account_id AS "accountId", t.type, t.amount_minor::pg_catalog.text AS "amountMinor",
+        t.currency, t.description, t.audit_action AS "auditAction", t.occurrence_day::pg_catalog.text AS "occurrenceDay",
         t.occurrence_zone AS "occurrenceZone",
         to_char(t.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt",
         to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt",
         CASE
           WHEN s.base IS NULL THEN 'no_base'
-          WHEN t.occurred_at < (s.base->>'coverageStart')::timestamptz THEN 'before_base'
-          WHEN COALESCE(t.latest_occurrence_at, t.occurred_at) > s."asOf"::timestamptz THEN 'after_cut'
+          WHEN t.occurred_at < (s.base->>'coverageStart')::pg_catalog.timestamptz THEN 'before_base'
+          WHEN COALESCE(t.latest_occurrence_at, t.occurred_at) > s."asOf"::pg_catalog.timestamptz THEN 'after_cut'
           ELSE 'covered'
         END AS coverage
-      FROM mvp_effective_movements t
+      FROM public.mvp_effective_movements t
       WHERE s.account IS NOT NULL AND t.user_id = $1 AND t.account_id = $2
-        AND ($4::timestamptz IS NULL OR (t.occurred_at, t.id) < ($4, $5::uuid))
+        AND ($4::pg_catalog.timestamptz IS NULL OR (t.occurred_at, t.id) < ($4, $5::pg_catalog.uuid))
       ORDER BY t.occurred_at DESC, t.id DESC LIMIT 51
     ) page
   ) entries ON true
@@ -214,8 +214,8 @@ export class MvpAccountService {
     const {
       rows: [state],
     } = await this.db.query<{ active: boolean; future: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM mvp_accounts WHERE user_id = $1) AS active,
-        $2::timestamptz > statement_timestamp() AS future`,
+      `SELECT EXISTS (SELECT 1 FROM public.mvp_accounts WHERE user_id = $1) AS active,
+        $2::pg_catalog.timestamptz > statement_timestamp() AS future`,
       [userId, terms.coverageStart],
     );
     if (state.future) {
@@ -258,7 +258,7 @@ export class MvpAccountService {
         request_hash: string;
         response: MvpAccountSummary;
       }>(
-        'SELECT request_hash, response FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
         [userId, key],
       );
       if (receipt) {
@@ -274,7 +274,7 @@ export class MvpAccountService {
 
       if (terms.accountId) {
         const { rowCount } = await client.query(
-          "SELECT 1 FROM accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL'",
+          "SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL'",
           [userId, terms.accountId],
         );
         if (!rowCount) {
@@ -287,7 +287,7 @@ export class MvpAccountService {
       }
 
       const active = await client.query(
-        'SELECT 1 FROM mvp_accounts WHERE user_id = $1',
+        'SELECT 1 FROM public.mvp_accounts WHERE user_id = $1',
         [userId],
       );
       if (active.rowCount) {
@@ -299,12 +299,12 @@ export class MvpAccountService {
 
       const accountId = randomUUID();
       await client.query(
-        "INSERT INTO accounts (id, user_id, name, currency) VALUES ($1, $2, 'Conta pessoal', 'BRL')",
+        "INSERT INTO public.accounts (id, user_id, name, currency) VALUES ($1, $2, 'Conta pessoal', 'BRL')",
         [accountId, userId],
       );
       const opened = await client.query(
-        `INSERT INTO mvp_accounts (user_id, account_id, base_minor, coverage_start, reference_zone)
-         SELECT $1, $2, $3, $4, $5 WHERE $4::timestamptz <= statement_timestamp()`,
+        `INSERT INTO public.mvp_accounts (user_id, account_id, base_minor, coverage_start, reference_zone)
+         SELECT $1, $2, $3, $4, $5 WHERE $4::pg_catalog.timestamptz <= statement_timestamp()`,
         [
           userId,
           accountId,
@@ -323,8 +323,8 @@ export class MvpAccountService {
         rows: [summary],
       } = await client.query<MvpAccountSummary>(summarySql(), [userId, null]);
       await client.query(
-        `INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::jsonb)`,
+        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
+         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
         [randomUUID(), userId, key, hash, JSON.stringify(summary)],
       );
       await commitFinancialWrite(client, principal);

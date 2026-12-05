@@ -4,7 +4,7 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService } from '../src/common/database/database.service';
+import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
 
 describe('Accounts API (e2e)', () => {
   const userId = '10000000-0000-4000-8000-000000000010';
@@ -18,7 +18,7 @@ describe('Accounts API (e2e)', () => {
 
   let app: INestApplication<App>;
   const query = jest.fn((text: string, parameters?: unknown[]) => {
-    if (text.includes('FROM public.refresh_sessions s'))
+    if (text.includes('FROM public.lenver_session_authority'))
       return Promise.resolve({ rows: [{ financialAccess: true }] });
     if (text.includes('INSERT INTO public.accounts')) {
       return Promise.resolve({
@@ -45,6 +45,11 @@ describe('Accounts API (e2e)', () => {
       imports: [AppModule],
     })
       .overrideProvider(DatabaseService)
+      .useValue({
+        query,
+        getClient: jest.fn().mockResolvedValue({ query, release: jest.fn() }),
+      })
+      .overrideProvider(IdentityDatabaseService)
       .useValue({
         query,
         getClient: jest.fn().mockResolvedValue({ query, release: jest.fn() }),
@@ -93,7 +98,7 @@ describe('Accounts API (e2e)', () => {
       .expect(400);
     expect(
       query.mock.calls.filter(
-        ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
+        ([sql]) => !sql.includes('FROM public.lenver_session_authority'),
       ),
     ).toHaveLength(0);
   });
@@ -177,7 +182,7 @@ describe('Accounts API (e2e)', () => {
         .expect(401);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.lenver_session_authority'),
         ),
       ).toHaveLength(0);
     });
@@ -198,7 +203,7 @@ describe('Accounts API (e2e)', () => {
         .expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.lenver_session_authority'),
         ),
       ).toHaveLength(0);
     });
@@ -221,7 +226,7 @@ describe('Accounts API (e2e)', () => {
         .expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.lenver_session_authority'),
         ),
       ).toHaveLength(0);
     });
@@ -235,7 +240,7 @@ describe('Accounts API (e2e)', () => {
       await list().query({ view: 'resolved' }).expect(400);
       expect(
         query.mock.calls.filter(
-          ([sql]) => !sql.includes('FROM public.refresh_sessions s'),
+          ([sql]) => !sql.includes('FROM public.lenver_session_authority'),
         ),
       ).toHaveLength(0);
     });

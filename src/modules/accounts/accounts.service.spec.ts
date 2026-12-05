@@ -11,7 +11,7 @@ describe('AccountsService', () => {
     id: '10000000-0000-4000-8000-000000000001',
     name: 'Main',
     currency: 'BRL',
-    created_at: new Date('2026-09-10T15:00:00.000Z'),
+    created_at: '2026-09-10T15:00:00.123456Z',
   };
 
   let service: AccountsService;
@@ -50,7 +50,7 @@ describe('AccountsService', () => {
         id: account.id,
         name: account.name,
         currency: account.currency,
-        createdAt: account.created_at.toISOString(),
+        createdAt: account.created_at,
       },
     ]);
     expect(query.mock.calls[0][1]).toEqual([userId]);

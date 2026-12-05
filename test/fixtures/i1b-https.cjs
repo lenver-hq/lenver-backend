@@ -92,22 +92,20 @@ async function main() {
                       'fixture second write committed; discarding response on TLS connection',
                     );
                   } else if (held.key === key) {
-                    const sameBody = held.requestBytes.equals(requestBytes);
-                    const sameReceipt = isDeepStrictEqual(
-                      held.response,
-                      JSON.parse(responseBytes.toString()),
-                    );
-                    console.log(
-                      `fixture replay sameKey=true sameBody=${sameBody} sameReceipt=${sameReceipt} delivered=${resume}`,
-                    );
-                    if (!sameBody || !sameReceipt) {
-                      res.writeHead(500).end();
-                      return;
-                    }
+                    return res.writeHead(500).end();
                   }
-                  if (held?.key === key && !resume) {
-                    req.socket.destroy();
-                    return;
+                  if (held?.key === key) return req.socket.destroy();
+                }
+                if (req.url === '/mvp/transactions/receipt' &&
+                    held?.key === key && reply.statusCode === 200) {
+                  if (!held.requestBytes.equals(requestBytes) ||
+                      !isDeepStrictEqual(held.response, JSON.parse(responseBytes).receipt)) {
+                    return res.writeHead(500).end();
+                  }
+                  console.log(`fixture canonical receipt lookup matched frozen terms; delivered=${resume}`);
+                  if (!resume) {
+                    return res.writeHead(200, { 'Content-Type': 'application/json' })
+                      .end('{"receipt":null}');
                   }
                 }
                 res.writeHead(reply.statusCode, reply.headers);

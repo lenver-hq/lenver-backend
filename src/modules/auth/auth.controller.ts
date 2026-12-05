@@ -21,6 +21,7 @@ import { AppleAuthenticationDto } from './dto/apple-authentication.dto';
 import { RefreshTokenDto } from './dto/refresh-token.dto';
 
 import { IdentityService } from './identity.service';
+import { assertSyntheticDeviceDevelopmentEmail } from './identity-email-delivery';
 import {
   AppleLinkDto,
   ChangePendingEmailDto,
@@ -42,6 +43,7 @@ export class AuthController {
 
   @Post('register')
   register(@Body() dto: CredentialsDto): Promise<AuthResponse> {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.authService.register(dto);
   }
 
@@ -111,6 +113,7 @@ export class AuthController {
   @Post('recovery')
   @HttpCode(HttpStatus.ACCEPTED)
   requestRecovery(@Body() dto: EmailDto) {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.identity.requestRecovery(dto.email);
   }
 
@@ -141,6 +144,7 @@ export class AuthController {
     @Req() request: AuthenticatedRequest,
     @Body() dto: ChangePendingEmailDto,
   ) {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.identity.changePendingEmail(
       request.principal,
       dto.email,
@@ -156,6 +160,7 @@ export class AuthController {
     @Body() dto: RequestPasswordLinkDto,
   ) {
     if (!dto.consent) throw new BadRequestException('Consent required');
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.identity.requestPasswordLink(request.principal, dto.email, dto);
   }
 

@@ -4,7 +4,7 @@ import { randomUUID } from 'crypto';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService } from '../src/common/database/database.service';
+import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AppleRefreshTokenCipherService } from '../src/modules/auth/apple-refresh-token-cipher.service';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
@@ -51,6 +51,8 @@ describe('Refresh public contract (e2e)', () => {
     ).toString('base64url');
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(DatabaseService)
+      .useValue({ query, getClient: jest.fn().mockResolvedValue(client) })
+      .overrideProvider(IdentityDatabaseService)
       .useValue({ query, getClient: jest.fn().mockResolvedValue(client) })
       .overrideProvider(AppleTokenService)
       .useValue({ validateRefreshToken })

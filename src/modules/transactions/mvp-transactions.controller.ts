@@ -3,6 +3,7 @@ import {
   Controller,
   Header,
   Headers,
+  HttpCode,
   Post,
   Req,
   UseGuards,
@@ -16,6 +17,43 @@ import { TransactionsService } from './transactions.service';
 @UseGuards(AuthGuard)
 export class MvpTransactionsController {
   constructor(private readonly transactions: TransactionsService) {}
+
+  @Post('receipt')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async lookupTransactionReceipt(
+    @Req() { principal }: AuthenticatedRequest,
+    @Headers('idempotency-key') key: string,
+    @Body() dto: MvpTransactionDto,
+  ) {
+    return {
+      receipt: await this.transactions.registerMvp(
+        dto,
+        key,
+        principal.userId,
+        principal,
+        true,
+      ),
+    };
+  }
+
+  @Post('reserve')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async reserve(
+    @Body() dto: MvpTransactionDto,
+    @Headers('idempotency-key') key: string,
+    @Req() { principal }: AuthenticatedRequest,
+  ) {
+    return {
+      intent: await this.transactions.reserveMvp(
+        dto,
+        key,
+        principal.userId,
+        principal,
+      ),
+    };
+  }
 
   @Post()
   @Header('Cache-Control', 'no-store')

@@ -1,3 +1,4 @@
+import { lookupMvpReceipt } from './mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -20,6 +21,10 @@ import type {
   MvpCheckInput,
   MvpCheckQuery,
 } from './mvp-check.dto';
+import {
+  MvpWriteIntentService,
+  type MvpIntentReservation,
+} from './mvp-write-intent.service';
 
 export interface MvpCheckReceipt extends MvpCheckInput {
   id: string;
@@ -36,10 +41,19 @@ export interface MvpCheckEntry extends MvpCheckReceipt {
   remainingDifferenceMinor: string | null;
   status: 'open' | 'coincident' | 'unavailable';
   resolutionStatus:
-    'open' | 'coincident' | 'partially_explained' | 'resolved' | 'unavailable';
+    | 'open'
+    | 'coincident'
+    | 'partially_explained'
+    | 'resolved'
+    | 'unavailable'
+    | 'reopened'
+    | 'after_numerical_match';
   supersededBy: string | null;
   replacesCheckId: string | null;
   replacementReason: string | null;
+  replacesReason: string | null;
+  supersededReason: string | null;
+  hasAttributions: boolean;
 }
 
 export const receiptFields = `
@@ -61,32 +75,49 @@ const checksSql = `
     COALESCE(page.entries, '[]'::pg_catalog.jsonb) AS entries
   FROM summary s
   LEFT JOIN LATERAL (
-    SELECT jsonb_agg(to_jsonb(entry) ORDER BY entry."referenceAt" DESC, entry."createdAt" DESC, entry.id DESC) AS entries
+    SELECT jsonb_agg(to_jsonb(entry) ORDER BY entry."referenceAt" DESC, entry."createdAt" DESC, entry.id ASC) AS entries
     FROM (
       SELECT ${receiptFields}, cut.balance::pg_catalog.text AS "calculatedAtReferenceMinor",
         (cut.balance - c.observed_minor)::pg_catalog.text AS "remainingDifferenceMinor",
         CASE WHEN cut.balance IS NULL THEN 'unavailable'
           WHEN cut.balance = c.observed_minor THEN 'coincident' ELSE 'open' END AS status,
-        CASE WHEN cut.balance IS NULL THEN 'unavailable' ELSE
-          public.mvp_recovery_status(c.original_difference_minor, cut.balance - c.observed_minor,
-            public.mvp_recovery_delta(c.id, c.mvp_revision)) END AS "resolutionStatus",
-        (SELECT x.replacement_id FROM public.mvp_check_replacements x WHERE x.original_id = c.id) AS "supersededBy",
-        (SELECT x.original_id FROM public.mvp_check_replacements x WHERE x.replacement_id = c.id) AS "replacesCheckId",
-        (SELECT x.reason FROM public.mvp_check_replacements x WHERE x.replacement_id = c.id OR x.original_id = c.id
-          ORDER BY (x.original_id = c.id) DESC LIMIT 1) AS "replacementReason"
+        COALESCE(public.mvp_recovery_episode_status(c.id, s.revision::pg_catalog.int8,
+          classification.status), classification.status) AS "resolutionStatus",
+        successor.replacement_id AS "supersededBy",
+        predecessor.original_id AS "replacesCheckId",
+        COALESCE(successor.outgoing_reason, predecessor.incoming_reason) AS "replacementReason",
+        predecessor.incoming_reason AS "replacesReason", successor.outgoing_reason AS "supersededReason",
+        EXISTS (SELECT 1 FROM public.mvp_expense_recoveries r WHERE r.check_id = c.id) AS "hasAttributions"
       FROM public.mvp_balance_checks c
+      LEFT JOIN LATERAL (
+        SELECT x.original_id, x.reason AS incoming_reason
+        FROM public.mvp_check_replacements x WHERE x.replacement_id = c.id
+      ) predecessor ON true
+      LEFT JOIN LATERAL (
+        SELECT x.replacement_id, x.reason AS outgoing_reason
+        FROM public.mvp_check_replacements x WHERE x.original_id = c.id
+      ) successor ON true
       CROSS JOIN LATERAL (
         SELECT CASE WHEN s.status = 'available' THEN
           public.mvp_balance_at(c.user_id, c.account_id, (s.base->>'baseMinor')::pg_catalog.int8,
             (s.base->>'coverageStart')::pg_catalog.timestamptz, c.reference_at) END AS balance
       ) cut
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN cut.balance IS NULL THEN 'unavailable' ELSE
+          public.mvp_recovery_status(c.original_difference_minor, cut.balance - c.observed_minor,
+            public.mvp_recovery_delta(c.id, c.mvp_revision)) END AS status
+      ) classification
       WHERE c.user_id = $1 AND c.account_id = $2 AND s.revision IS NOT NULL
         AND ($4::pg_catalog.text IS NULL OR s.revision = $4)
         AND (NOT $5::pg_catalog.bool OR (cut.balance <> c.observed_minor AND NOT EXISTS
           (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id)))
-        AND ($3::pg_catalog.uuid IS NULL OR (c.reference_at, c.created_at, c.id) <
-          (SELECT reference_at, created_at, id FROM anchor))
-      ORDER BY c.reference_at DESC, c.created_at DESC, c.id DESC
+        AND ($6::pg_catalog.uuid IS NULL OR c.id = $6)
+        AND ($3::pg_catalog.uuid IS NULL OR EXISTS (
+          SELECT 1 FROM anchor p
+          WHERE (c.reference_at, c.created_at) < (p.reference_at, p.created_at)
+            OR ((c.reference_at, c.created_at) = (p.reference_at, p.created_at) AND c.id > p.id)
+        ))
+      ORDER BY c.reference_at DESC, c.created_at DESC, c.id ASC
       LIMIT 51
     ) entry
   ) page ON true
@@ -94,7 +125,11 @@ const checksSql = `
 
 @Injectable()
 export class MvpCheckService {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly writeIntents: MvpWriteIntentService =
+      new MvpWriteIntentService(db),
+  ) {}
 
   async preview(userId: string, dto: MvpCheckInput) {
     const input = this.normalize(dto);
@@ -138,7 +173,10 @@ export class MvpCheckService {
   }
 
   async list(userId: string, accountId: string, query: MvpCheckQuery) {
-    if (Boolean(query.after) !== Boolean(query.revision)) {
+    if (
+      (Boolean(query.after) !== Boolean(query.revision) && !query.checkId) ||
+      (query.checkId && (query.after || query.view === 'pending'))
+    ) {
       throw new BadRequestException(
         'A check page requires both after and revision',
       );
@@ -155,6 +193,7 @@ export class MvpCheckService {
       query.after ?? null,
       query.revision ?? null,
       query.view === 'pending',
+      query.checkId ?? null,
     ]);
     const revision = this.requireBase(
       page.summary.account ? page.summary.revision : undefined,
@@ -173,12 +212,38 @@ export class MvpCheckService {
     };
   }
 
+  async byId(
+    userId: string,
+    accountId: string,
+    checkId: string,
+    revision?: string,
+  ) {
+    const page = await this.list(userId, accountId, { checkId, revision });
+    const entry = page.entries[0];
+    if (!entry) throw new NotFoundException('Balance check not found');
+    return { summary: page.summary, entry };
+  }
+
   async confirm(
     userId: string,
     key: string,
     dto: MvpCheckConfirmation,
     principal?: AuthPrincipal,
-  ): Promise<MvpCheckReceipt> {
+  ): Promise<MvpCheckReceipt>;
+  async confirm(
+    userId: string,
+    key: string,
+    dto: MvpCheckConfirmation,
+    principal: AuthPrincipal,
+    receiptOnly: true,
+  ): Promise<MvpCheckReceipt | null>;
+  async confirm(
+    userId: string,
+    key: string,
+    dto: MvpCheckConfirmation,
+    principal?: AuthPrincipal,
+    receiptOnly = false,
+  ): Promise<MvpCheckReceipt | null> {
     if (!isUUID(key))
       throw new BadRequestException('Idempotency-Key must be a UUID');
     if (BigInt(dto.expectedRevision) >= 1n << 63n) {
@@ -186,17 +251,17 @@ export class MvpCheckService {
     }
     key = key.toLowerCase();
     const input = this.normalize(dto);
-    const hash = createHash('sha256')
-      .update(
-        JSON.stringify([
-          'mvp.check.confirm',
-          1,
-          userId,
-          input,
-          dto.expectedRevision,
-        ]),
-      )
-      .digest('hex');
+    const hash = this.requestHash(userId, input, dto.expectedRevision);
+    const terms = { ...input, expectedRevision: dto.expectedRevision };
+    if (receiptOnly) {
+      return lookupMvpReceipt<MvpCheckReceipt>(
+        this.db,
+        principal,
+        userId,
+        key,
+        [hash],
+      );
+    }
     const client = await this.db.getClient();
     try {
       await client.query('BEGIN');
@@ -224,6 +289,22 @@ export class MvpCheckService {
         }
         await commitFinancialWrite(client, principal);
         return receipt.response;
+      }
+
+      const completed = await this.writeIntents.claim<MvpCheckReceipt>(
+        client,
+        principal,
+        key,
+        {
+          operation: 'mvp.check.confirm',
+          targetId: input.accountId,
+          requestHash: hash,
+          terms,
+        },
+      );
+      if (completed) {
+        await commitFinancialWrite(client, principal);
+        return completed;
       }
 
       const {
@@ -284,6 +365,32 @@ export class MvpCheckService {
     } finally {
       client.release();
     }
+  }
+
+  async reserve(
+    userId: string,
+    key: string,
+    dto: MvpCheckConfirmation,
+    principal: AuthPrincipal,
+  ): Promise<MvpIntentReservation> {
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    if (BigInt(dto.expectedRevision) >= 1n << 63n)
+      throw new BadRequestException('Revision is outside the supported range');
+    const input = this.normalize(dto);
+    const terms = { ...input, expectedRevision: dto.expectedRevision };
+    return this.writeIntents.reserve(principal, key.toLowerCase(), {
+      operation: 'mvp.check.confirm',
+      targetId: input.accountId,
+      requestHash: this.requestHash(userId, input, dto.expectedRevision),
+      terms,
+    });
+  }
+
+  private requestHash(userId: string, input: MvpCheckInput, expectedRevision: string) {
+    return createHash('sha256')
+      .update(JSON.stringify(['mvp.check.confirm', 1, userId, input, expectedRevision]))
+      .digest('hex');
   }
 
   private normalize(dto: MvpCheckInput): MvpCheckInput {

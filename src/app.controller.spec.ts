@@ -23,7 +23,7 @@ describe('AppController', () => {
 
   it('reports ready only for the compatible database schema', async () => {
     const queryWithTimeout = jest.fn().mockResolvedValue({
-      rows: [{ version: '20261128_v1_qualified_relations' }],
+      rows: [{ version: '20261203_v44b_durable_intents' }],
     });
     const database = { queryWithTimeout } as unknown as DatabaseService;
     const controller = new AppController(database);

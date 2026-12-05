@@ -1,3 +1,4 @@
+import { lookupMvpReceipt } from '../accounts/mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -14,6 +15,10 @@ import {
 import { createHash, randomUUID } from 'crypto';
 import { isUUID } from 'class-validator';
 import { DatabaseService } from '../../common/database/database.service';
+import {
+  MvpWriteIntentService,
+  type MvpIntentReservation,
+} from '../accounts/mvp-write-intent.service';
 import {
   MvpTransactionDto,
   MvpTransactionReceipt,
@@ -38,14 +43,32 @@ interface AccountRow {
 
 @Injectable()
 export class TransactionsService {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly writeIntents: MvpWriteIntentService =
+      new MvpWriteIntentService(db),
+  ) {}
 
   async registerMvp(
     dto: MvpTransactionDto,
     key: string,
     userId: string,
     principal?: AuthPrincipal,
-  ): Promise<MvpTransactionReceipt> {
+  ): Promise<MvpTransactionReceipt>;
+  async registerMvp(
+    dto: MvpTransactionDto,
+    key: string,
+    userId: string,
+    principal: AuthPrincipal,
+    receiptOnly: true,
+  ): Promise<MvpTransactionReceipt | null>;
+  async registerMvp(
+    dto: MvpTransactionDto,
+    key: string,
+    userId: string,
+    principal?: AuthPrincipal,
+    receiptOnly = false,
+  ): Promise<MvpTransactionReceipt | null> {
     if (!isUUID(key)) {
       throw new BadRequestException('Idempotency-Key must be a UUID');
     }
@@ -54,25 +77,17 @@ export class TransactionsService {
       throw new BadRequestException('Invalid expected revision');
     }
     key = key.toLowerCase();
-    const accountId = dto.accountId.toLowerCase();
-    const hash = createHash('sha256')
-      .update(
-        JSON.stringify([
-          'mvp.transactions.register',
-          1,
-          userId,
-          accountId,
-          dto.expectedRevision,
-          dto.type,
-          dto.amountMinor,
-          dto.currency,
-          dto.description ?? null,
-          dto.occurredAt,
-          dto.clientMutationId.toLowerCase(),
-        ]),
-      )
-      .digest('hex');
+    const { accountId, hash, legacyHash } = this.mvpHashes(dto, userId);
 
+    if (receiptOnly) {
+      return lookupMvpReceipt<MvpTransactionReceipt>(
+        this.db,
+        principal,
+        userId,
+        key,
+        [hash, legacyHash],
+      );
+    }
     const client = await this.db.getClient();
     try {
       await client.query('BEGIN');
@@ -91,7 +106,10 @@ export class TransactionsService {
         [userId, key],
       );
       if (receipt) {
-        if (receipt.request_hash !== hash) {
+        if (
+          receipt.request_hash !== hash &&
+          receipt.request_hash !== legacyHash
+        ) {
           throw new ConflictException({
             statusCode: 409,
             code: 'IDEMPOTENCY_CONFLICT',
@@ -100,6 +118,23 @@ export class TransactionsService {
         }
         await commitFinancialWrite(client, principal);
         return receipt.response;
+      }
+
+      const completed = await this.writeIntents.claim<MvpTransactionReceipt>(
+        client,
+        principal,
+        key,
+        {
+          operation: 'mvp.transactions.register',
+          targetId: accountId,
+          requestHash: hash,
+          compatibleHashes: [hash, legacyHash],
+          terms: dto,
+        },
+      );
+      if (completed) {
+        await commitFinancialWrite(client, principal);
+        return completed;
       }
 
       const { rowCount } = await client.query(
@@ -201,9 +236,9 @@ export class TransactionsService {
     if (!isUUID(idempotencyKey)) {
       throw new BadRequestException('Idempotency key must be a UUID');
     }
+    idempotencyKey = idempotencyKey.toLowerCase();
 
-    const requestHash = this.getRequestHash(dto);
-    const legacyRequestHash = this.getLegacyRequestHash(dto);
+    const requestHashes = this.getCompatibleRequestHashes(dto);
 
     const client = await this.db.getClient();
 
@@ -228,10 +263,7 @@ export class TransactionsService {
       const existingIdempotencyKey = idempotencyResult.rows[0];
 
       if (existingIdempotencyKey) {
-        if (
-          existingIdempotencyKey.request_hash !== requestHash &&
-          existingIdempotencyKey.request_hash !== legacyRequestHash
-        ) {
+        if (!requestHashes.includes(existingIdempotencyKey.request_hash)) {
           throw new ConflictException(
             'Idempotency key was already used with a different request',
           );
@@ -242,6 +274,23 @@ export class TransactionsService {
         return TransactionResponseDto.fromStoredResponse(
           existingIdempotencyKey.response,
         );
+      }
+
+      const completed = await this.writeIntents.claim<TransactionResponseDto>(
+        client,
+        principal,
+        idempotencyKey,
+        {
+          operation: 'transactions.create',
+          targetId: dto.accountId.toLowerCase(),
+          requestHash: requestHashes[0],
+          compatibleHashes: requestHashes,
+          terms: dto,
+        },
+      );
+      if (completed) {
+        await commitFinancialWrite(client, principal);
+        return completed;
       }
 
       const accountResult = await client.query<AccountRow>(
@@ -293,7 +342,10 @@ export class TransactionsService {
               occurred_at
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            RETURNING *
+            RETURNING id, account_id, category_id, type, amount_minor::pg_catalog.text AS amount_minor,
+              currency, description,
+              to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at,
+              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
           `,
           [
             randomUUID(),
@@ -327,7 +379,7 @@ export class TransactionsService {
           randomUUID(),
           userId,
           idempotencyKey,
-          requestHash,
+          requestHashes[0],
           JSON.stringify(response),
         ],
       );
@@ -358,9 +410,23 @@ export class TransactionsService {
     }
   }
 
+  async lookupLegacyReceipt(
+    dto: CreateTransactionDto,
+    key: string,
+    userId: string,
+    principal: AuthPrincipal,
+  ): Promise<TransactionResponseDto | null> {
+    if (!isUUID(key)) throw new BadRequestException('Idempotency key must be a UUID');
+    const response = await lookupMvpReceipt<
+      TransactionPersistenceRecord | TransactionResponseDto
+    >(this.db, principal, userId, key.toLowerCase(), this.getCompatibleRequestHashes(dto));
+    return response ? TransactionResponseDto.fromStoredResponse(response) : null;
+  }
+
   private getRequestHash(
     dto: CreateTransactionDto,
     type: string = dto.type,
+    amountMinor: string | number = dto.amountMinor,
   ): string {
     return createHash('sha256')
       .update(
@@ -368,7 +434,7 @@ export class TransactionsService {
           accountId: dto.accountId,
           categoryId: dto.categoryId ?? null,
           type,
-          amountMinor: dto.amountMinor,
+          amountMinor,
           currency: dto.currency,
           description: dto.description ?? null,
           occurredAt: dto.occurredAt,
@@ -378,7 +444,64 @@ export class TransactionsService {
       .digest('hex');
   }
 
-  private getLegacyRequestHash(dto: CreateTransactionDto): string | undefined {
+  async reserveMvp(
+    dto: MvpTransactionDto,
+    key: string,
+    userId: string,
+    principal: AuthPrincipal,
+  ): Promise<MvpIntentReservation> {
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    if (BigInt(dto.expectedRevision) >= (1n << 63n) - 1n)
+      throw new BadRequestException('Invalid expected revision');
+    const { accountId, hash, legacyHash } = this.mvpHashes(dto, userId);
+    return this.writeIntents.reserve(principal, key.toLowerCase(), {
+      operation: 'mvp.transactions.register',
+      targetId: accountId,
+      requestHash: hash,
+      compatibleHashes: [hash, legacyHash],
+      terms: dto,
+    });
+  }
+
+  async reserveLegacy(
+    dto: CreateTransactionDto,
+    idempotencyKey: string,
+    principal: AuthPrincipal,
+  ): Promise<MvpIntentReservation> {
+    if (!isUUID(idempotencyKey))
+      throw new BadRequestException('Idempotency key must be a UUID');
+    const compatibleHashes = this.getCompatibleRequestHashes(dto);
+    return this.writeIntents.reserve(principal, idempotencyKey.toLowerCase(), {
+      operation: 'transactions.create',
+      targetId: dto.accountId.toLowerCase(),
+      requestHash: compatibleHashes[0],
+      compatibleHashes,
+      terms: dto,
+    });
+  }
+
+  private mvpHashes(dto: MvpTransactionDto, userId: string) {
+    const accountId = dto.accountId.toLowerCase();
+    const hash = createHash('sha256')
+      .update(JSON.stringify([
+        'mvp.transactions.register', 1, userId, accountId, dto.expectedRevision,
+        dto.type, dto.amountMinor, dto.currency, dto.description ?? null,
+        dto.occurredAt, dto.clientMutationId.toLowerCase(),
+      ]))
+      .digest('hex');
+    const legacyHash = createHash('sha256')
+      .update(JSON.stringify([
+        'mvp.transactions.register', 1, userId, accountId, dto.expectedRevision,
+        dto.type, Number(dto.amountMinor), dto.currency, dto.description ?? null,
+        dto.occurredAt, dto.clientMutationId.toLowerCase(),
+      ]))
+      .digest('hex');
+    return { accountId, hash, legacyHash };
+  }
+
+  private getCompatibleRequestHashes(dto: CreateTransactionDto): string[] {
+    const hashes = [this.getRequestHash(dto)];
     const legacyType =
       dto.type === TransactionType.EXPENSE
         ? 'debit'
@@ -386,6 +509,14 @@ export class TransactionsService {
           ? 'credit'
           : undefined;
 
-    return legacyType ? this.getRequestHash(dto, legacyType) : undefined;
+    if (legacyType) hashes.push(this.getRequestHash(dto, legacyType));
+
+    const numericMinor = Number(dto.amountMinor);
+    if (Number.isSafeInteger(numericMinor)) {
+      hashes.push(this.getRequestHash(dto, dto.type, numericMinor));
+      if (legacyType)
+        hashes.push(this.getRequestHash(dto, legacyType, numericMinor));
+    }
+    return hashes;
   }
 }

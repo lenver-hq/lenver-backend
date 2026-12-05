@@ -1,3 +1,4 @@
+import { lookupMvpReceipt } from './mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -11,13 +12,24 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { isUUID } from 'class-validator';
-import { createHash, randomUUID } from 'node:crypto';
+import {
+  createHash,
+  createHmac,
+  randomUUID,
+  timingSafeEqual,
+} from 'node:crypto';
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../../common/database/database.service';
+import { AuthConfig } from '../auth/auth.config';
 import type {
   MvpRecoveryConfirmation,
   MvpRecoveryInput,
+  MvpRecoveryPreviewInput,
 } from './mvp-recovery.dto';
+import {
+  MvpWriteIntentService,
+  type MvpIntentReservation,
+} from './mvp-write-intent.service';
 
 type DateStatus =
   'eligible' | 'time_required' | 'outside_coverage' | 'after_check';
@@ -43,7 +55,9 @@ export interface RecoveryPreview {
   projectedRemainingDifferenceMinor: string | null;
   ambiguousCheckIds: string[];
   candidates: RecoveryCandidate[];
+  selectedMovement: RecoveryCandidate | null;
   existingRecovery: RecoveryReceipt | null;
+  previewToken: string | null;
 }
 
 export interface RecoveryReceipt {
@@ -69,12 +83,13 @@ const previewSql = `
     eligibility.status AS "dateStatus",
     balances.current::pg_catalog.text AS "balanceMinor",
     balances.remaining::pg_catalog.text AS "remainingDifferenceMinor",
-    CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL
+    CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL AND balances.remaining <> 0
       THEN (balances.current - $4::pg_catalog.int4)::pg_catalog.text END AS "projectedBalanceMinor",
-    CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL
+    CASE WHEN eligibility.status = 'eligible' AND existing.receipt IS NULL AND balances.remaining <> 0
       THEN (balances.remaining - $4::pg_catalog.int4)::pg_catalog.text END AS "projectedRemainingDifferenceMinor",
     cuts.ids AS "ambiguousCheckIds",
     candidates.items AS candidates,
+    selected.movement AS "selectedMovement",
     existing.receipt AS "existingRecovery"
   FROM public.mvp_accounts m
   JOIN public.mvp_balance_checks c ON c.user_id = m.user_id AND c.account_id = m.account_id AND c.id = $3
@@ -98,7 +113,9 @@ const previewSql = `
         OR occurrence.last < m.coverage_start OR occurrence.last > statement_timestamp()
         OR ($6::pg_catalog.timestamptz IS NOT NULL AND ($6 AT TIME ZONE m.reference_zone)::pg_catalog.date <> $5::pg_catalog.date)
         THEN 'outside_coverage'
-      WHEN occurrence.first < m.coverage_start OR cardinality(cuts.ids) > 0 THEN 'time_required'
+      WHEN occurrence.first < m.coverage_start OR cardinality(cuts.ids) > 0
+        OR public.mvp_cut_needs_occurrence_time(m.user_id, m.account_id, c.reference_at)
+        THEN 'time_required'
       WHEN occurrence.last > c.reference_at THEN 'after_check'
       ELSE 'eligible'
     END AS status
@@ -125,6 +142,7 @@ const previewSql = `
         AND NOT t.invalidated AND t.amount_minor = $4 AND t.occurred_at < day.next
         AND COALESCE(t.latest_occurrence_at, t.occurred_at) >= day.start
         AND t.occurred_at >= m.coverage_start AND COALESCE(t.latest_occurrence_at, t.occurred_at) <= c.reference_at
+        AND (balances.remaining <> 0 OR public.mvp_recovery_can_link_at_cut(c.id, t.id))
       ORDER BY description_match DESC, sort_at DESC, t.id DESC
       LIMIT 50
     ) match
@@ -135,6 +153,26 @@ const previewSql = `
     WHERE r.user_id = m.user_id AND r.account_id = m.account_id
       AND r.external_source = $8 AND r.external_reference = $9
   ) existing ON true
+  LEFT JOIN LATERAL (
+    SELECT jsonb_build_object(
+      'id', t.id,
+      'amountMinor', t.amount_minor::pg_catalog.text,
+      'description', t.description,
+      'occurredAt', CASE WHEN t.occurrence_day IS NULL
+        THEN to_char(t.occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') END,
+      'occurrenceDay', t.occurrence_day::pg_catalog.text,
+      'occurrenceZone', t.occurrence_zone,
+      'alreadyLinked', EXISTS (SELECT 1 FROM public.mvp_expense_recoveries r
+        WHERE r.check_id = c.id AND r.transaction_id = t.id)
+    ) AS movement
+    FROM public.mvp_effective_movements t
+    WHERE t.user_id = $1 AND t.account_id = $2 AND t.id = $10
+      AND ((existing.receipt->>'checkId' = c.id::pg_catalog.text
+          AND existing.receipt->>'transactionId' = t.id::pg_catalog.text)
+        OR (public.mvp_recovery_can_link_at_cut(c.id, t.id)
+          AND NOT EXISTS (SELECT 1 FROM public.mvp_expense_recoveries r
+            WHERE r.check_id = c.id AND r.transaction_id = t.id)))
+  ) selected ON true
   WHERE m.user_id = $1 AND m.account_id = $2 AND NOT m.base_suspended
     AND c.reference_at >= m.coverage_start
     AND NOT EXISTS (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id)
@@ -142,13 +180,92 @@ const previewSql = `
 
 @Injectable()
 export class MvpRecoveryService {
-  constructor(private readonly db: DatabaseService) {}
+  private readonly previewKey: Buffer;
+
+  constructor(
+    private readonly db: DatabaseService,
+    config: AuthConfig,
+    private readonly writeIntents: MvpWriteIntentService =
+      new MvpWriteIntentService(db),
+  ) {
+    this.previewKey = createHmac('sha256', config.jwtSecret)
+      .update('mvp.recovery.preview.v1')
+      .digest();
+  }
+
+  async attributions(userId: string, accountId: string, checkId: string) {
+    const {
+      rows: [result],
+    } = await this.db.query<{ entries: unknown[] }>(
+      `SELECT COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'id', r.id, 'transactionId', r.transaction_id, 'action', r.action, 'declaration', r.declaration,
+          'evidence', r.evidence, 'authorId', r.user_id, 'createdAt', r.created_at, 'revision', r.mvp_revision::pg_catalog.text,
+          'decisions', COALESCE((
+            SELECT jsonb_agg(jsonb_build_object(
+              'id', v.id, 'action', v.action, 'evidence', v.evidence, 'reason', v.reason, 'authorId', v.user_id,
+              'revision', v.revision::pg_catalog.text, 'createdAt', v.created_at) ORDER BY v.revision)
+            FROM public.mvp_attribution_versions v WHERE v.recovery_id = r.id
+          ), '[]'::pg_catalog.jsonb)) ORDER BY r.mvp_revision)
+        FROM public.mvp_expense_recoveries r
+        WHERE (r.user_id, r.account_id, r.check_id) = (c.user_id, c.account_id, c.id)
+      ), '[]'::pg_catalog.jsonb) AS entries
+      FROM public.mvp_balance_checks c WHERE c.user_id = $1 AND c.account_id = $2 AND c.id = $3`,
+      [userId, accountId, checkId],
+    );
+    if (!result) throw new NotFoundException('Balance check not found');
+    return result.entries;
+  }
 
   async preview(
     userId: string,
-    dto: MvpRecoveryInput,
+    dto: MvpRecoveryPreviewInput,
   ): Promise<RecoveryPreview> {
-    return this.readPreview(this.db, userId, this.normalize(dto));
+    const input = this.normalize(dto);
+    const selected =
+      dto.action !== undefined ||
+      dto.transactionId !== undefined ||
+      dto.evidence !== undefined;
+    if (!selected) return this.readPreview(this.db, userId, input, null);
+
+    const action = dto.action;
+    const target = dto.transactionId?.toLowerCase() ?? null;
+    const evidence = dto.evidence?.trim() ?? '';
+    if (
+      !action ||
+      (action === 'link') !== Boolean(target) ||
+      !evidence ||
+      evidence.includes('\u0000')
+    ) {
+      throw new BadRequestException(
+        'Review the selected recovery and evidence together',
+      );
+    }
+
+    const preview = await this.readPreview(this.db, userId, input, target);
+    const original = preview.existingRecovery;
+    const returnsOriginal = original && original.checkId === input.checkId;
+    if (original && (returnsOriginal || target !== original.transactionId)) {
+      await this.requireCompatibleReference(this.db, original, input, target);
+    }
+    if (action === 'link' && !preview.selectedMovement) {
+      this.conflict(
+        'MOVEMENT_INELIGIBLE',
+        'This movement is not eligible at the balance check cut',
+      );
+    }
+    const canConfirm =
+      returnsOriginal ||
+      (action === 'link'
+        ? preview.selectedMovement !== null
+        : preview.dateStatus === 'eligible' &&
+          preview.remainingDifferenceMinor !== '0' &&
+          preview.projectedRemainingDifferenceMinor !== null &&
+          original === null);
+    preview.previewToken = canConfirm
+      ? this.token(userId, input, action, target, evidence, preview.revision)
+      : null;
+    return preview;
   }
 
   async confirm(
@@ -156,7 +273,21 @@ export class MvpRecoveryService {
     key: string,
     dto: MvpRecoveryConfirmation,
     principal?: AuthPrincipal,
-  ): Promise<RecoveryReceipt> {
+  ): Promise<RecoveryReceipt>;
+  async confirm(
+    userId: string,
+    key: string,
+    dto: MvpRecoveryConfirmation,
+    principal: AuthPrincipal,
+    receiptOnly: true,
+  ): Promise<RecoveryReceipt | null>;
+  async confirm(
+    userId: string,
+    key: string,
+    dto: MvpRecoveryConfirmation,
+    principal?: AuthPrincipal,
+    receiptOnly = false,
+  ): Promise<RecoveryReceipt | null> {
     if (!isUUID(key))
       throw new BadRequestException('Idempotency-Key must be a UUID');
     if (BigInt(dto.expectedRevision) >= 1n << 63n) {
@@ -176,21 +307,55 @@ export class MvpRecoveryService {
         'Describe the evidence supporting the recovery',
       );
     }
+    const confirmation =
+      dto.confirmed === true && dto.previewToken
+        ? { confirmed: dto.confirmed, previewToken: dto.previewToken }
+        : null;
+    const isLegacyReplay =
+      dto.confirmed === undefined && dto.previewToken === undefined;
+    if (!confirmation && !isLegacyReplay) {
+      throw new BadRequestException('Confirm the reviewed recovery explicitly');
+    }
+    if (confirmation && !/^[0-9a-f]{64}$/.test(confirmation.previewToken)) {
+      this.conflict(
+        'RECOVERY_PREVIEW_REQUIRED',
+        'Review this recovery before confirming it',
+      );
+    }
     key = key.toLowerCase();
+    const hashTerms: unknown[] = [
+      'mvp.recovery.confirm',
+      1,
+      userId,
+      input,
+      action,
+      target,
+      evidence,
+      dto.expectedRevision,
+    ];
+    if (confirmation) {
+      hashTerms.push(confirmation.previewToken, confirmation.confirmed);
+    }
     const hash = createHash('sha256')
-      .update(
-        JSON.stringify([
-          'mvp.recovery.confirm',
-          1,
-          userId,
-          input,
-          action,
-          target,
-          evidence,
-          dto.expectedRevision,
-        ]),
-      )
+      .update(JSON.stringify(hashTerms))
       .digest('hex');
+    const intentTerms = {
+      ...input,
+      action,
+      ...(target ? { transactionId: target } : {}),
+      evidence,
+      expectedRevision: dto.expectedRevision,
+      ...(confirmation ?? {}),
+    };
+    if (receiptOnly) {
+      return lookupMvpReceipt<RecoveryReceipt>(
+        this.db,
+        principal,
+        userId,
+        key,
+        [hash],
+      );
+    }
     const client = await this.db.getClient();
     try {
       await client.query('BEGIN');
@@ -218,6 +383,47 @@ export class MvpRecoveryService {
         return receipt.response;
       }
 
+      const completed = await this.writeIntents.claim<RecoveryReceipt>(
+        client,
+        principal,
+        key,
+        {
+          operation: 'mvp.recovery.confirm',
+          targetId: input.checkId,
+          requestHash: hash,
+          terms: intentTerms,
+        },
+      );
+      if (completed) {
+        await commitFinancialWrite(client, principal);
+        return completed;
+      }
+      if (!confirmation) {
+        this.conflict(
+          'RECOVERY_PREVIEW_REQUIRED',
+          'Review this recovery before confirming it',
+        );
+      }
+      const expectedToken = this.token(
+        userId,
+        input,
+        action,
+        target,
+        evidence,
+        dto.expectedRevision,
+      );
+      if (
+        !timingSafeEqual(
+          Buffer.from(expectedToken, 'hex'),
+          Buffer.from(confirmation.previewToken, 'hex'),
+        )
+      ) {
+        this.conflict(
+          'RECOVERY_PREVIEW_REQUIRED',
+          'Review this recovery before confirming it',
+        );
+      }
+
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
@@ -228,29 +434,49 @@ export class MvpRecoveryService {
         throw new NotFoundException(
           'Recovery account or balance check not found',
         );
-      const preview = await this.readPreview(client, userId, input);
-      const existing = preview.existingRecovery;
-      if (existing) {
-        await this.requireCompatibleReference(client, existing, input, target);
-        await this.saveReceipt(client, userId, key, hash, existing);
-        await commitFinancialWrite(client, principal);
-        return existing;
-      }
+      const preview = await this.readPreview(client, userId, input, target);
       if (preview.revision !== dto.expectedRevision) {
         this.conflict(
           'STALE_REVISION',
           'Account changed; review the recovery again',
         );
       }
-
+      const existing = preview.existingRecovery;
+      const independentLink =
+        existing &&
+        target === existing.transactionId &&
+        existing.checkId !== input.checkId;
+      if (existing && !independentLink) {
+        await this.requireCompatibleReference(client, existing, input, target);
+        await this.saveReceipt(client, userId, key, hash, existing);
+        await commitFinancialWrite(client, principal);
+        return existing;
+      }
       const id = randomUUID();
       if (target) {
-        const { rowCount } = await client.query(
-          'SELECT 1 FROM public.transactions WHERE user_id = $1 AND account_id = $2 AND id = $3',
-          [userId, input.accountId, target],
+        const {
+          rows: [movement],
+        } = await client.query<{ eligible: boolean }>(
+          `SELECT public.mvp_recovery_can_link_at_cut($4, id) AS eligible
+           FROM public.transactions WHERE user_id = $1 AND account_id = $2 AND id = $3`,
+          [userId, input.accountId, target, input.checkId],
         );
-        if (!rowCount) throw new NotFoundException('Movement not found');
+        if (!movement) throw new NotFoundException('Movement not found');
+        if (!movement.eligible)
+          this.conflict(
+            'MOVEMENT_INELIGIBLE',
+            'This movement is not eligible at the balance check cut',
+          );
       } else {
+        if (
+          preview.remainingDifferenceMinor == null ||
+          preview.remainingDifferenceMinor === '0'
+        ) {
+          this.conflict(
+            'RECOVERY_DIVERGENCE_REQUIRED',
+            'A distinct expense requires an open difference at the cut',
+          );
+        }
         if (preview.dateStatus === 'time_required') {
           this.conflict(
             'OCCURRENCE_TIME_REQUIRED',
@@ -305,8 +531,8 @@ export class MvpRecoveryService {
           action,
           JSON.stringify(input),
           evidence,
-          input.externalSource,
-          input.externalReference,
+          independentLink ? null : input.externalSource,
+          independentLink ? null : input.externalReference,
           active.revision,
           key,
         ],
@@ -343,16 +569,69 @@ export class MvpRecoveryService {
           'Provide the occurrence time or defer the recovery',
         );
       }
+      if (constraint === 'mvp_recovery_divergence_required') {
+        this.conflict(
+          'RECOVERY_DIVERGENCE_REQUIRED',
+          'A distinct expense requires an open difference at the cut',
+        );
+      }
       throw error;
     } finally {
       client.release();
     }
   }
 
+  async reserve(
+    userId: string,
+    key: string,
+    dto: MvpRecoveryConfirmation,
+    principal: AuthPrincipal,
+  ): Promise<MvpIntentReservation> {
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    if (BigInt(dto.expectedRevision) >= 1n << 63n)
+      throw new BadRequestException('Revision is outside the supported range');
+    const input = this.normalize(dto);
+    const action = dto.action;
+    const target = dto.transactionId?.toLowerCase() ?? null;
+    if ((action === 'link') !== Boolean(target))
+      throw new BadRequestException('Link requires a movement; create requires a distinct expense');
+    const evidence = dto.evidence.trim();
+    if (!evidence || evidence.includes('\u0000'))
+      throw new BadRequestException('Describe the evidence supporting the recovery');
+    const confirmation = dto.confirmed === true && dto.previewToken
+      ? { confirmed: dto.confirmed, previewToken: dto.previewToken }
+      : null;
+    if (dto.confirmed !== true || !confirmation || !/^[0-9a-f]{64}$/.test(confirmation.previewToken))
+      throw new BadRequestException('Confirm the reviewed recovery explicitly');
+    const intentTerms = {
+      ...input,
+      action,
+      ...(target ? { transactionId: target } : {}),
+      evidence,
+      expectedRevision: dto.expectedRevision,
+      ...confirmation,
+    };
+    const hashTerms: unknown[] = [
+      'mvp.recovery.confirm', 1, userId, input, action, target, evidence, dto.expectedRevision,
+      confirmation.previewToken, confirmation.confirmed,
+    ];
+    const requestHash = createHash('sha256')
+      .update(JSON.stringify(hashTerms))
+      .digest('hex');
+    return this.writeIntents.reserve(principal, key.toLowerCase(), {
+      operation: 'mvp.recovery.confirm',
+      targetId: input.checkId,
+      requestHash,
+      terms: intentTerms,
+    });
+  }
+
   private async readPreview(
     db: Pick<DatabaseService, 'query'>,
     userId: string,
     input: ReturnType<MvpRecoveryService['normalize']>,
+    target: string | null,
   ): Promise<RecoveryPreview> {
     const {
       rows: [preview],
@@ -366,20 +645,59 @@ export class MvpRecoveryService {
       input.description,
       input.externalSource,
       input.externalReference,
+      target,
     ]);
     if (!preview)
       throw new NotFoundException(
         'Recovery account or balance check not found',
       );
+    preview.selectedMovement ??= null;
+    preview.previewToken = null;
     return preview;
   }
 
+  private token(
+    userId: string,
+    input: ReturnType<MvpRecoveryService['normalize']>,
+    action: 'link' | 'create',
+    target: string | null,
+    evidence: string,
+    revision: string,
+  ) {
+    return createHmac('sha256', this.previewKey)
+      .update(
+        JSON.stringify([
+          'mvp.recovery.confirm',
+          1,
+          userId,
+          input,
+          action,
+          target,
+          evidence,
+          revision,
+        ]),
+      )
+      .digest('hex');
+  }
+
   private async requireCompatibleReference(
-    client: PoolClient,
+    client: Pick<DatabaseService, 'query'>,
     existing: RecoveryReceipt,
     input: ReturnType<MvpRecoveryService['normalize']>,
     target: string | null,
   ) {
+    if (
+      existing.checkId !== input.checkId ||
+      (target
+        ? existing.transactionId !== target
+        : existing.action !== 'create')
+    ) {
+      this.conflict(
+        'EXTERNAL_REFERENCE_CONFLICT',
+        'This external reference already identifies another recovery',
+      );
+    }
+    if (target) return;
     const {
       rows: [row],
     } = await client.query<{ compatible: boolean }>(
@@ -388,12 +706,7 @@ export class MvpRecoveryService {
        FROM public.mvp_expense_recoveries WHERE id = $1`,
       [existing.id, input.amountMinor, input.day, input.occurredAt],
     );
-    if (
-      existing.checkId !== input.checkId ||
-      (target
-        ? existing.transactionId !== target
-        : existing.action !== 'create' || !row.compatible)
-    ) {
+    if (!row?.compatible) {
       this.conflict(
         'EXTERNAL_REFERENCE_CONFLICT',
         'This external reference already identifies another recovery',

@@ -7,7 +7,7 @@ import { AppModule } from '../src/app.module';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AuthService } from '../src/modules/auth/auth.service';
-import { DatabaseService } from '../src/common/database/database.service';
+import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
 
 const secret = '01234567890123456789012345678901';
 const nonce = 'n'.repeat(43);
@@ -17,7 +17,7 @@ let testApp: INestApplication<App>;
 describe('Apple linking API (e2e)', () => {
   const exchangeAuthorizationCode = jest.fn();
   const query = jest.fn((text: string) => {
-    if (text.includes('FROM public.refresh_sessions s'))
+    if (text.includes('FROM public.lenver_session_authority'))
       return Promise.resolve({ rows: [{ financialAccess: true }] });
     if (text.includes('password_hash = $2'))
       return Promise.resolve({ rowCount: 1 });
@@ -38,6 +38,8 @@ describe('Apple linking API (e2e)', () => {
 
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(DatabaseService)
+      .useValue({ query, getClient: jest.fn().mockResolvedValue(client) })
+      .overrideProvider(IdentityDatabaseService)
       .useValue({ query, getClient: jest.fn().mockResolvedValue(client) })
       .overrideProvider(AppleTokenService)
       .useValue({ exchangeAuthorizationCode })

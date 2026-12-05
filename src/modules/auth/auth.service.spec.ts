@@ -56,7 +56,7 @@ describe('AuthService Apple linking', () => {
     const client = {
       query: jest.fn((text: string) => {
         queries.push(text);
-        if (text.includes('FROM public.refresh_sessions s'))
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
@@ -105,7 +105,7 @@ describe('AuthService Apple linking', () => {
   ])('maps only expected identity constraint %s to 409', async (constraint) => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM public.refresh_sessions s'))
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
@@ -149,7 +149,7 @@ describe('AuthService Apple linking', () => {
   it('keeps unexpected unique violations internal', async () => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM public.refresh_sessions s'))
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });

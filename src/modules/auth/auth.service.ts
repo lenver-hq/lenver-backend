@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   HttpException,
@@ -18,7 +19,7 @@ import {
 import { promisify } from 'util';
 import type { PoolClient } from 'pg';
 import { isUUID } from 'class-validator';
-import { DatabaseService } from '../../common/database/database.service';
+import { IdentityDatabaseService } from '../../common/database/database.service';
 import { IdentityMethodReceipt } from './identity-method-receipt';
 import { lockHolder, sessionAuthority } from './session-authority';
 import { AuthConfig } from './auth.config';
@@ -80,7 +81,7 @@ export class AuthService {
   private readonly appleValidationBackoff = new Map<string, number>();
   private readonly appleValidations = new Map<string, Promise<boolean>>();
   constructor(
-    private readonly db: DatabaseService,
+    private readonly db: IdentityDatabaseService,
     private readonly config: AuthConfig,
     private readonly appleTokens: AppleTokenService,
     private readonly appleRefreshTokens: AppleRefreshTokenCipherService,
@@ -231,6 +232,52 @@ export class AuthService {
     });
   }
 
+  async contextualProofWork<T>(
+    db: Pick<IdentityDatabaseService, 'getClient'>,
+    principal: AuthPrincipal,
+    proof: { password?: string; apple?: AppleAuthenticationDto },
+    work: (client: PoolClient) => Promise<T>,
+  ): Promise<T> {
+    if (Boolean(proof.password) === Boolean(proof.apple)) {
+      throw new BadRequestException('Provide one identity proof');
+    }
+    if ((proof.password ? 'password' : 'apple') !== principal.authMethod) {
+      throw new ForbiddenException(
+        'Use the current session authentication method',
+      );
+    }
+    const hash = proof.password
+      ? await this.provePassword(principal.userId, proof.password)
+      : undefined;
+    const apple = proof.apple
+      ? await this.exchangeApple(proof.apple)
+      : undefined;
+    return this.holderTransaction(
+      principal.userId,
+      async (client) => {
+        await sessionAuthority(client, principal, true);
+        if (hash) {
+          await this.assertPasswordUnchanged(client, principal.userId, hash);
+        } else {
+          const result = await client.query(
+            `SELECT 1 FROM public.refresh_sessions s
+           JOIN public.auth_identities i ON i.id = s.auth_identity_id AND i.user_id = s.user_id
+           WHERE s.user_id = $1 AND s.family_id = $2 AND s.revoked_at IS NULL
+             AND i.provider = 'apple' AND i.provider_subject = $3
+             AND i.revoked_at IS NULL AND i.unlinked_at IS NULL`,
+            [principal.userId, principal.familyId, apple?.subject],
+          );
+          if (!result.rowCount)
+            throw new ForbiddenException('Invalid method proof');
+        }
+        const result = await work(client);
+        await sessionAuthority(client, principal, true);
+        return result;
+      },
+      db,
+    );
+  }
+
   private async exchangeIdentityMethod(
     principal: AuthPrincipal,
     dto: AppleAuthenticationDto,
@@ -379,7 +426,10 @@ export class AuthService {
     return response;
   }
 
-  private async findRefresh(db: Pick<DatabaseService, 'query'>, hash: string) {
+  private async findRefresh(
+    db: Pick<IdentityDatabaseService, 'query'>,
+    hash: string,
+  ) {
     const result = await db.query<RefreshSessionRow>(
       `SELECT user_id, auth_identity_id, family_id, family_expires_at, revoked_at,
               clock_timestamp() >= LEAST(expires_at, family_expires_at) AS expired
@@ -390,7 +440,7 @@ export class AuthService {
   }
 
   private async findAppleRefresh(
-    db: Pick<DatabaseService, 'query'>,
+    db: Pick<IdentityDatabaseService, 'query'>,
     id: string,
   ) {
     const result = await db.query<AppleIdentityRefreshRow>(
@@ -499,8 +549,9 @@ export class AuthService {
   async holderTransaction<T>(
     userId: string,
     work: (client: PoolClient) => Promise<T>,
+    db: Pick<IdentityDatabaseService, 'getClient'> = this.db,
   ): Promise<T> {
-    const client = await this.db.getClient();
+    const client = await db.getClient();
     let discard = false;
     try {
       await client.query('BEGIN');

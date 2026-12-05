@@ -3,7 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from './../src/app.module';
-import { DatabaseService } from './../src/common/database/database.service';
+import { DatabaseService, IdentityDatabaseService } from './../src/common/database/database.service';
 import { AuthGuard } from './../src/modules/auth/auth.guard';
 
 interface StoredIdempotencyResult {
@@ -20,7 +20,7 @@ describe('Application contract (e2e)', () => {
     amountMinor: 15000,
     currency: 'BRL',
     description: 'Salary',
-    occurredAt: '2026-07-30T18:00:00.000Z',
+    occurredAt: '2026-07-30T18:00:00.000000Z',
     clientMutationId: '00000000-0000-4000-8000-000000000003',
   };
   const idempotencyKey = '00000000-0000-4000-8000-000000000004';
@@ -45,7 +45,7 @@ describe('Application contract (e2e)', () => {
         });
       }
 
-      if (sql.includes('FROM public.refresh_sessions s')) {
+      if (sql.includes('FROM public.lenver_session_authority')) {
         return Promise.resolve({ rows: [{ financialAccess: true }] });
       }
 
@@ -59,7 +59,7 @@ describe('Application contract (e2e)', () => {
 
       if (sql.startsWith('SELECT version FROM public.lenver_schema_version')) {
         return Promise.resolve({
-          rows: [{ version: '20261128_v1_qualified_relations' }],
+          rows: [{ version: '20261203_v44b_durable_intents' }],
         });
       }
 
@@ -74,8 +74,8 @@ describe('Application contract (e2e)', () => {
               amount_minor: parameters?.[5],
               currency: parameters?.[6],
               description: parameters?.[7],
-              occurred_at: new Date(parameters?.[8] as string),
-              created_at: new Date('2026-07-30T18:00:01.000Z'),
+              occurred_at: '2026-07-30T18:00:00.000000Z',
+              created_at: '2026-07-30T18:00:01.123456Z',
             },
           ],
         });
@@ -114,6 +114,8 @@ describe('Application contract (e2e)', () => {
       imports: [AppModule],
     })
       .overrideProvider(DatabaseService)
+      .useValue({ getClient, query, queryWithTimeout })
+      .overrideProvider(IdentityDatabaseService)
       .useValue({ getClient, query, queryWithTimeout })
       .overrideGuard(AuthGuard)
       .useValue({
@@ -208,11 +210,11 @@ describe('Application contract (e2e)', () => {
       accountId: requestBody.accountId,
       categoryId: requestBody.categoryId,
       type: requestBody.type,
-      amountMinor: requestBody.amountMinor,
+      amountMinor: String(requestBody.amountMinor),
       currency: requestBody.currency,
       description: requestBody.description,
       occurredAt: requestBody.occurredAt,
-      createdAt: '2026-07-30T18:00:01.000Z',
+      createdAt: '2026-07-30T18:00:01.123456Z',
     });
     expect(replayBody).toEqual(firstBody);
     expect(JSON.stringify(firstBody)).not.toMatch(

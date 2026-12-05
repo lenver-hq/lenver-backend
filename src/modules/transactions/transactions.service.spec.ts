@@ -6,6 +6,7 @@ import {
   CreateTransactionDto,
   TransactionType,
 } from './dto/create-transaction.dto';
+import { MvpWriteIntentService } from '../accounts/mvp-write-intent.service';
 import { TransactionsService } from './transactions.service';
 
 describe('TransactionsService', () => {
@@ -17,10 +18,10 @@ describe('TransactionsService', () => {
     accountId: '00000000-0000-4000-8000-000000000001',
     categoryId: '00000000-0000-4000-8000-000000000002',
     type: TransactionType.INCOME,
-    amountMinor: 15000,
+    amountMinor: '15000',
     currency: 'BRL',
     description: 'Salary',
-    occurredAt: '2026-07-30T18:00:00.000Z',
+    occurredAt: '2026-07-30T18:00:00.000000Z',
     clientMutationId: '00000000-0000-4000-8000-000000000003',
   };
   const idempotencyKey = '00000000-0000-4000-8000-000000000004';
@@ -33,8 +34,8 @@ describe('TransactionsService', () => {
     amount_minor: dto.amountMinor,
     currency: dto.currency,
     description: dto.description ?? null,
-    occurred_at: new Date(dto.occurredAt),
-    created_at: new Date('2026-07-30T18:00:01.000Z'),
+    occurred_at: '2026-07-30T18:00:00.000000Z',
+    created_at: '2026-07-30T18:00:01.123456Z',
   };
   const response = {
     id: persistenceRecord.id,
@@ -45,7 +46,7 @@ describe('TransactionsService', () => {
     currency: dto.currency,
     description: dto.description ?? null,
     occurredAt: dto.occurredAt,
-    createdAt: '2026-07-30T18:00:01.000Z',
+    createdAt: '2026-07-30T18:00:01.123456Z',
   };
 
   let service: TransactionsService;
@@ -63,7 +64,7 @@ describe('TransactionsService', () => {
       .fn<Promise<{ query: typeof query; release: typeof release }>, []>()
       .mockResolvedValue({
         query: (text: string, params?: unknown[]) =>
-          text.startsWith('SELECT id FROM public.users')
+          text.startsWith('SELECT public.lenver_lock_holder')
             ? Promise.resolve({ rows: [{ id: userId }] })
             : params
               ? query(text, params)
@@ -74,6 +75,7 @@ describe('TransactionsService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TransactionsService,
+        MvpWriteIntentService,
         {
           provide: DatabaseService,
           useValue: { getClient },

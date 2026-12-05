@@ -13,7 +13,7 @@ interface AccountPersistenceRecord {
   id: string;
   name: string;
   currency: string;
-  created_at: Date | string;
+  created_at: string;
 }
 
 @Injectable()
@@ -23,7 +23,8 @@ export class AccountsService {
   async listAccounts(userId: string): Promise<AccountResponseDto[]> {
     const result = await this.db.query<AccountPersistenceRecord>(
       `
-        SELECT id, name, currency, created_at
+        SELECT id, name, currency,
+          to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
         FROM public.accounts
         WHERE user_id = $1
         ORDER BY created_at ASC, id ASC
@@ -48,7 +49,8 @@ export class AccountsService {
       const result = await client.query<AccountPersistenceRecord>(
         `INSERT INTO public.accounts (id, user_id, name, currency)
          VALUES ($1, $2, $3, $4)
-         RETURNING id, name, currency, created_at`,
+         RETURNING id, name, currency,
+           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at`,
         [randomUUID(), userId, dto.name, dto.currency],
       );
       await commitFinancialWrite(client, principal);

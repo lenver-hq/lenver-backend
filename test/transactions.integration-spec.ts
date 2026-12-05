@@ -21,10 +21,10 @@ describeWithDatabase(
       accountId: firstAccountId,
       categoryId: firstCategoryId,
       type: 'expense',
-      amountMinor: 1250,
+      amountMinor: '1250',
       currency: 'BRL',
       description: 'Lunch',
-      occurredAt: '2026-09-10T15:00:00.000Z',
+      occurredAt: '2026-09-10T15:00:00.000000Z',
       clientMutationId: '10000000-0000-4000-8000-000000000003',
     };
 
@@ -40,6 +40,8 @@ describeWithDatabase(
       if (!databaseUrl) return;
 
       process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
       process.env.JWT_ACCESS_SECRET =
         'integration-test-secret-with-at-least-32-bytes';
       process.env.JWT_ISSUER = 'fintech-api-integration';
@@ -55,6 +57,9 @@ describeWithDatabase(
 
       await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
       await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
 
       const module = await Test.createTestingModule({
         imports: [AppModule],
@@ -68,7 +73,7 @@ describeWithDatabase(
           validationError: { target: false, value: false },
         }),
       );
-      await app.init();
+      await app.listen(0, '127.0.0.1');
 
       const first = await request(app.getHttpServer())
         .post('/auth/register')
@@ -244,6 +249,238 @@ describeWithDatabase(
       expect(response.body).toMatchObject(transactionBodyWithoutMutationId());
     });
 
+    it('requires an authorized durable reservation for each legacy write', async () => {
+      const key = randomKey();
+      const body = {
+        ...transactionBody,
+        description: 'Reservation-bound legacy write',
+        clientMutationId: randomUUID(),
+      };
+
+      const unreserved = await request(app.getHttpServer())
+        .post('/transactions')
+        .set('Authorization', `Bearer ${firstAccessToken}`)
+        .set('Idempotency-Key', key)
+        .send(body)
+        .expect(409);
+      expect(unreserved.body.code).toBe('INTENT_RESERVATION_REQUIRED');
+
+      await request(app.getHttpServer())
+        .post('/transactions/reserve')
+        .set('Authorization', `Bearer ${firstAccessToken}`)
+        .set('Idempotency-Key', key)
+        .send(body)
+        .expect(200);
+
+      const foreignHolder = await request(app.getHttpServer())
+        .post('/transactions')
+        .set('Authorization', `Bearer ${secondAccessToken}`)
+        .set('Idempotency-Key', key)
+        .send(body)
+        .expect(409);
+      expect(foreignHolder.body.code).toBe('INTENT_RESERVATION_REQUIRED');
+
+      const beforeCommit = await pool.query<{
+        intent_count: number;
+        receipt_count: number;
+        movement_count: number;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM public.mvp_write_intents
+            WHERE holder = $1 AND intent_key = $2) AS intent_count,
+           (SELECT count(*)::int FROM public.idempotency_keys
+            WHERE user_id = $1 AND idempotency_key = $2) AS receipt_count,
+           (SELECT count(*)::int FROM public.transactions
+            WHERE user_id = $1 AND account_id = $3 AND description = $4) AS movement_count`,
+        [firstUserId, key, firstAccountId, body.description],
+      );
+      expect(beforeCommit.rows[0]).toEqual({
+        intent_count: 1,
+        receipt_count: 0,
+        movement_count: 0,
+      });
+
+      const committed = await request(app.getHttpServer())
+        .post('/transactions')
+        .set('Authorization', `Bearer ${firstAccessToken}`)
+        .set('Idempotency-Key', key)
+        .send(body)
+        .expect(201);
+      const replay = await request(app.getHttpServer())
+        .post('/transactions')
+        .set('Authorization', `Bearer ${firstAccessToken}`)
+        .set('Idempotency-Key', key)
+        .send(body)
+        .expect(201);
+      expect(replay.body).toEqual(committed.body);
+
+      const afterReplay = await pool.query<{
+        status: string;
+        receipt_count: number;
+        movement_count: number;
+      }>(
+        `SELECT i.status,
+           (SELECT count(*)::int FROM public.idempotency_keys k
+            WHERE k.user_id = $1 AND k.idempotency_key = $2) AS receipt_count,
+           (SELECT count(*)::int FROM public.transactions t
+            WHERE t.user_id = $1 AND t.account_id = $3 AND t.description = $4) AS movement_count
+         FROM public.mvp_write_intents i
+         WHERE i.holder = $1 AND i.intent_key = $2`,
+        [firstUserId, key, firstAccountId, body.description],
+      );
+      expect(afterReplay.rows[0]).toEqual({
+        status: 'committed',
+        receipt_count: 1,
+        movement_count: 1,
+      });
+    });
+
+    it('serializes equivalent pending reservations with the same mutation UUID', async () => {
+      const body = {
+        ...transactionBody,
+        description: 'Same pending logical movement',
+        clientMutationId: randomUUID(),
+      };
+      const keys = [randomKey(), randomKey()];
+      const reservations = await Promise.all(
+        keys.map((key) =>
+          request(app.getHttpServer())
+            .post('/transactions/reserve')
+            .set('Authorization', `Bearer ${firstAccessToken}`)
+            .set('Idempotency-Key', key)
+            .send(body),
+        ),
+      );
+      expect(reservations.map(({ status }) => status).sort()).toEqual([200, 409]);
+      const winner = reservations.findIndex(({ status }) => status === 200);
+      const conflict = reservations[1 - winner];
+      expect(conflict.body.code).toBe('EQUIVALENT_INTENT_PENDING');
+
+      const committed = await postTransaction(
+        firstAccessToken,
+        keys[winner],
+        body,
+      ).expect(201);
+      const replay = await postTransaction(
+        firstAccessToken,
+        keys[winner],
+        body,
+      ).expect(201);
+      expect(replay.body).toEqual(committed.body);
+
+      const state = await pool.query<{
+        intent_count: number;
+        committed_count: number;
+        receipt_count: number;
+        movement_count: number;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM public.mvp_write_intents
+            WHERE holder = $1 AND intent_key = ANY($2::uuid[])) AS intent_count,
+           (SELECT count(*)::int FROM public.mvp_write_intents
+            WHERE holder = $1 AND intent_key = ANY($2::uuid[]) AND status = 'committed') AS committed_count,
+           (SELECT count(*)::int FROM public.idempotency_keys
+            WHERE user_id = $1 AND idempotency_key = ANY($2::uuid[])) AS receipt_count,
+           (SELECT count(*)::int FROM public.transactions
+            WHERE user_id = $1 AND account_id = $3 AND description = $4) AS movement_count`,
+        [firstUserId, keys, firstAccountId, body.description],
+      );
+      expect(state.rows[0]).toEqual({
+        intent_count: 1,
+        committed_count: 1,
+        receipt_count: 1,
+        movement_count: 1,
+      });
+    });
+
+    it('allows equal economic fields as independent operations with distinct mutation UUIDs', async () => {
+      const commonTerms = {
+        ...transactionBody,
+        amountMinor: '500',
+        description: 'Equal value and description, independent intent',
+        occurredAt: '2026-09-10T16:00:00.123456Z',
+      };
+      const bodies = [
+        { ...commonTerms, clientMutationId: randomUUID() },
+        { ...commonTerms, clientMutationId: randomUUID() },
+      ];
+      const keys = [randomKey(), randomKey()];
+
+      const reservations = await Promise.all(
+        keys.map((key, index) =>
+          request(app.getHttpServer())
+            .post('/transactions/reserve')
+            .set('Authorization', `Bearer ${firstAccessToken}`)
+            .set('Idempotency-Key', key)
+            .send(bodies[index]),
+        ),
+      );
+      expect(reservations.map(({ status }) => status)).toEqual([200, 200]);
+
+      const writes = await Promise.all(
+        keys.map((key, index) =>
+          postTransaction(firstAccessToken, key, bodies[index]),
+        ),
+      );
+      expect(writes.map(({ status }) => status)).toEqual([201, 201]);
+      const transactionIds = writes.map(({ body: response }) => response.id);
+      expect(new Set(transactionIds).size).toBe(2);
+
+      const state = await pool.query<{
+        receipt_count: number;
+        movement_count: number;
+        total_minor: string;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM public.idempotency_keys
+            WHERE user_id = $1 AND idempotency_key = ANY($2::uuid[])) AS receipt_count,
+           count(*)::int AS movement_count,
+           sum(amount_minor)::pg_catalog.text AS total_minor
+         FROM public.transactions
+         WHERE user_id = $1 AND account_id = $3 AND description = $4`,
+        [firstUserId, keys, firstAccountId, commonTerms.description],
+      );
+      expect(state.rows[0]).toEqual({
+        receipt_count: 2,
+        movement_count: 2,
+        total_minor: '1000',
+      });
+    });
+
+    it('accepts exact decimal strings, safely replays legacy integer amounts, and rejects unsafe numbers', async () => {
+      const key = randomKey();
+      const canonicalRequest = {
+        ...transactionBody,
+        amountMinor: '999999999',
+        clientMutationId: randomUUID(),
+      };
+      const response = await postTransaction(firstAccessToken, key, canonicalRequest).expect(201);
+      expect(response.body.amountMinor).toBe('999999999');
+
+      const legacyReplay = await postTransaction(firstAccessToken, key, {
+        ...canonicalRequest,
+        amountMinor: 999999999,
+      }).expect(201);
+      expect(legacyReplay.body).toEqual(response.body);
+
+      await postTransaction(firstAccessToken, randomKey(), {
+        ...transactionBody,
+        amountMinor: Number.MAX_SAFE_INTEGER + 1,
+      }).expect(400);
+    });
+
+    it('rejects money beyond the normative range and timestamps beyond microsecond precision', async () => {
+      await postTransaction(firstAccessToken, randomKey(), {
+        ...transactionBody,
+        amountMinor: '1000000000',
+      }).expect(400);
+
+      await postTransaction(firstAccessToken, randomKey(), {
+        ...transactionBody,
+        occurredAt: '2026-09-10T15:00:00.1234567Z',
+      }).expect(400);
+    });
+
     it('returns 400 for invalid or incomplete payloads', async () => {
       await postTransaction(
         firstAccessToken,
@@ -387,11 +624,35 @@ describeWithDatabase(
       key: string,
       body: object,
     ): request.Test {
+      const reserve = request(app.getHttpServer())
+        .post('/transactions/reserve')
+        .set('Idempotency-Key', key);
+      if (token) reserve.set('Authorization', `Bearer ${token}`);
+      const reservation = reserve.send(body);
       const test = request(app.getHttpServer())
         .post('/transactions')
         .set('Idempotency-Key', key);
       if (token) test.set('Authorization', `Bearer ${token}`);
-      return test.send(body);
+      const write = test.send(body);
+      const submit = write.then.bind(write);
+      Object.defineProperty(write, 'then', {
+        configurable: true,
+        value: (onFulfilled: unknown, onRejected: unknown) => {
+          const reject = onRejected as ((error: unknown) => unknown) | undefined;
+          return reservation.then(
+            (response) => {
+              if (response.status >= 500) {
+                const error = new Error('Intent reservation failed');
+                if (reject) return reject(error);
+                throw error;
+              }
+              return submit(onFulfilled as never, onRejected as never);
+            },
+            reject as never,
+          );
+        },
+      });
+      return write;
     }
 
     function transactionBodyWithoutMutationId(): Record<string, unknown> {
@@ -399,7 +660,7 @@ describeWithDatabase(
         accountId: transactionBody.accountId,
         categoryId: transactionBody.categoryId,
         type: transactionBody.type,
-        amountMinor: transactionBody.amountMinor,
+        amountMinor: String(transactionBody.amountMinor),
         currency: transactionBody.currency,
         description: transactionBody.description,
         occurredAt: transactionBody.occurredAt,
@@ -496,7 +757,7 @@ async function waitForBlockedAuthOperations(
           AND wait_event_type = 'Lock'
           AND (
             query LIKE '%refresh_sessions%'
-            OR query LIKE '%FROM public.users WHERE id = %FOR UPDATE%'
+            OR query LIKE '%SELECT public.lenver_lock_holder(%'
           )
       `,
     );

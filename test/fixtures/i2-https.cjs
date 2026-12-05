@@ -69,7 +69,7 @@ async function main() {
             console.log('fixture check preview unavailable');
             return res.writeHead(503).end();
           }
-          if (req.url === '/mvp/checks' && expireCheck) {
+          if (req.url === '/mvp/checks/receipt' && expireCheck) {
             expireCheck = false;
             rejectRefresh = true;
             console.log('fixture access rejected on check recovery');
@@ -108,7 +108,7 @@ async function main() {
                   reply.statusCode === 201 &&
                   (req.url === '/mvp/checks' ||
                     (req.url === '/mvp/transactions' &&
-                      JSON.parse(requestBytes).amountMinor === 1800))
+                      String(JSON.parse(requestBytes).amountMinor) === '1800'))
                 ) {
                   const key = req.headers['idempotency-key'];
                   const receipt = JSON.parse(responseBytes);
@@ -118,20 +118,24 @@ async function main() {
                       `fixture ${req.url} committed; dropping HTTPS response`,
                     );
                   } else if (held.get(req.url).key === key) {
-                    const original = held.get(req.url);
-                    const sameBody = original.body.equals(requestBytes);
-                    const sameReceipt = isDeepStrictEqual(
-                      original.receipt,
-                      receipt,
-                    );
-                    console.log(
-                      `fixture ${req.url} replay sameKey=true sameBody=${sameBody} sameReceipt=${sameReceipt} delivered=${enabled.has(req.url)}`,
-                    );
-                    if (!sameBody || !sameReceipt)
-                      return res.writeHead(500).end();
+                    return res.writeHead(500).end();
                   }
-                  if (held.get(req.url).key === key && !enabled.has(req.url))
-                    return req.socket.destroy();
+                  if (held.get(req.url).key === key) return req.socket.destroy();
+                }
+                if (req.url.endsWith('/receipt') && reply.statusCode === 200) {
+                  const target = req.url.slice(0, -'/receipt'.length);
+                  const original = held.get(target);
+                  if (original?.key === req.headers['idempotency-key']) {
+                    if (!original.body.equals(requestBytes) ||
+                        !isDeepStrictEqual(original.receipt, JSON.parse(responseBytes).receipt)) {
+                      return res.writeHead(500).end();
+                    }
+                    console.log(`fixture ${target} canonical receipt matched frozen terms; delivered=${enabled.has(target)}`);
+                    if (!enabled.has(target)) {
+                      return res.writeHead(200, { 'Content-Type': 'application/json' })
+                        .end('{"receipt":null}');
+                    }
+                  }
                 }
                 res
                   .writeHead(reply.statusCode, reply.headers)

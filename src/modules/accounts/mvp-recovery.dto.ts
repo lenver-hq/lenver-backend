@@ -1,4 +1,5 @@
 import {
+  IsBoolean,
   IsIn,
   IsISO8601,
   IsOptional,
@@ -44,6 +45,22 @@ export class MvpRecoveryInput {
   externalReference?: string;
 }
 
+export class MvpRecoveryPreviewInput extends MvpRecoveryInput {
+  @IsOptional()
+  @IsIn(['link', 'create'])
+  action?: 'link' | 'create';
+
+  @IsOptional()
+  @IsUUID()
+  transactionId?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  @Matches(/\S/u)
+  evidence?: string;
+}
+
 export class MvpRecoveryConfirmation extends MvpRecoveryInput {
   @Matches(/^[1-9]\d{0,18}$/)
   expectedRevision: string;
@@ -59,4 +76,12 @@ export class MvpRecoveryConfirmation extends MvpRecoveryInput {
   @MaxLength(1000)
   @Matches(/\S/u)
   evidence: string;
+
+  @IsOptional()
+  @IsBoolean()
+  confirmed?: boolean;
+
+  @IsOptional()
+  @Matches(/^[0-9a-f]{64}$/)
+  previewToken?: string;
 }

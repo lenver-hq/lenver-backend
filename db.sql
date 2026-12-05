@@ -837,6 +837,7 @@ DECLARE
   active public.mvp_accounts%ROWTYPE;
   movement public.mvp_effective_movements%ROWTYPE;
   observation public.mvp_balance_checks%ROWTYPE;
+  prior_difference numeric;
 BEGIN
   IF TG_OP <> 'INSERT' THEN
     RAISE EXCEPTION 'MVP recoveries are immutable'
@@ -855,6 +856,10 @@ BEGIN
     RAISE EXCEPTION 'Movement is outside the recovery cut'
       USING ERRCODE = '23514', CONSTRAINT = 'mvp_recovery_movement_ineligible';
   END IF;
+  IF public.mvp_cut_needs_occurrence_time(NEW.user_id, NEW.account_id, observation.reference_at) THEN
+    RAISE EXCEPTION 'Recovery cut requires a more precise movement occurrence'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_cut_requires_time';
+  END IF;
 
   IF NEW.action = 'create' THEN
     IF movement.mvp_recovery_id IS DISTINCT FROM NEW.id
@@ -864,7 +869,22 @@ BEGIN
       RAISE EXCEPTION 'Recovery requires a movement created by this operation'
         USING ERRCODE = '23514', CONSTRAINT = 'mvp_recovery_requires_movement';
     END IF;
+    prior_difference := public.mvp_balance_at(
+      active.user_id, active.account_id, active.base_minor, active.coverage_start, observation.reference_at
+    ) - observation.observed_minor
+      - public.mvp_movement_effect(
+        movement.type, movement.amount_minor, movement.occurred_at, movement.latest_occurrence_at,
+        active.coverage_start, observation.reference_at, movement.invalidated
+      );
+    IF prior_difference IS NULL OR prior_difference = 0 THEN
+      RAISE EXCEPTION 'A distinct expense requires a calculable nonzero difference before the operation'
+        USING ERRCODE = '23514', CONSTRAINT = 'mvp_recovery_divergence_required';
+    END IF;
   ELSE
+    IF NOT public.mvp_recovery_can_link_at_cut(observation.id, movement.id) THEN
+      RAISE EXCEPTION 'Movement is not eligible at the recovery cut'
+        USING ERRCODE = '23514', CONSTRAINT = 'mvp_recovery_movement_ineligible';
+    END IF;
     IF movement.mvp_recovery_id = NEW.id OR NEW.mvp_revision - 1 <> active.revision THEN
       RAISE EXCEPTION 'Recovery requires the current account revision and an existing movement'
         USING ERRCODE = '23514', CONSTRAINT = 'mvp_recovery_stale_revision';
@@ -944,6 +964,10 @@ BEGIN
   IF TG_OP <> 'INSERT' THEN
     RAISE EXCEPTION 'Base versions are immutable' USING ERRCODE = '23514';
   END IF;
+  IF NEW.action IN ('correct_base', 'suspend_base') THEN
+    RAISE EXCEPTION 'Base changes require approved contextual reauthentication'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_base_reauthentication_required';
+  END IF;
   SELECT * INTO STRICT active FROM public.mvp_accounts
     WHERE user_id = NEW.user_id AND account_id = NEW.account_id FOR NO KEY UPDATE;
   IF NEW.action = 'original' AND NEW.revision = 1 AND NEW.id = active.account_id
@@ -994,17 +1018,20 @@ SET search_path = pg_catalog, pg_temp
 AS $$
 BEGIN
   IF (NEW.user_id, NEW.account_id, NEW.currency, NEW.reference_zone)
-       IS DISTINCT FROM (OLD.user_id, OLD.account_id, OLD.currency, OLD.reference_zone)
-     OR (NEW.base_minor, NEW.coverage_start, NEW.confirmed_at, NEW.base_suspended)
-       IS DISTINCT FROM (OLD.base_minor, OLD.coverage_start, OLD.confirmed_at, OLD.base_suspended)
-       AND NOT EXISTS (
-         SELECT 1 FROM public.mvp_base_versions v WHERE v.user_id = OLD.user_id AND v.account_id = OLD.account_id
-           AND v.revision = NEW.revision AND v.revision - 1 = OLD.revision
-           AND (v.base_minor, v.coverage_start, v.reference_zone) = (NEW.base_minor, NEW.coverage_start, NEW.reference_zone)
-           AND (NEW.base_suspended, NEW.confirmed_at) =
-             (v.action = 'suspend_base', CASE WHEN v.action = 'correct_base' THEN v.created_at ELSE OLD.confirmed_at END)
-       ) THEN
-    RAISE EXCEPTION 'Base updates require an audited version' USING ERRCODE = '23514';
+       IS DISTINCT FROM (OLD.user_id, OLD.account_id, OLD.currency, OLD.reference_zone) THEN
+    RAISE EXCEPTION 'Account identity and reference zone are immutable'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_account_identity_immutable';
+  END IF;
+  IF NEW.revision < OLD.revision
+     OR (NEW.revision > OLD.revision
+         AND NEW.revision::numeric <> OLD.revision::numeric + 1) THEN
+    RAISE EXCEPTION 'Account revision must advance one step at a time'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_account_revision_monotonic';
+  END IF;
+  IF (NEW.base_minor, NEW.coverage_start, NEW.confirmed_at, NEW.base_suspended)
+       IS DISTINCT FROM (OLD.base_minor, OLD.coverage_start, OLD.confirmed_at, OLD.base_suspended) THEN
+    RAISE EXCEPTION 'Base changes require approved contextual reauthentication'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_base_reauthentication_required';
   END IF;
   RETURN NEW;
 END;
@@ -1146,38 +1173,350 @@ AS $$
   ), 0) END
 $$;
 
-CREATE OR REPLACE FUNCTION mvp_recovery_delta(check_id uuid, original_revision bigint)
+CREATE TABLE public.mvp_attribution_versions (
+  id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  account_id uuid NOT NULL,
+  recovery_id uuid NOT NULL,
+  action text NOT NULL CHECK (action IN ('withdraw_attribution', 'restore_attribution')),
+  reason text NOT NULL CHECK (length(btrim(reason)) BETWEEN 1 AND 1000),
+  evidence text CHECK (length(btrim(evidence)) BETWEEN 1 AND 1000),
+  revision bigint NOT NULL CHECK (revision > 1),
+  write_key uuid NOT NULL,
+  created_at timestamptz NOT NULL,
+  CHECK ((action = 'restore_attribution') = (evidence IS NOT NULL)),
+  UNIQUE (account_id, revision),
+  UNIQUE (user_id, write_key),
+  FOREIGN KEY (user_id, account_id, recovery_id)
+    REFERENCES public.mvp_expense_recoveries (user_id, account_id, id),
+  FOREIGN KEY (user_id, write_key)
+    REFERENCES public.idempotency_keys (user_id, idempotency_key) DEFERRABLE INITIALLY DEFERRED
+);
+
+CREATE INDEX mvp_attribution_versions_pair_revision
+  ON public.mvp_attribution_versions (recovery_id, revision DESC);
+
+CREATE FUNCTION public.mvp_expense_contribution(observation_id uuid, movement_id uuid)
 RETURNS numeric LANGUAGE sql STABLE
 SET search_path = pg_catalog, pg_temp
 AS $$
-  SELECT COALESCE(sum(
+  SELECT
     CASE WHEN public.mvp_movement_effect(live.type, live.amount_minor, live.occurred_at, live.latest_occurrence_at,
       a.coverage_start, c.reference_at, live.invalidated) IS DISTINCT FROM
       public.mvp_movement_effect(live.type, live.amount_minor, live.occurred_at, live.latest_occurrence_at,
         original.coverage_start, c.reference_at, live.invalidated) THEN 0 ELSE
     public.mvp_movement_effect(live.type, live.amount_minor, live.occurred_at, live.latest_occurrence_at,
       a.coverage_start, c.reference_at, live.invalidated)
-    - CASE WHEN COALESCE(t.mvp_revision, 0) <= original_revision THEN public.mvp_movement_effect(
+    - CASE WHEN COALESCE(t.mvp_revision, 0) <= c.mvp_revision THEN public.mvp_movement_effect(
       t.type, COALESCE(v.amount_minor, t.amount_minor), COALESCE(v.occurred_at, t.occurred_at),
       CASE WHEN v.id IS NULL THEN t.latest_occurrence_at ELSE v.latest_occurrence_at END,
       original.coverage_start, c.reference_at, COALESCE(v.action = 'invalidate', false))
       ELSE 0 END END
-  ), 0)
-  FROM public.mvp_expense_recoveries r
-  JOIN public.mvp_balance_checks c ON c.id = r.check_id
+  FROM public.mvp_balance_checks c
   JOIN public.mvp_accounts a ON a.user_id = c.user_id AND a.account_id = c.account_id
   JOIN LATERAL (
     SELECT b.coverage_start FROM public.mvp_base_versions b
     WHERE b.account_id = c.account_id AND b.revision <= c.mvp_revision AND b.action <> 'suspend_base'
     ORDER BY b.revision DESC LIMIT 1
   ) original ON true
-  JOIN public.transactions t ON t.id = r.transaction_id
+  JOIN public.transactions t ON (t.user_id, t.account_id) = (c.user_id, c.account_id) AND t.id = movement_id
   JOIN public.mvp_effective_movements live ON live.id = t.id
   LEFT JOIN LATERAL (
-    SELECT * FROM public.mvp_movement_versions v WHERE v.transaction_id = t.id AND v.mvp_revision <= original_revision
+    SELECT * FROM public.mvp_movement_versions v WHERE v.transaction_id = t.id AND v.mvp_revision <= c.mvp_revision
     ORDER BY v.mvp_revision DESC LIMIT 1
   ) v ON true
-  WHERE r.check_id = mvp_recovery_delta.check_id
+  WHERE c.id = observation_id
+$$;
+
+CREATE FUNCTION public.mvp_recovery_can_link_at_cut(observation_id uuid, movement_id uuid)
+RETURNS boolean LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT COALESCE((
+    SELECT NOT a.base_suspended
+      AND NOT t.invalidated AND t.type = 'expense'
+      AND t.occurred_at >= a.coverage_start
+      AND COALESCE(t.latest_occurrence_at, t.occurred_at) <= c.reference_at
+      AND NOT public.mvp_cut_needs_occurrence_time(c.user_id, c.account_id, c.reference_at)
+      AND NOT EXISTS (SELECT 1 FROM public.mvp_check_replacements x WHERE x.original_id = c.id)
+      AND (b.calculated <> c.observed_minor OR (b.calculated = c.observed_minor
+        AND c.original_difference_minor <> 0
+        AND sign(public.mvp_expense_contribution(c.id, t.id)) = -sign(c.original_difference_minor)))
+    FROM public.mvp_balance_checks c
+    JOIN public.mvp_accounts a ON (a.user_id, a.account_id) = (c.user_id, c.account_id)
+    JOIN public.mvp_effective_movements t ON (t.user_id, t.account_id) = (c.user_id, c.account_id) AND t.id = movement_id
+    CROSS JOIN LATERAL (
+      SELECT public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, c.reference_at) AS calculated
+    ) b
+    WHERE c.id = observation_id
+  ), false)
+$$;
+
+CREATE FUNCTION public.guard_mvp_attribution_version() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  active public.mvp_accounts%ROWTYPE;
+  association public.mvp_expense_recoveries%ROWTYPE;
+  prior_action text;
+BEGIN
+  IF TG_OP <> 'INSERT' THEN
+    RAISE EXCEPTION 'Attribution decisions are immutable' USING ERRCODE = '23514';
+  END IF;
+  SELECT * INTO STRICT active FROM public.mvp_accounts
+    WHERE user_id = NEW.user_id AND account_id = NEW.account_id FOR NO KEY UPDATE;
+  SELECT * INTO STRICT association FROM public.mvp_expense_recoveries
+    WHERE user_id = NEW.user_id AND account_id = NEW.account_id AND id = NEW.recovery_id;
+  SELECT v.action INTO prior_action FROM public.mvp_attribution_versions v
+    WHERE v.recovery_id = association.id ORDER BY v.revision DESC LIMIT 1;
+  IF NEW.revision - 1 <> active.revision OR
+     (NEW.action = 'restore_attribution') IS DISTINCT FROM
+     COALESCE(prior_action = 'withdraw_attribution', false) THEN
+    RAISE EXCEPTION 'Attribution state has changed'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_attribution_state_changed';
+  END IF;
+  IF NEW.action = 'restore_attribution' THEN
+    IF NOT public.mvp_recovery_can_link_at_cut(association.check_id, association.transaction_id)
+       OR NEW.evidence = association.evidence
+       OR EXISTS (SELECT 1 FROM public.mvp_attribution_versions v WHERE v.recovery_id = association.id AND v.evidence = NEW.evidence)
+    THEN
+      RAISE EXCEPTION 'Attribution requires current eligibility and fresh evidence'
+        USING ERRCODE = '23514', CONSTRAINT = 'mvp_attribution_ineligible';
+    END IF;
+  END IF;
+  NEW.created_at := statement_timestamp();
+  UPDATE public.mvp_accounts SET revision = NEW.revision WHERE user_id = NEW.user_id AND account_id = NEW.account_id;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER guard_mvp_attribution_version
+  BEFORE INSERT OR UPDATE OR DELETE ON public.mvp_attribution_versions
+  FOR EACH ROW EXECUTE FUNCTION public.guard_mvp_attribution_version();
+
+CREATE FUNCTION public.require_mvp_attribution_receipt() RETURNS trigger LANGUAGE plpgsql
+SET search_path = pg_catalog, pg_temp
+AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.idempotency_keys k WHERE k.user_id = NEW.user_id AND k.idempotency_key = NEW.write_key
+      AND k.response @> jsonb_build_object('id', NEW.id, 'accountId', NEW.account_id,
+        'authorId', NEW.user_id, 'action', NEW.action, 'reason', NEW.reason,
+        'recoveryId', NEW.recovery_id, 'revision', NEW.revision::text)
+  ) THEN
+    RAISE EXCEPTION 'Attribution version requires its canonical receipt' USING ERRCODE = '23514';
+  END IF;
+  RETURN NULL;
+END;
+$$;
+
+CREATE CONSTRAINT TRIGGER mvp_attribution_receipt AFTER INSERT ON public.mvp_attribution_versions
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.require_mvp_attribution_receipt();
+
+CREATE OR REPLACE FUNCTION public.mvp_recovery_delta(check_id uuid, original_revision bigint)
+RETURNS numeric LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT COALESCE(sum(public.mvp_expense_contribution(r.check_id, r.transaction_id)), 0)
+  FROM public.mvp_expense_recoveries r
+  JOIN public.mvp_balance_checks c ON c.id = r.check_id AND c.mvp_revision = original_revision
+  WHERE r.check_id = mvp_recovery_delta.check_id AND COALESCE((
+    SELECT event.action <> 'withdraw_attribution' FROM public.mvp_attribution_versions event
+    WHERE event.recovery_id = r.id ORDER BY event.revision DESC LIMIT 1
+  ), true)
+$$;
+
+CREATE TABLE public.mvp_check_resolution_events (
+  user_id uuid NOT NULL,
+  account_id uuid NOT NULL,
+  check_id uuid NOT NULL REFERENCES public.mvp_balance_checks (id),
+  revision bigint NOT NULL CHECK (revision > 1),
+  status text NOT NULL CHECK (status IN ('open', 'partially_explained', 'coincident', 'resolved', 'unavailable')),
+  resolution_status text NOT NULL CHECK (resolution_status IN (
+    'open', 'partially_explained', 'coincident', 'resolved', 'unavailable',
+    'reopened', 'after_numerical_match'
+  )),
+  PRIMARY KEY (account_id, check_id, revision),
+  FOREIGN KEY (user_id, account_id) REFERENCES public.mvp_accounts (user_id, account_id)
+);
+
+CREATE TABLE public.mvp_check_resolution_state (
+  user_id uuid NOT NULL,
+  account_id uuid NOT NULL,
+  check_id uuid NOT NULL REFERENCES public.mvp_balance_checks (id),
+  history_complete boolean NOT NULL,
+  last_revision bigint NOT NULL CHECK (last_revision > 1),
+  status text NOT NULL CHECK (status IN ('open', 'partially_explained', 'coincident', 'resolved', 'unavailable')),
+  resolution_status text NOT NULL CHECK (resolution_status IN (
+    'open', 'partially_explained', 'coincident', 'resolved', 'unavailable',
+    'reopened', 'after_numerical_match'
+  )),
+  PRIMARY KEY (account_id, check_id),
+  FOREIGN KEY (user_id, account_id) REFERENCES public.mvp_accounts (user_id, account_id)
+);
+
+CREATE INDEX mvp_check_resolution_events_latest
+  ON public.mvp_check_resolution_events (check_id, revision DESC);
+
+INSERT INTO public.mvp_check_resolution_state (
+  user_id, account_id, check_id, history_complete, last_revision, status, resolution_status
+)
+SELECT c.user_id, c.account_id, c.id, resolution.status IN ('resolved', 'coincident'), a.revision,
+  resolution.status, resolution.status
+FROM public.mvp_balance_checks c
+JOIN public.mvp_accounts a ON (a.user_id, a.account_id) = (c.user_id, c.account_id)
+CROSS JOIN LATERAL (
+  SELECT CASE WHEN NOT a.base_suspended THEN
+    public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, c.reference_at)
+  END AS balance
+) projection
+CROSS JOIN LATERAL (
+  SELECT CASE WHEN a.base_suspended OR c.reference_at < a.coverage_start OR projection.balance IS NULL
+    THEN 'unavailable'
+    ELSE public.mvp_recovery_status(c.original_difference_minor,
+      projection.balance - c.observed_minor,
+      public.mvp_recovery_delta(c.id, c.mvp_revision)) END AS status
+) resolution;
+
+INSERT INTO public.mvp_check_resolution_events (
+  user_id, account_id, check_id, revision, status, resolution_status
+)
+SELECT s.user_id, s.account_id, s.check_id, s.last_revision, s.status, s.resolution_status
+FROM public.mvp_check_resolution_state s;
+
+CREATE FUNCTION public.track_mvp_check_resolution() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+DECLARE
+  active public.mvp_accounts%ROWTYPE;
+  observation record;
+  prior public.mvp_check_resolution_state%ROWTYPE;
+  next_status text;
+  next_resolution text;
+  prior_status text;
+  prior_resolution text;
+  calculated numeric;
+  remaining numeric;
+BEGIN
+  SELECT * INTO STRICT active FROM public.mvp_accounts
+  WHERE user_id = NEW.user_id AND account_id = NEW.account_id;
+  IF active.revision <> NEW.revision THEN
+    RAISE EXCEPTION 'A financial request must produce one tracked account revision'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_check_resolution_revision_gap';
+  END IF;
+  IF NOT (
+    EXISTS (SELECT 1 FROM public.transactions t
+      WHERE t.user_id = NEW.user_id AND t.account_id = NEW.account_id AND t.mvp_revision = NEW.revision)
+    OR EXISTS (SELECT 1 FROM public.mvp_balance_checks c
+      WHERE c.user_id = NEW.user_id AND c.account_id = NEW.account_id AND c.mvp_revision = NEW.revision)
+    OR EXISTS (SELECT 1 FROM public.mvp_expense_recoveries r
+      WHERE r.user_id = NEW.user_id AND r.account_id = NEW.account_id AND r.mvp_revision = NEW.revision)
+    OR EXISTS (SELECT 1 FROM public.mvp_movement_versions v
+      WHERE v.user_id = NEW.user_id AND v.account_id = NEW.account_id AND v.mvp_revision = NEW.revision)
+    OR EXISTS (SELECT 1 FROM public.mvp_attribution_versions v
+      WHERE v.user_id = NEW.user_id AND v.account_id = NEW.account_id AND v.revision = NEW.revision)
+  ) THEN
+    RAISE EXCEPTION 'Account revisions require a persisted operation'
+      USING ERRCODE = '23514', CONSTRAINT = 'mvp_account_revision_without_operation';
+  END IF;
+
+  FOR observation IN
+    SELECT c.id, c.mvp_revision, c.reference_at, c.observed_minor, c.original_difference_minor
+    FROM public.mvp_balance_checks c
+    WHERE c.user_id = NEW.user_id AND c.account_id = NEW.account_id
+      AND c.mvp_revision <= active.revision
+  LOOP
+    calculated := NULL;
+    IF NOT active.base_suspended AND observation.reference_at >= active.coverage_start THEN
+      calculated := public.mvp_balance_at(
+        active.user_id, active.account_id, active.base_minor, active.coverage_start, observation.reference_at
+      );
+    END IF;
+    IF calculated IS NULL THEN
+      next_status := 'unavailable';
+    ELSE
+      remaining := calculated - observation.observed_minor;
+      next_status := public.mvp_recovery_status(
+        observation.original_difference_minor, remaining,
+        public.mvp_recovery_delta(observation.id, observation.mvp_revision)
+      );
+    END IF;
+
+    SELECT * INTO prior FROM public.mvp_check_resolution_state s
+    WHERE s.account_id = active.account_id AND s.check_id = observation.id;
+    IF NOT FOUND THEN
+      next_resolution := next_status;
+      INSERT INTO public.mvp_check_resolution_state (
+        user_id, account_id, check_id, history_complete, last_revision, status, resolution_status
+      ) VALUES (
+        active.user_id, active.account_id, observation.id,
+        observation.mvp_revision = active.revision, active.revision, next_status, next_resolution
+      );
+      INSERT INTO public.mvp_check_resolution_events (
+        user_id, account_id, check_id, revision, status, resolution_status
+      ) VALUES (
+        active.user_id, active.account_id, observation.id, active.revision, next_status, next_resolution
+      );
+      CONTINUE;
+    END IF;
+
+    next_resolution := next_status;
+    IF prior.history_complete AND next_status IN ('open', 'partially_explained') THEN
+      IF prior.status IN ('open', 'partially_explained') THEN
+        IF prior.resolution_status IN ('reopened', 'after_numerical_match') THEN
+          next_resolution := prior.resolution_status;
+        END IF;
+      ELSIF prior.status = 'resolved' THEN
+        next_resolution := 'reopened';
+      ELSIF prior.status = 'coincident' THEN
+        next_resolution := 'after_numerical_match';
+      ELSIF prior.status = 'unavailable' THEN
+        SELECT e.status, e.resolution_status INTO prior_status, prior_resolution
+        FROM public.mvp_check_resolution_events e
+        WHERE e.account_id = active.account_id AND e.check_id = observation.id
+          AND e.revision < active.revision AND e.status <> 'unavailable'
+        ORDER BY e.revision DESC LIMIT 1;
+        next_resolution := CASE
+          WHEN prior_status = 'resolved' THEN 'reopened'
+          WHEN prior_status = 'coincident' THEN 'after_numerical_match'
+          WHEN prior_resolution IN ('reopened', 'after_numerical_match') THEN prior_resolution
+          ELSE next_status
+        END;
+      END IF;
+    END IF;
+
+    IF (prior.status, prior.resolution_status) IS DISTINCT FROM (next_status, next_resolution) THEN
+      INSERT INTO public.mvp_check_resolution_events (
+        user_id, account_id, check_id, revision, status, resolution_status
+      ) VALUES (
+        active.user_id, active.account_id, observation.id, active.revision, next_status, next_resolution
+      );
+    END IF;
+    UPDATE public.mvp_check_resolution_state
+    SET history_complete = history_complete OR next_status IN ('resolved', 'coincident'),
+        last_revision = active.revision, status = next_status, resolution_status = next_resolution
+    WHERE account_id = active.account_id AND check_id = observation.id;
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.track_mvp_check_resolution() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER mvp_check_resolution_tracking
+AFTER UPDATE OF revision ON public.mvp_accounts
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+EXECUTE FUNCTION public.track_mvp_check_resolution();
+
+CREATE FUNCTION public.mvp_recovery_episode_status(observation_id uuid, current_revision bigint, current_status text)
+RETURNS text LANGUAGE sql STABLE
+SET search_path = pg_catalog, pg_temp
+AS $$
+  SELECT CASE WHEN s.history_complete AND s.last_revision = current_revision
+      AND current_status IN ('open', 'partially_explained')
+    THEN s.resolution_status ELSE current_status END
+  FROM public.mvp_check_resolution_state s
+  WHERE s.check_id = observation_id
 $$;
 
 CREATE TABLE identity_method_receipts (
@@ -1225,6 +1564,6 @@ CREATE TABLE identity_password_changes (
 );
 
 INSERT INTO lenver_schema_version (singleton, version)
-VALUES (true, '20261128_v1_qualified_relations');
+VALUES (true, '20261130_v4_contextual_reauth_guard');
 
 COMMIT;

@@ -2,7 +2,7 @@ interface AccountPersistenceRecord {
   id: string;
   name: string;
   currency: string;
-  created_at: Date | string;
+  created_at: string;
 }
 
 export class AccountResponseDto {
@@ -18,10 +18,7 @@ export class AccountResponseDto {
       id: account.id,
       name: account.name,
       currency: account.currency,
-      createdAt:
-        account.created_at instanceof Date
-          ? account.created_at.toISOString()
-          : account.created_at,
+      createdAt: account.created_at,
     };
   }
 }

@@ -6,7 +6,7 @@ import { Pool, PoolClient, QueryResultRow } from 'pg';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService } from '../src/common/database/database.service';
+import { IdentityDatabaseService } from '../src/common/database/database.service';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
 import { AppleRefreshTokenCipherService } from '../src/modules/auth/apple-refresh-token-cipher.service';
 import {
@@ -30,7 +30,7 @@ function barrier() {
 describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
   let app: INestApplication<App>;
   let pool: Pool;
-  let db: DatabaseService;
+  let db: IdentityDatabaseService;
   let auth: AuthService;
   let cipher: AppleRefreshTokenCipherService;
   let nextIp = 1;
@@ -43,6 +43,8 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
     process.env.JWT_ACCESS_SECRET =
       'integration-test-secret-with-at-least-32-bytes';
     process.env.JWT_ISSUER = 'fintech-api-integration';
@@ -59,6 +61,9 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
       throw new Error('Integration tests require a database ending in _test');
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
     await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(AppleTokenService)
       .useValue({ validateRefreshToken, exchangeAuthorizationCode })
@@ -77,7 +82,7 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
       }),
     );
     await app.init();
-    db = app.get(DatabaseService);
+    db = app.get(IdentityDatabaseService);
     auth = app.get(AuthService);
     cipher = app.get(AppleRefreshTokenCipherService);
   });

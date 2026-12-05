@@ -2,8 +2,8 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createDecipheriv, createHash } from 'crypto';
 import { readFileSync } from 'fs';
-import { Pool, PoolClient } from 'pg';
-import { DatabaseService } from '../src/common/database/database.service';
+import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
+import { IdentityDatabaseService } from '../src/common/database/database.service';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
@@ -29,6 +29,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
     process.env.JWT_ACCESS_SECRET =
       'integration-test-secret-with-at-least-32-bytes';
     process.env.JWT_ISSUER = 'fintech-api-integration';
@@ -46,6 +48,9 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
 
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
     await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
     // Keep these Apple-focused fixtures independent from email delivery.
     await pool.query(`
       CREATE FUNCTION fixture_verify_password() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -534,7 +539,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         )
       ).rows[0].key;
       checkout = jest
-        .spyOn(app.get(DatabaseService), 'getClient')
+        .spyOn(app.get(IdentityDatabaseService), 'getClient')
         .mockResolvedValueOnce(firstClient)
         .mockResolvedValueOnce(secondClient);
       await pool.query(`
@@ -646,7 +651,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           cleanupErrors.push(error);
         }
       }
-      if (!failed && cleanupErrors.length) throw cleanupErrors[0];
+      if (!failed && cleanupErrors.length)
+        expect(cleanupErrors).toHaveLength(0);
     }
   });
 
@@ -702,17 +708,22 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
       ).rows[0].pid;
       checkout = jest
-        .spyOn(app.get(DatabaseService), 'getClient')
+        .spyOn(app.get(IdentityDatabaseService), 'getClient')
         .mockResolvedValueOnce(client);
-      const execute = client.query.bind(client);
-      querySpy = jest.spyOn(client, 'query').mockImplementation((async (
+      const execute = client.query.bind(client) as <
+        Row extends QueryResultRow = QueryResultRow,
+      >(
         sql: string,
         values?: unknown[],
-      ) => {
+      ) => Promise<QueryResult<Row>>;
+      const interceptQuery = async (
+        sql: string,
+        values?: unknown[],
+      ): Promise<QueryResult<QueryResultRow>> => {
         const statement = sql.trim();
         if (statement === 'COMMIT') phases.push('commit-start');
         try {
-          const result = await execute(sql, values);
+          const result = await execute<QueryResultRow>(sql, values);
           if (statement.startsWith('UPDATE public.auth_identities')) {
             phases.push('update-completed');
             transactionState = (
@@ -739,7 +750,11 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           }
           throw error;
         }
-      }) as typeof client.query);
+      };
+      const queryClient = client as { query: typeof interceptQuery };
+      querySpy = jest
+        .spyOn(queryClient, 'query')
+        .mockImplementation(interceptQuery);
       await pool.query(`
         CREATE FUNCTION test_fail_at_apple_identity_commit()
         RETURNS trigger LANGUAGE plpgsql AS $$
@@ -827,7 +842,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           cleanupErrors.push(error);
         }
       }
-      if (!failed && cleanupErrors.length) throw cleanupErrors[0];
+      if (!failed && cleanupErrors.length)
+        expect(cleanupErrors).toHaveLength(0);
     }
   });
 
@@ -884,7 +900,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
       ).rows[0].pid;
       checkout = jest
-        .spyOn(app.get(DatabaseService), 'getClient')
+        .spyOn(app.get(IdentityDatabaseService), 'getClient')
         .mockResolvedValueOnce(clients[0])
         .mockResolvedValueOnce(clients[1]);
       querySpies.push(...clients.map((client) => jest.spyOn(client, 'query')));
@@ -1045,7 +1061,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           cleanupErrors.push(error);
         }
       }
-      if (!failed && cleanupErrors.length) throw cleanupErrors[0];
+      if (!failed && cleanupErrors.length)
+        expect(cleanupErrors).toHaveLength(0);
     }
   });
 
@@ -1333,7 +1350,7 @@ async function snapshotLinkedState(
   subject: string,
   userId: string,
 ): Promise<LinkedStateSnapshot> {
-  const identity = await pool.query(
+  const identity = await pool.query<LinkedStateSnapshot['identity'][number]>(
     `SELECT id::text, user_id::text, provider, provider_subject,
             provider_email, is_private_email,
             provider_refresh_token_ciphertext AS ciphertext,
@@ -1342,7 +1359,7 @@ async function snapshotLinkedState(
      FROM auth_identities WHERE provider_subject = $1 AND user_id = $2`,
     [subject, userId],
   );
-  const sessions = await pool.query(
+  const sessions = await pool.query<LinkedStateSnapshot['sessions'][number]>(
     `SELECT id::text, user_id::text, family_id::text, token_hash,
             COALESCE(auth_identity_id::text, '') AS auth_identity_id,
             expires_at::text, COALESCE(revoked_at::text, '') AS revoked_at,

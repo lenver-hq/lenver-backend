@@ -2,12 +2,17 @@ import {
   IsBoolean,
   IsIn,
   IsISO8601,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
   MaxLength,
+  MinLength,
+  ValidateNested,
 } from 'class-validator';
+import { Type } from 'class-transformer';
+import { AppleAuthenticationDto } from '../auth/dto/apple-authentication.dto';
 
 const utcInstant =
   /^(?!0000)\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?Z$/;
@@ -26,6 +31,8 @@ export class MvpAuditInput {
     'suspend_base',
     'correct_base',
     'refine_occurrence',
+    'withdraw_attribution',
+    'restore_attribution',
   ])
   action:
     | 'correct'
@@ -33,12 +40,20 @@ export class MvpAuditInput {
     | 'replace_check'
     | 'suspend_base'
     | 'correct_base'
-    | 'refine_occurrence';
+    | 'refine_occurrence'
+    | 'withdraw_attribution'
+    | 'restore_attribution';
 
   @IsString()
   @Matches(/\S/u)
   @MaxLength(1000)
   reason: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/\S/u)
+  @MaxLength(1000)
+  evidence?: string;
 
   @IsOptional()
   @Matches(/^[1-9]\d{0,8}$/)
@@ -82,4 +97,18 @@ export class MvpAuditConfirmation extends MvpAuditInput {
 
   @Matches(/^[0-9a-f]{64}$/)
   previewToken: string;
+}
+
+export class MvpContextualProofInput extends MvpAuditConfirmation {
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  @MaxLength(1024)
+  password?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => AppleAuthenticationDto)
+  apple?: AppleAuthenticationDto;
 }

@@ -1,10 +1,25 @@
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import {
+  DatabaseService,
+  IdentityDatabaseService,
+  ProofIssuerDatabaseService,
+} from './common/database/database.service';
 import { AppModule } from './app.module';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
+
+  const authorities = await Promise.all([
+    app.get(DatabaseService).authority('lenver_finance'),
+    app.get(IdentityDatabaseService).authority('lenver_identity'),
+    app.get(ProofIssuerDatabaseService).authority('lenver_proof_issuer'),
+  ]).catch(() => []);
+  if (!authorities[0] || new Set(authorities).size !== 1) {
+    await app.close();
+    throw new Error('Separate runtime database authorities on the same Lenver schema are required');
+  }
 
   const localEmail = process.env.LENVER_LOCAL_EMAIL_MAILBOX !== undefined;
   if (localEmail && process.env.NODE_ENV === 'production') {

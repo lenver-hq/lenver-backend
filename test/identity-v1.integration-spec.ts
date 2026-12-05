@@ -43,6 +43,8 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
     process.env.JWT_ACCESS_SECRET = secret;
     process.env.JWT_ISSUER = 'identity-v1-test';
     process.env.JWT_AUDIENCE = 'identity-v1-test';
@@ -58,6 +60,9 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       throw new Error('Expected disposable _test database');
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
     await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
     const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(IdentityEmailDelivery)
       .useValue({ assertAvailable: () => undefined, deliver })
@@ -455,6 +460,19 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       async (accessToken) => {
         const { accountId, checkId } = await recoveryFixture(accessToken);
         const key = randomUUID();
+        const input = {
+          accountId,
+          checkId,
+          amountMinor: '2500',
+          day: '2026-11-15',
+          occurredAt: '2026-11-15T15:00:00Z',
+          description: 'Synthetic forgotten expense',
+          action: 'create',
+          evidence: 'Synthetic evidence',
+        };
+        const review = (
+          await post('/mvp/recovery-previews', input, accessToken).expect(200)
+        ).body as { revision: string; previewToken: string };
         return {
           barrierTable: 'mvp_expense_recoveries',
           effects: ['transactions', 'recoveries', 'idempotencyKeys'],
@@ -462,15 +480,10 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
             post(
               '/mvp/recoveries',
               {
-                accountId,
-                checkId,
-                amountMinor: '2500',
-                day: '2026-11-15',
-                occurredAt: '2026-11-15T15:00:00Z',
-                description: 'Synthetic forgotten expense',
-                expectedRevision: '4',
-                action: 'create',
-                evidence: 'Synthetic evidence',
+                ...input,
+                expectedRevision: review.revision,
+                previewToken: review.previewToken,
+                confirmed: true,
               },
               accessToken,
             )
@@ -498,12 +511,18 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
           amountMinor: '5400',
         });
         const key = randomUUID();
+        const authorization = await post('/mvp/audit-authorizations', {
+          ...input, password: originalPassword,
+        }, accessToken).set('Idempotency-Key', key).expect(200);
+        const { proofId } = authorization.body as { proofId: string };
+
         return {
           barrierTable: 'mvp_movement_versions',
           effects: ['movementVersions', 'idempotencyKeys'],
           run: () =>
             post('/mvp/audited-changes', input, accessToken)
               .set('Idempotency-Key', key)
+              .set('Contextual-Proof', proofId)
               .then(({ status }) => status),
         };
       },
@@ -516,7 +535,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const result = await pool.query<{ waiting: string }>(
         `SELECT count(*)::text AS waiting FROM pg_stat_activity
          WHERE datname = current_database() AND wait_event_type = 'Lock'
-           AND query LIKE 'SELECT id FROM public.users WHERE id = %FOR UPDATE'`,
+           AND query LIKE 'SELECT public.lenver_lock_holder(%'`,
       );
       if (Number(result.rows[0].waiting) >= expected) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -530,7 +549,9 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const result = await pool.query<{ waiting: boolean }>(
         `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname = current_database()
            AND wait_event = 'advisory' AND query ILIKE $1) AS waiting`,
-        [`%INSERT INTO public.${table}%`],
+        [table === 'mvp_movement_versions'
+          ? '%SELECT public.apply_mvp_contextual_authorization(%'
+          : `%INSERT INTO public.${table}%`],
       );
       if (result.rows[0].waiting) return;
       await new Promise((resolve) => setTimeout(resolve, 10));

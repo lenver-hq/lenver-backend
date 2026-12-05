@@ -15,6 +15,130 @@ servers:
     description: Local development
 security: []
 paths:
+  /mvp/intents/pending:
+    get:
+      summary: Recover unresolved or unacknowledged write intents
+      description: Current financial authority is required. Listing never changes the 30-day window and never authorizes execution.
+      operationId: listMvpPendingWriteIntents
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Server-held immutable terms and terminal state, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [intents]
+                properties:
+                  intents:
+                    type: array
+                    items: { $ref: '#/components/schemas/MvpPendingIntent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/intents/close:
+    post:
+      summary: Definitively close an intent without effect
+      description: Explicit confirmation atomically excludes a concurrent late write. If a receipt committed first, the response reports committed and returns that receipt instead.
+      operationId: closeMvpWriteIntentWithoutEffect
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpIntentConfirmation' }
+      responses:
+        '200':
+          description: Definitive close result or a canonical receipt that won the race.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MvpIntentResolution' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/intents/acknowledge:
+    post:
+      summary: Acknowledge a terminal intent
+      description: Hides a committed or definitively closed intent from recovery listings. It does not delete its receipt or retention evidence.
+      operationId: acknowledgeMvpWriteIntent
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpIntentConfirmation' }
+      responses:
+        '200':
+          description: Terminal intent acknowledged.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [acknowledged]
+                properties:
+                  acknowledged: { type: boolean, const: true }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/account/reserve:
+    post:
+      summary: Durably reserve account-opening terms
+      description: Persist the immutable intention before execution. Account opening has a null targetId in the reservation; a requested legacy account remains identified by terms.accountId. The server starts a fixed 30-day resubmission window when the reservation is confirmed; repeating the same key and terms returns the original reservation.
+      operationId: reserveMvpAccountOpening
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody: { $ref: '#/components/requestBodies/MvpOpening' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/account/receipt:
+    post:
+      summary: Look up the original accountopening receipt
+      description: >-
+        Read-only lookup under current financial authority. Send the original key and
+        exact confirmation terms in the body to keep financial fields out of URLs.
+        A null receipt leaves the outcome unresolved and does not authorize a new
+        intent or resubmission. This endpoint never grants financial write authority.
+      operationId: lookupMvpAccountOpeningReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        $ref: '#/components/requestBodies/MvpOpening'
+      responses:
+        '200':
+          description: The authorized canonical receipt, or an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/MvpAccountSummary'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /mvp/account:
     get:
       summary: Read the authenticated personal-account summary
@@ -32,7 +156,7 @@ paths:
           $ref: '#/components/responses/MvpUnavailable'
     post:
       summary: Confirm opening a new personal BRL account with its opening balance
-      description: An explicit accountId requests legacy adoption, which remains blocked. An identical confirmed request replays its original result.
+      description: An explicit accountId requests legacy adoption, which is disabled by default and requires an eligible owned account when enabled. An identical confirmed request replays its original result.
       operationId: openMvpAccount
       security:
         - bearerAuth: []
@@ -112,7 +236,7 @@ paths:
   /mvp/account/{accountId}/history:
     get:
       summary: Read an owned account, balance and a page of confirmed movements
-      description: The summary and page use the same snapshot. The cursor preserves the cut and snapshot version. Reload the first page on STALE_REVISION. Movements are ordered by occurredAt descending and then by ID descending.
+      description: The summary and page use the same snapshot. The cursor preserves the cut, filters and snapshot version. Search is a literal description substring across the authorized set, ignoring case and accents and collapsing redundant whitespace; the stored description is returned unchanged. Ordering is civil day descending in the account zone, known occurrence time descending, date-only occurrences last for that day, server recording time descending, then canonical ID ascending. Reload the first page on STALE_REVISION.
       operationId: getMvpHistory
       security:
         - bearerAuth: []
@@ -124,6 +248,21 @@ paths:
         - in: query
           name: cursor
           schema: { type: string, maxLength: 600 }
+        - in: query
+          name: search
+          description: Literal description substring across the full authorized history. Ignores case and accents and collapses redundant whitespace; displayed text is unchanged.
+          schema: { type: string, maxLength: 120 }
+        - in: query
+          name: startDate
+          description: Inclusive civil day in the account reference zone.
+          schema: { type: string, format: date }
+        - in: query
+          name: endDate
+          description: Inclusive civil day in the account reference zone; the server queries through the following day's exclusive boundary.
+          schema: { type: string, format: date }
+        - in: query
+          name: type
+          schema: { type: string, enum: [income, expense] }
       responses:
         '200':
           description: First or subsequent page with up to 50 movements.
@@ -175,6 +314,63 @@ paths:
           $ref: '#/components/responses/MvpConflict'
         '503':
           $ref: '#/components/responses/MvpUnavailable'
+  /mvp/checks/reserve:
+    post:
+      summary: Durably reserve balance-check terms
+      operationId: reserveMvpBalanceCheck
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpCheckConfirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/checks/receipt:
+    post:
+      summary: Look up the original check receipt
+      description: >-
+        Read-only lookup under current financial authority. Send the original key and
+        exact confirmation terms in the body to keep financial fields out of URLs.
+        A null receipt leaves the outcome unresolved and does not authorize a new
+        intent or resubmission. This endpoint never grants financial write authority.
+      operationId: lookupMvpCheckReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MvpCheckConfirmation'
+      responses:
+        '200':
+          description: The authorized canonical receipt, or an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/MvpCheckReceipt'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /mvp/checks:
     post:
       summary: Confirm an immutable balance check
@@ -215,7 +411,7 @@ paths:
   /mvp/account/{accountId}/checks:
     get:
       summary: Read an account's balance checks or open discrepancies
-      description: Returns the current balance and the page from one account revision. Ordered by reference time, recording time, and ID, all descending.
+      description: Returns the current balance and page from one account revision, ordered by descending reference time and recording time, with an ascending ID tie-break.
       operationId: listMvpBalanceChecks
       security:
         - bearerAuth: []
@@ -255,6 +451,70 @@ paths:
           $ref: '#/components/responses/MvpConflict'
         '503':
           $ref: '#/components/responses/MvpUnavailable'
+  /mvp/account/{accountId}/checks/{checkId}:
+    get:
+      summary: Read one balance check by identity
+      description: Returns the authorized check, its current classification and replacement identities from one account revision. Supply revision when following a replacement chain to reject mixed snapshots.
+      operationId: getMvpBalanceCheckByIdentity
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: checkId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: revision
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[1-9][0-9]*$' }
+      responses:
+        '200':
+          description: One check and its account summary from the same revision.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [summary, entry]
+                properties:
+                  summary: { $ref: '#/components/schemas/MvpAccountSummary' }
+                  entry: { $ref: '#/components/schemas/MvpCheckEntry' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+  /mvp/account/{accountId}/checks/{checkId}/attributions:
+    get:
+      summary: Read the original expense associations and their audited decisions
+      operationId: listMvpAttributions
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: accountId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: checkId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Immutable association records with their withdrawal and restoration decisions in revision order.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MvpAttributionHistory'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /mvp/audit-previews:
     post:
       summary: Preview an audited financial change
@@ -281,18 +541,101 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '409': { $ref: '#/components/responses/MvpConflict' }
         '503': { $ref: '#/components/responses/MvpUnavailable' }
-  /mvp/audited-changes:
+  /mvp/audit-authorizations:
     post:
-      summary: Confirm an audited change
-      description: Confirms reviewed terms at the expected revision. Matching replays return the original receipt before current-revision and token checks.
-      operationId: confirmMvpAuditedChange
+      summary: Issue a contextual authorization
+      description: >
+        Verifies a fresh Lenver password or Apple credential for the current session method.
+        The authorization is bound to this holder, session family, database environment, intent,
+        operation, target, normalized terms and revision. It can authorize one effect within
+        five minutes and within the issuing session's authority.
+      operationId: issueMvpAuditAuthorization
       security:
         - bearerAuth: []
       parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/MvpContextualAuditConfirmation'
+                - oneOf:
+                    - type: object
+                      required: [password]
+                      properties:
+                        password: { type: string, minLength: 1, maxLength: 1024, writeOnly: true }
+                    - type: object
+                      required: [apple]
+                      properties:
+                        apple: { $ref: '#/components/schemas/AppleAuthenticationRequest' }
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Transient authorization for the submitted terms.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [proofId]
+                properties:
+                  proofId: { type: string, format: uuid }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '429': { description: Identity proof attempt limit reached. }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/audit-receipts:
+    post:
+      summary: Recover the canonical receipt for a contextual audited change
+      description: >
+        A read-only lookup for the frozen intention under current financial authority.
+        A null receipt leaves the outcome unresolved. It does not prove absence of an effect.
+      operationId: recoverMvpContextualReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/MvpContextualAuditConfirmation'
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: Original canonical receipt when corroborated.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/MvpAuditReceipt'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/audited-changes/receipt:
+    post:
+      summary: Look up the original audit receipt
+      description: >-
+        Read-only lookup under current financial authority. Send the original key and
+        exact confirmation terms in the body to keep financial fields out of URLs.
+        A null receipt leaves the outcome unresolved and does not authorize a new
+        intent or resubmission. This endpoint never grants financial write authority.
+      operationId: lookupMvpAuditReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
       requestBody:
         required: true
         content:
@@ -308,17 +651,84 @@ paths:
                     previewToken: { type: string, pattern: '^[0-9a-f]{64}$' }
                     confirmed:
                       type: boolean
-                      description: Must be true for suspend_base, correct_base and refine_occurrence.
-                  if:
-                    properties:
-                      action:
-                        {
-                          enum: [suspend_base, correct_base, refine_occurrence],
-                        }
-                  then:
-                    required: [confirmed]
-                    properties:
-                      confirmed: { const: true }
+                      const: true
+                      description: Required and true for a new effect. A matching canonical replay may omit it.
+              unevaluatedProperties: false
+      responses:
+        '200':
+          description: The authorized canonical receipt, or an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/MvpAuditReceipt'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/audited-changes/reserve:
+    post:
+      summary: Durably reserve audited-change terms
+      operationId: reserveMvpAuditedChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpAuditConfirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/audited-changes:
+    post:
+      summary: Confirm an audited change
+      description: >
+        Confirms reviewed terms at the expected revision. A new correction, invalidation,
+        check replacement, base suspension or base correction requires a Contextual-Proof
+        header. Matching canonical receipts may be recovered under current financial authority
+        without consuming a new proof.
+      operationId: confirmMvpAuditedChange
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+        - name: Contextual-Proof
+          in: header
+          schema: { type: string, format: uuid }
+          description: Required for a new contextual effect.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - $ref: '#/components/schemas/MvpAuditFields'
+                - type: object
+                  required: [expectedRevision, previewToken]
+                  properties:
+                    expectedRevision:
+                      { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+                    previewToken: { type: string, pattern: '^[0-9a-f]{64}$' }
+                    confirmed:
+                      type: boolean
+                      const: true
+                      description: Required and true for a new effect. A matching canonical replay may omit it.
               unevaluatedProperties: false
       responses:
         '201':
@@ -386,8 +796,8 @@ paths:
         '503': { $ref: '#/components/responses/MvpUnavailable' }
   /mvp/recovery-previews:
     post:
-      summary: Review an expense against a balance check
-      description: Read-only evaluation against one account revision. Suggestions match confirmed expenses on civil day and exact amount. Description only affects ranking. The caller can select an eligible movement through the account history.
+      summary: Find candidates or review one selected expense recovery
+      description: Read-only evaluation against one account revision. Suggestions match confirmed expenses on civil day and exact amount. Description only affects ranking. A final review binds the explicit action, selected movement, evidence and revision into a confirmation token. On the same check, a compatible source reference can review the original receipt without projecting a new expense.
       operationId: previewMvpExpenseRecovery
       security:
         - bearerAuth: []
@@ -396,10 +806,10 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/MvpRecoveryInput'
+              $ref: '#/components/schemas/MvpRecoveryPreviewInput'
       responses:
         '200':
-          description: Revision, exact projections, temporal eligibility and up to 50 candidates. No candidate is selected automatically.
+          description: Revision, exact projections and up to 50 candidates. An explicit final review also returns the selected movement and its bound preview token.
           content:
             application/json:
               schema:
@@ -412,12 +822,71 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '409':
+          description: The selected movement is ineligible or the source reference is incompatible. Return to review.
         '503':
           $ref: '#/components/responses/MvpUnavailable'
+  /mvp/recoveries/receipt:
+    post:
+      summary: Look up the original recovery receipt
+      description: >-
+        Read-only lookup under current financial authority. Send the original key and
+        exact confirmation terms in the body to keep financial fields out of URLs.
+        A null receipt leaves the outcome unresolved and does not authorize a new
+        intent or resubmission. This endpoint never grants financial write authority.
+      operationId: lookupMvpRecoveryReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MvpRecoveryConfirmation'
+      responses:
+        '200':
+          description: The authorized canonical receipt, or an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/MvpRecoveryReceipt'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/recoveries/reserve:
+    post:
+      summary: Durably reserve recovery terms
+      operationId: reserveMvpRecovery
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpRecoveryConfirmation' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /mvp/recoveries:
     post:
       summary: Confirm a reviewed expense recovery
-      description: Explicitly link an existing expense without changing the balance, or create a distinct covered expense with its link. Confirmation records the evidence and advances the account revision once. Deferring is a client action with no write. A compatible idempotent or external-reference replay returns the original receipt.
+      description: Explicitly confirm the exact action and evidence shown in the latest revision-bound review. Linking has no monetary effect; creating a distinct expense and its link is atomic. A compatible source reference and current review can return the original receipt. Only an exact idempotency replay can return a stored receipt with a stale revision. A matching request from the prior recovery contract may omit confirmed and previewToken only to replay an already stored receipt.
       operationId: confirmMvpExpenseRecovery
       security:
         - bearerAuth: []
@@ -451,10 +920,72 @@ paths:
           $ref: '#/components/responses/MvpConflict'
         '503':
           $ref: '#/components/responses/MvpUnavailable'
+  /mvp/transactions/receipt:
+    post:
+      summary: Look up the original transaction receipt
+      description: >-
+        Read-only lookup under current financial authority. Send the original key and
+        exact confirmation terms in the body to keep financial fields out of URLs.
+        A null receipt leaves the outcome unresolved and does not authorize a new
+        intent or resubmission. This endpoint never grants financial write authority.
+      operationId: lookupMvpTransactionReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MvpTransactionRequest'
+      responses:
+        '200':
+          description: The authorized canonical receipt, or an unresolved outcome.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - allOf:
+                          - $ref: '#/components/schemas/MvpMovement'
+                          - type: object
+                            required: [revision]
+                            properties:
+                              revision: { type: string, pattern: '^[1-9][0-9]*$' }
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/transactions/reserve:
+    post:
+      summary: Durably reserve movement terms
+      operationId: reserveMvpTransaction
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MvpTransactionRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /mvp/transactions:
     post:
       summary: Register an income or expense in the active personal account
-      description: An identical confirmation replays the original receipt before checking the live revision. New movements require BRL, a confirmed base, and an occurrence from the coverage start through server time, inclusive.
+      description: Reserve new terms at /mvp/transactions/reserve with the same key and body before registration. An identical confirmation replays the original receipt before checking the live revision. New movements require BRL, a confirmed base, and an occurrence from the coverage start through server time, inclusive.
       operationId: registerMvpTransaction
       security:
         - bearerAuth: []
@@ -897,7 +1428,17 @@ paths:
                     required: [status, action]
                     properties:
                       status: { type: string, enum: [committed] }
-                      action: { type: string, enum: [apple_link, apple_unlink, password_link, password_unlink] }
+                      action:
+                        {
+                          type: string,
+                          enum:
+                            [
+                              apple_link,
+                              apple_unlink,
+                              password_link,
+                              password_unlink,
+                            ],
+                        }
                   - type: object
                     additionalProperties: false
                     required: [status]
@@ -1046,44 +1587,88 @@ paths:
     post:
       summary: Create or replay a transaction
       operationId: createTransaction
+      description: Reserve new terms at /transactions/reserve with the same key and complete body before creation. Submit only when reservation status is reserved or committed; closed_no_effect is terminal and forbids submission. New writes without a live reservation are rejected. Pending equivalence uses the complete frozen request, including clientMutationId; equal amounts or descriptions alone do not make distinct operations duplicates. An identical committed replay returns the original receipt.
       security:
         - bearerAuth: []
       parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          description: UUID that remains stable for every retry of the same complete request payload.
-          schema:
-            type: string
-            format: uuid
+        - $ref: '#/components/parameters/AuditIntentKey'
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              $ref: '#/components/schemas/TransactionRequest'
+            schema: { $ref: '#/components/schemas/TransactionRequest' }
       responses:
         '201':
           description: Transaction created, or the original transaction returned for an identical replay.
-          headers:
-            X-Request-Id:
-              $ref: '#/components/headers/RequestId'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TransactionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: A structured reservation conflict or legacy idempotency conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LegacyTransactionConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /transactions/reserve:
+    post:
+      summary: Durably reserve legacy transaction terms
+      description: Pending equivalence is based on the complete normalized request, including clientMutationId. Requests with equal monetary fields or descriptions but distinct mutation UUIDs remain independent operations. A returned closed_no_effect state is terminal and must not be submitted.
+      operationId: reserveLegacyTransaction
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransactionRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409':
+          description: A structured reservation conflict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LegacyTransactionConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /transactions/receipt:
+    post:
+      summary: Look up the original legacy transaction receipt
+      operationId: lookupLegacyTransactionReceipt
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransactionRequest' }
+      responses:
+        '200':
+          description: Authorized canonical receipt or unresolved outcome.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/TransactionResponse'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          $ref: '#/components/responses/Conflict'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
+                type: object
+                required: [receipt]
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/TransactionResponse'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /health:
     get:
       summary: Check process liveness
@@ -1145,6 +1730,11 @@ paths:
                     const: not_ready
 components:
   parameters:
+    AuditIntentKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid }
     IdentityMethodOperationId:
       in: header
       name: Idempotency-Key
@@ -1198,7 +1788,51 @@ components:
         accountId:
           type: string
           format: uuid
-          description: Explicit legacy adoption target. Adoption remains blocked.
+          description: Explicit legacy adoption target. Adoption is disabled by default.
+    MvpIntentStatus:
+      type: string
+      enum: [reserved, committed, closed_no_effect]
+    LegacyTransactionConflict:
+      type: object
+      anyOf:
+        - required: [code]
+        - required: [error]
+      properties:
+        statusCode: { type: integer, const: 409 }
+        code: { type: string, description: Present for reservation-related conflicts. }
+        message: { type: string, description: Included with detailed legacy idempotency conflicts. }
+        error: { type: string, const: Conflict, description: Present for legacy idempotency conflicts. }
+    MvpIntentOperation:
+      type: string
+      enum: [mvp.account.open, mvp.transactions.register, mvp.check.confirm, mvp.recovery.confirm, mvp.audit.confirm, transactions.create]
+    MvpIntentConfirmation:
+      type: object
+      additionalProperties: false
+      required: [confirmed]
+      properties:
+        confirmed: { type: boolean, const: true }
+    MvpIntentReservation:
+      type: object
+      required: [intentKey, operation, targetId, terms, status, reservedAt, expiresAt, terminalAt]
+      properties:
+        intentKey: { type: string, format: uuid }
+        operation: { $ref: '#/components/schemas/MvpIntentOperation' }
+        targetId: { type: [string, 'null'], format: uuid }
+        terms: { type: object, description: Immutable validated terms for this operation. }
+        status: { $ref: '#/components/schemas/MvpIntentStatus' }
+        reservedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, description: Fixed server-calculated end of the 30-day resubmission window. }
+        terminalAt: { type: [string, 'null'], format: date-time }
+    MvpPendingIntent:
+      $ref: '#/components/schemas/MvpIntentReservation'
+    MvpIntentResolution:
+      type: object
+      required: [status, intentKey, receipt, terminalAt]
+      properties:
+        status: { $ref: '#/components/schemas/MvpIntentStatus' }
+        intentKey: { type: string, format: uuid }
+        receipt: { type: [object, 'null'], description: Canonical receipt when the write committed before close. }
+        terminalAt: { type: [string, 'null'], format: date-time }
     MvpAccountSummary:
       type: object
       required:
@@ -1242,26 +1876,52 @@ components:
         revision:
           type: [string, 'null']
           description: Monotonic decimal revision, present for the active MVP account.
+        legacyAdoptionAvailable:
+          type: [boolean, 'null']
+          description: True when the owner may request review of an existing account for adoption. Preview and confirmation recheck account eligibility.
         asOf: { type: string, format: date-time }
     MvpTransactionRequest:
       type: object
       additionalProperties: false
-      required: [accountId, type, amountMinor, currency, occurredAt, clientMutationId, expectedRevision]
+      required:
+        [
+          accountId,
+          type,
+          amountMinor,
+          currency,
+          occurredAt,
+          clientMutationId,
+          expectedRevision,
+        ]
       properties:
         accountId: { type: string, format: uuid }
         type: { type: string, enum: [income, expense] }
-        amountMinor: { type: integer, minimum: 1, maximum: 999999999 }
+        amountMinor:
+          oneOf:
+            - { type: string, pattern: '^[1-9][0-9]{0,8}$' }
+            - { type: integer, minimum: 1, maximum: 999999999 }
+          description: Canonical decimal string in cents. A safe legacy JSON integer remains accepted for existing clients and is normalized exactly; unsafe numeric values are rejected.
         currency: { type: string, const: BRL }
         description: { type: [string, 'null'], maxLength: 255 }
         occurredAt:
           type: string
           format: date-time
-          description: Precise timestamp with offset and up to six fractional digits.
+          description: RFC 3339 precise timestamp with offset and up to six fractional digits; the server stores and returns the exact instant in UTC.
         clientMutationId: { type: string, format: uuid }
         expectedRevision: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
     MvpMovement:
       type: object
-      required: [id, accountId, type, amountMinor, currency, description, occurredAt, createdAt]
+      required:
+        [
+          id,
+          accountId,
+          type,
+          amountMinor,
+          currency,
+          description,
+          occurredAt,
+          createdAt,
+        ]
       properties:
         id: { type: string, format: uuid }
         accountId: { type: string, format: uuid }
@@ -1269,8 +1929,14 @@ components:
         amountMinor: { type: string, pattern: '^[1-9][0-9]*$' }
         currency: { type: string, const: BRL }
         description: { type: [string, 'null'] }
-        occurredAt: { type: string, format: date-time }
-        createdAt: { type: string, format: date-time }
+        occurredAt:
+          type: [string, 'null']
+          format: date-time
+          description: UTC RFC 3339 instant with up to six fractional digits; null when only a civil day is known.
+        createdAt:
+          type: string
+          format: date-time
+          description: Server recording instant in UTC RFC 3339 with up to six fractional digits.
     MvpHistoryPage:
       type: object
       required: [summary, entries, nextCursor]
@@ -1284,13 +1950,17 @@ components:
             allOf:
               - $ref: '#/components/schemas/MvpMovement'
               - type: object
-                required: [coverage]
+                required: [coverage, occurrenceDay, occurrenceZone, auditAction]
                 properties:
-                  coverage: { type: string, enum: [covered, before_base, after_cut, no_base] }
+                  coverage:
+                    {
+                      type: string,
+                      enum: [covered, before_base, after_cut, no_base],
+                    }
                   occurrenceDay:
                     type: [string, 'null']
                     format: date
-                    description: Display this civil day without a time when present. In this case occurredAt is the lower interval bound retained as the history ordering key.
+                    description: Civil day without a known time. When present, occurredAt is null and no artificial time is assigned.
                   occurrenceZone:
                     type: [string, 'null']
                     description: IANA account zone frozen with a civil day.
@@ -1343,7 +2013,16 @@ components:
       allOf:
         - $ref: '#/components/schemas/MvpCheckFields'
         - type: object
-          required: [id, authorId, revision, createdAt, baseConfirmedAt, originalCalculatedMinor, originalDifferenceMinor]
+          required:
+            [
+              id,
+              authorId,
+              revision,
+              createdAt,
+              baseConfirmedAt,
+              originalCalculatedMinor,
+              originalDifferenceMinor,
+            ]
           properties:
             id: { type: string, format: uuid }
             authorId: { type: string, format: uuid }
@@ -1352,8 +2031,48 @@ components:
               description: Account revision after confirmation. Confirmation does not change the balance.
             createdAt: { type: string, format: date-time }
             baseConfirmedAt: { type: string, format: date-time }
-            originalCalculatedMinor: { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
-            originalDifferenceMinor: { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
+            originalCalculatedMinor:
+              { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
+            originalDifferenceMinor:
+              { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
+    MvpCheckEntry:
+      allOf:
+        - $ref: '#/components/schemas/MvpCheckReceipt'
+        - type: object
+          required:
+            [calculatedAtReferenceMinor, remainingDifferenceMinor, status]
+          properties:
+            calculatedAtReferenceMinor:
+              { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
+            remainingDifferenceMinor:
+              { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
+            status:
+              type: string
+              enum: [open, coincident, unavailable]
+              description: Backward-compatible state. Nonzero remaining difference is open. Zero is numerically coincident.
+            resolutionStatus:
+              type: string
+              enum:
+                [
+                  open,
+                  coincident,
+                  partially_explained,
+                  resolved,
+                  unavailable,
+                  reopened,
+                  after_numerical_match,
+                ]
+              description: Reopened and after_numerical_match require proved revision history for this check. Checks created before resolution history was enabled expose only the current classification. Resolved requires traceable linked expense deltas that fully explain the original difference.
+            supersededBy: { type: [string, 'null'], format: uuid }
+            replacesCheckId: { type: [string, 'null'], format: uuid }
+            replacementReason: { type: [string, 'null'] }
+            replacesReason:
+              type: [string, 'null']
+              description: Reason this check replaced its predecessor.
+            supersededReason:
+              type: [string, 'null']
+              description: Reason the successor replaced this check.
+            hasAttributions: { type: boolean }
     MvpChecksPage:
       type: object
       required: [summary, entries, nextAfter]
@@ -1363,38 +2082,20 @@ components:
         entries:
           type: array
           maxItems: 50
-          items:
-            allOf:
-              - $ref: '#/components/schemas/MvpCheckReceipt'
-              - type: object
-                required:
-                  [calculatedAtReferenceMinor, remainingDifferenceMinor, status]
-                properties:
-                  calculatedAtReferenceMinor:
-                    { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
-                  remainingDifferenceMinor:
-                    { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
-                  status:
-                    type: string
-                    enum: [open, coincident, unavailable]
-                    description: Backward-compatible state. Nonzero remaining difference is open. Zero is numerically coincident.
-                  resolutionStatus:
-                    type: string
-                    enum:
-                      [
-                        open,
-                        coincident,
-                        partially_explained,
-                        resolved,
-                        unavailable,
-                      ]
-                    description: The resolved state requires traceable linked expense deltas that fully explain the original difference.
-                  supersededBy: { type: [string, 'null'], format: uuid }
-                  replacesCheckId: { type: [string, 'null'], format: uuid }
-                  replacementReason: { type: [string, 'null'] }
+          items: { $ref: '#/components/schemas/MvpCheckEntry' }
         nextAfter:
           type: [string, 'null']
           format: uuid
+    MvpContextualAuditConfirmation:
+      allOf:
+        - $ref: '#/components/schemas/MvpAuditFields'
+        - type: object
+          required: [expectedRevision, previewToken, confirmed]
+          properties:
+            action: { enum: [correct, invalidate, replace_check, suspend_base, correct_base] }
+            expectedRevision: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+            previewToken: { type: string, pattern: '^[0-9a-f]{64}$' }
+            confirmed: { const: true }
     MvpAuditFields:
       type: object
       required: [accountId, targetId, action, reason]
@@ -1413,9 +2114,16 @@ components:
                 suspend_base,
                 correct_base,
                 refine_occurrence,
+                withdraw_attribution,
+                restore_attribution,
               ],
           }
         reason: { type: string, minLength: 1, maxLength: 1000 }
+        evidence:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: Fresh evidence for restore_attribution only. Attribution actions identify the association with targetId.
         amountMinor: { type: string, pattern: '^[1-9][0-9]{0,8}$' }
         description:
           type: string
@@ -1434,6 +2142,16 @@ components:
             format: date-time,
             description: Precise UTC instant. Omit to keep the existing start.,
           }
+    MvpAuditConfirmation:
+      allOf:
+        - $ref: '#/components/schemas/MvpAuditFields'
+        - type: object
+          required: [expectedRevision, previewToken, confirmed]
+          properties:
+            expectedRevision: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+            previewToken: { type: string, pattern: '^[0-9a-f]{64}$' }
+            confirmed: { type: boolean, const: true }
+      unevaluatedProperties: false
     MvpAuditPreview:
       type: object
       required:
@@ -1511,6 +2229,8 @@ components:
                 suspend_base,
                 correct_base,
                 refine_occurrence,
+                withdraw_attribution,
+                restore_attribution,
               ],
           }
         reason: { type: string }
@@ -1519,11 +2239,53 @@ components:
         referenceZone: { type: string }
         transactionId: { type: string, format: uuid }
         replacesCheckId: { type: string, format: uuid }
+        recoveryId: { type: string, format: uuid }
         observedMinor: { type: string }
         referenceAt: { type: string, format: date-time }
         baseConfirmedAt: { type: string, format: date-time }
         originalCalculatedMinor: { type: string }
         originalDifferenceMinor: { type: string }
+    MvpAttributionHistory:
+      type: object
+      required:
+        [
+          id,
+          transactionId,
+          action,
+          declaration,
+          evidence,
+          authorId,
+          createdAt,
+          revision,
+          decisions,
+        ]
+      properties:
+        id: { type: string, format: uuid }
+        transactionId: { type: string, format: uuid }
+        action: { type: string, enum: [link, create] }
+        declaration: { type: object }
+        evidence: { type: string }
+        authorId: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+        revision: { type: string }
+        decisions:
+          type: array
+          items:
+            type: object
+            required:
+              [id, action, reason, evidence, authorId, revision, createdAt]
+            properties:
+              id: { type: string, format: uuid }
+              action:
+                {
+                  type: string,
+                  enum: [withdraw_attribution, restore_attribution],
+                }
+              reason: { type: string }
+              evidence: { type: [string, 'null'] }
+              authorId: { type: string, format: uuid }
+              revision: { type: string }
+              createdAt: { type: string, format: date-time }
     MvpBaseVersion:
       type: object
       required:
@@ -1612,32 +2374,63 @@ components:
       allOf:
         - $ref: '#/components/schemas/MvpRecoveryFields'
       unevaluatedProperties: false
-    MvpRecoveryConfirmation:
+    MvpRecoveryDecision:
+      type: object
+      properties:
+        action: { type: string, enum: [link, create] }
+        transactionId: { type: string, format: uuid }
+        evidence:
+          type: string
+          minLength: 1
+          maxLength: 1000
+          description: User's statement identifying the source of the evidence. Attachments are outside this contract.
+      if:
+        properties:
+          action: { const: link }
+      then:
+        required: [transactionId]
+      else:
+        not:
+          required: [transactionId]
+    MvpRecoveryPreviewInput:
       allOf:
         - $ref: '#/components/schemas/MvpRecoveryFields'
         - type: object
-          required: [expectedRevision, action, evidence]
           properties:
-            expectedRevision: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
             action: { type: string, enum: [link, create] }
             transactionId: { type: string, format: uuid }
-            evidence:
-              type: string
-              minLength: 1
-              maxLength: 1000
-              description: User's statement identifying the source of the evidence. Attachments are outside this contract.
-          if:
-            properties:
-              action: { const: link }
-          then:
-            required: [transactionId]
-          else:
-            not:
-              required: [transactionId]
+            evidence: { type: string, minLength: 1, maxLength: 1000 }
+      unevaluatedProperties: false
+    MvpRecoveryConfirmation:
+      allOf:
+        - $ref: '#/components/schemas/MvpRecoveryFields'
+        - $ref: '#/components/schemas/MvpRecoveryDecision'
+        - type: object
+          required: [expectedRevision, action, evidence, confirmed, previewToken]
+          properties:
+            expectedRevision: { type: string, pattern: '^[1-9][0-9]{0,18}$' }
+            confirmed: { type: boolean, const: true }
+            previewToken: { type: string, pattern: '^[0-9a-f]{64}$' }
       unevaluatedProperties: false
     MvpRecoveryPreview:
       type: object
-      required: [checkId, accountId, revision, referenceZone, dateStatus, balanceMinor, remainingDifferenceMinor, projectedBalanceMinor, projectedRemainingDifferenceMinor, ambiguousCheckIds, candidates, existingRecovery]
+      required:
+        [
+          checkId,
+          accountId,
+          revision,
+          referenceZone,
+          dateStatus,
+          balanceMinor,
+          remainingDifferenceMinor,
+          projectedBalanceMinor,
+          projectedRemainingDifferenceMinor,
+          ambiguousCheckIds,
+          candidates,
+          selectedMovement,
+          existingRecovery,
+          previewToken,
+        ]
       properties:
         checkId: { type: string, format: uuid }
         accountId: { type: string, format: uuid }
@@ -1648,33 +2441,54 @@ components:
           enum: [eligible, time_required, outside_coverage, after_check]
           description: Eligibility to create a distinct expense. Manual linking validates the selected existing expense separately.
         balanceMinor: { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
-        remainingDifferenceMinor: { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
-        projectedBalanceMinor: { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
-        projectedRemainingDifferenceMinor: { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
+        remainingDifferenceMinor:
+          { type: string, pattern: '^(0|-?[1-9][0-9]*)$' }
+        projectedBalanceMinor:
+          { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
+        projectedRemainingDifferenceMinor:
+          { type: [string, 'null'], pattern: '^(0|-?[1-9][0-9]*)$' }
         ambiguousCheckIds:
           type: array
           items: { type: string, format: uuid }
         candidates:
           type: array
           maxItems: 50
-          items:
-            type: object
-            required: [id, amountMinor, description, occurredAt, occurrenceDay, occurrenceZone, alreadyLinked]
-            properties:
-              id: { type: string, format: uuid }
-              amountMinor: { type: string, pattern: '^[1-9][0-9]{0,8}$' }
-              description: { type: [string, 'null'] }
-              occurredAt: { type: [string, 'null'], format: date-time }
-              occurrenceDay: { type: [string, 'null'], format: date }
-              occurrenceZone: { type: [string, 'null'] }
-              alreadyLinked: { type: boolean }
+          items: { $ref: '#/components/schemas/MvpRecoveryCandidate' }
+        selectedMovement:
+          anyOf:
+            - $ref: '#/components/schemas/MvpRecoveryCandidate'
+            - type: 'null'
         existingRecovery:
           anyOf:
             - $ref: '#/components/schemas/MvpRecoveryReceipt'
             - type: 'null'
+        previewToken:
+          type: [string, 'null']
+          pattern: '^[0-9a-f]{64}$'
+    MvpRecoveryCandidate:
+      type: object
+      required: [id, amountMinor, description, occurredAt, occurrenceDay, occurrenceZone, alreadyLinked]
+      properties:
+        id: { type: string, format: uuid }
+        amountMinor: { type: string, pattern: '^[1-9][0-9]{0,8}$' }
+        description: { type: [string, 'null'] }
+        occurredAt: { type: [string, 'null'], format: date-time }
+        occurrenceDay: { type: [string, 'null'], format: date }
+        occurrenceZone: { type: [string, 'null'] }
+        alreadyLinked: { type: boolean }
     MvpRecoveryReceipt:
       type: object
-      required: [id, accountId, checkId, authorId, action, transactionId, revision, createdAt]
+      required:
+        [
+          id,
+          accountId,
+          checkId,
+          authorId,
+          action,
+          transactionId,
+          revision,
+          createdAt,
+        ]
       properties:
         id: { type: string, format: uuid }
         accountId: { type: string, format: uuid }
@@ -1686,7 +2500,15 @@ components:
         createdAt: { type: string, format: date-time }
     IdentitySession:
       type: object
-      required: [email, passwordVerified, hasPassword, hasApple, financialAccess, authMethod]
+      required:
+        [
+          email,
+          passwordVerified,
+          hasPassword,
+          hasApple,
+          financialAccess,
+          authMethod,
+        ]
       properties:
         email: { type: [string, 'null'], format: email }
         passwordVerified: { type: boolean }
@@ -1708,7 +2530,8 @@ components:
       type: object
       required: [password]
       properties:
-        password: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+        password:
+          { type: string, minLength: 12, maxLength: 128, writeOnly: true }
     RecoveryProof:
       allOf:
         - $ref: '#/components/schemas/IdentityEmail'
@@ -1716,7 +2539,8 @@ components:
         - type: object
           required: [newPassword]
           properties:
-            newPassword: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+            newPassword:
+              { type: string, minLength: 12, maxLength: 128, writeOnly: true }
     AppleLinkProof:
       unevaluatedProperties: false
       allOf:
@@ -1754,7 +2578,8 @@ components:
           required: [operationId, newPassword]
           properties:
             operationId: { type: string, format: uuid }
-            newPassword: { type: string, minLength: 12, maxLength: 128, writeOnly: true }
+            newPassword:
+              { type: string, minLength: 12, maxLength: 128, writeOnly: true }
     PasswordChangeOutcome:
       type: object
       required: [status]
@@ -1870,8 +2695,10 @@ components:
           enum: [expense, income]
           description: expense is an outgoing amount; income is an incoming amount.
         amountMinor:
-          type: integer
-          minimum: 1
+          oneOf:
+            - { type: string, pattern: '^[1-9][0-9]{0,8}$' }
+            - { type: integer, minimum: 1, maximum: 999999999 }
+          description: Canonical decimal string in cents, within the normative transaction range. Safe legacy JSON integers in the same range remain accepted and are normalized exactly; unsafe numeric values are rejected.
         currency:
           type: string
           pattern: '^[A-Z]{3}$'
@@ -1880,10 +2707,12 @@ components:
         occurredAt:
           type: string
           format: date-time
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$'
+          description: RFC 3339 timestamp with an explicit UTC designator or numeric offset and at most six fractional digits.
         clientMutationId:
           type: string
           format: uuid
-          description: Stable for retries of one logical operation; not independently persisted or database-unique in this milestone.
+          description: Stable for retries of one logical operation and included in its frozen intent terms. A distinct UUID identifies a separate operation even when the monetary fields or description match; it is not independently persisted in transaction history in this milestone.
     TransactionResponse:
       type: object
       additionalProperties: false
@@ -1912,8 +2741,8 @@ components:
           enum: [expense, income]
           description: expense is an outgoing amount; income is an incoming amount.
         amountMinor:
-          type: integer
-          minimum: 1
+          type: string
+          pattern: '^[1-9][0-9]*$'
         currency:
           type: string
           pattern: '^[A-Z]{3}$'
@@ -1922,6 +2751,7 @@ components:
         occurredAt:
           type: string
           format: date-time
+          description: RFC 3339 instant returned in UTC with at most six fractional digits.
         createdAt:
           type: string
           format: date-time
@@ -1940,6 +2770,8 @@ components:
                 type: string
         error:
           type: string
+        code:
+          type: string
     AccountLinkRequiredError:
       type: object
       additionalProperties: false
@@ -1955,6 +2787,15 @@ components:
           type: string
           const: ACCOUNT_LINK_REQUIRED
   responses:
+    MvpIntentReservation:
+      description: Current durable intent state. Reserved authorizes execution; committed indicates an existing effect whose canonical receipt must be replayed or looked up; closed_no_effect is terminal and forbids execution. Repeating the same holder, key and terms returns the current state without extending its fixed window.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [intent]
+            properties:
+              intent: { $ref: '#/components/schemas/MvpIntentReservation' }
     MvpAccountSummary:
       description: Account, base, revision and balance at one server cut. For opening, this is the canonical receipt.
       content:
@@ -1962,7 +2803,7 @@ components:
           schema:
             $ref: '#/components/schemas/MvpAccountSummary'
     MvpUnavailable:
-      description: Temporary financial persistence failure or lock timeout. Retry a confirmation with the original key and payload.
+      description: Temporary financial persistence failure, lock timeout, or restore reconciliation gate. A transport failure or missing receipt does not prove absence of effect.
       content:
         application/json:
           schema:
@@ -1982,15 +2823,24 @@ components:
                     IDEMPOTENCY_CONFLICT,
                     MVP_ACCOUNT_EXISTS,
                     LEGACY_ADOPTION_BLOCKED,
+                    LEGACY_ADOPTION_INELIGIBLE,
                     BASE_REQUIRED,
                     STALE_REVISION,
                     OCCURRENCE_TIME_REQUIRED,
                     EXTERNAL_REFERENCE_CONFLICT,
                     MOVEMENT_ALREADY_LINKED,
                     MOVEMENT_INELIGIBLE,
+                    RECOVERY_DIVERGENCE_REQUIRED,
                     AUDIT_PREVIEW_REQUIRED,
                     AUDIT_TARGET_INACTIVE,
                     BASE_SUSPENDED,
+                    CONTEXTUAL_REAUTHENTICATION_REQUIRED,
+                    INTENT_RESERVATION_REQUIRED,
+                    INTENT_RESUBMISSION_EXPIRED,
+                    INTENT_CLOSED_NO_EFFECT,
+                    INTENT_TERMS_CONFLICT,
+                    EQUIVALENT_INTENT_PENDING,
+                    INTENT_RECEIPT_INCONCLUSIVE,
                   ]
               message: { type: string }
     AuthTokens:

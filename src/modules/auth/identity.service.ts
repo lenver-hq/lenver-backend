@@ -7,7 +7,7 @@ import {
 import { createHmac, randomBytes, randomInt } from 'crypto';
 import type { PoolClient } from 'pg';
 import { setTimeout as delay } from 'timers/promises';
-import { DatabaseService } from '../../common/database/database.service';
+import { IdentityDatabaseService } from '../../common/database/database.service';
 import { AuthConfig } from './auth.config';
 import type { AppleAuthenticationDto } from './dto/apple-authentication.dto';
 import { IdentityMethodReceipt } from './identity-method-receipt';
@@ -22,7 +22,7 @@ import { sessionAuthority } from './session-authority';
 @Injectable()
 export class IdentityService {
   constructor(
-    private readonly db: DatabaseService,
+    private readonly db: IdentityDatabaseService,
     private readonly auth: AuthService,
     private readonly config: AuthConfig,
     private readonly mail: IdentityEmailDelivery,
@@ -369,7 +369,7 @@ export class IdentityService {
 
   private async recoveryHolder(
     email: string,
-    db: Pick<DatabaseService, 'query'> = this.db,
+    db: Pick<IdentityDatabaseService, 'query'> = this.db,
   ) {
     const result = await db.query<{ id: string }>(
       'SELECT id FROM public.users WHERE email = $1 AND password_hash IS NOT NULL AND email_verified_at IS NOT NULL',

@@ -152,7 +152,7 @@ if [[ "${VALIDATE_NODE24_DOCKER:-0}" == "1" ]]; then
 fi
 
 SCHEMA_VERSION="$(node -p "require('./dist/common/database/schema-compatibility').COMPATIBILITY_SCHEMA_VERSION")"
-[[ "$SCHEMA_VERSION" == "20261128_v1_qualified_relations" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
+[[ "$SCHEMA_VERSION" == "20261203_v44b_durable_intents" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
 
 CURRENT_STEP="starting isolated PostgreSQL"
 PGPORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -229,7 +229,9 @@ for migration in \
   migrations/20261126_compatibility_schema_version.sql \
   migrations/20261127_identity_session.sql \
   migrations/20261127_identity_method_receipts.sql \
-  migrations/20261128_qualify_v1_relations.sql; do
+  migrations/20261128_qualify_v1_relations.sql \
+  migrations/20261130_audit_mvp_attribution.sql \
+  migrations/20261130_resolution_history.sql; do
   psql_db lenver_upgrade_test -f "$migration" >"${TEMP_ROOT}/migration.log" 2>&1 || {
     cat "${TEMP_ROOT}/migration.log" >&2
     fail "Upgrade failed at $migration."
@@ -244,6 +246,18 @@ psql_db lenver_upgrade_test -f test/fixtures/compatibility/missing-schema-marker
   fail "Upgraded schema marker check did not detect a missing row."
 }
 printf 'PASS: pinned pre-I1 schema upgraded through I1-I5; legacy movement and receipt retained; I5 opening-base history recorded.\n'
+
+CURRENT_STEP="ER03-P04 bootstrap and legacy upgrade"
+psql_db lenver_bootstrap_test -f migrations/20261202_er03_p04.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261202_er03_p05.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261203_v44b_durable_intents.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261205_v5_legacy_writer_fence.sql >/dev/null
+psql_db lenver_upgrade_test -f test/fixtures/compatibility/restricted-runtime.sql >/dev/null
+PGOPTIONS="-c lenver_p04.legacy_runtime=lenver_v1_test_runtime" \
+  psql_db lenver_upgrade_test -f migrations/20261202_er03_p04.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261202_er03_p05.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261203_v44b_durable_intents.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261205_v5_legacy_writer_fence.sql >/dev/null
 
 CURRENT_STEP="clean and upgraded schema structural comparison"
 run_step "clean schema catalog dump" pg_dump \
@@ -269,19 +283,15 @@ UPGRADED_SCHEMA_SHA256="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(o
 SCHEMA_PARITY_STATUS="passed"
 printf 'PASS: clean and upgraded catalogs match exactly (%s); %s\n' "$CLEAN_SCHEMA_SHA256" "$CLEAN_SCHEMA_OBJECT_COUNTS"
 
+CURRENT_STEP="existing PostgreSQL integration suite"
+create_db lenver_compatibility_test
+TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_compatibility_test" \
+  run_step "$CURRENT_STEP" npm run test:integration
+
 CURRENT_STEP="upgraded-schema API and readiness integration"
 TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_upgrade_test" \
   run_step "$CURRENT_STEP" npm run test:compatibility-upgrade
 UPGRADED_INTEGRATION_STATUS="passed"
-
-CURRENT_STEP="existing PostgreSQL integration suite"
-create_db lenver_compatibility_test
-psql_db lenver_compatibility_test -f db.sql >"${TEMP_ROOT}/integration-bootstrap.log" 2>&1 || {
-  cat "${TEMP_ROOT}/integration-bootstrap.log" >&2
-  fail "Could not initialize the isolated integration-test database."
-}
-TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_compatibility_test" \
-  run_step "$CURRENT_STEP" npm run test:integration
 
 CURRENT_STEP="compatibility provenance manifest"
 COMPATIBILITY_SCHEMA_VERSION="$SCHEMA_VERSION" \
@@ -340,6 +350,12 @@ const migrationNames = [
   'migrations/20261127_identity_session.sql',
   'migrations/20261127_identity_method_receipts.sql',
   'migrations/20261128_qualify_v1_relations.sql',
+  'migrations/20261130_audit_mvp_attribution.sql',
+  'migrations/20261130_resolution_history.sql',
+  'migrations/20261202_er03_p04.sql',
+  'migrations/20261202_er03_p05.sql',
+  'migrations/20261203_v44b_durable_intents.sql',
+  'migrations/20261205_v5_legacy_writer_fence.sql',
 ];
 const manifest = {
   formatVersion: 1,
@@ -430,6 +446,7 @@ if [[ "$IOS_BUILD_STATUS" == "passed" \
   && "$DOCKER_NODE24_STATUS" == "passed" ]]; then
   printf '\nCompatibility harness passed on Node %s and PostgreSQL %s.\n' "$(node --version)" "$POSTGRES_VERSION"
 else
-  printf '\nBackend/PostgreSQL checks passed, but an iOS StagingRelease build check failed. Review the generated partial manifest and build log.\n' >&2
+  printf '\nBackend/PostgreSQL checks passed. Full compatibility requires the remaining checks in the manifest. iOS build: %s. iOS test build: %s. Simulator tests: %s. Docker: %s.\n' \
+    "$IOS_BUILD_STATUS" "$IOS_TEST_BUILD_STATUS" "$IOS_UNIT_TEST_STATUS" "$DOCKER_NODE24_STATUS" >&2
   exit 1
 fi

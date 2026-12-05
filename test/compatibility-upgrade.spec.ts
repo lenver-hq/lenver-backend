@@ -1,12 +1,11 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService } from '../src/common/database/database.service';
+import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import type { AuthResponse } from '../src/modules/auth/auth.types';
 import { IdentityEmailDelivery } from '../src/modules/auth/identity-email-delivery';
@@ -18,6 +17,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
   let app: INestApplication<App>;
   let pool: Pool;
   let database: DatabaseService;
+  let identity: IdentityDatabaseService;
   let verificationCode: string;
 
   beforeAll(async () => {
@@ -42,16 +42,24 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     if (target.rows[0].current_database !== runtimeUrl.pathname.slice(1)) {
       throw new Error('Compatibility test connected to an unexpected database');
     }
-    await pool.query(
-      readFileSync(
-        'test/fixtures/compatibility/restricted-runtime.sql',
-        'utf8',
-      ),
-    );
-    runtimeUrl.username = 'lenver_v1_test_runtime';
-    runtimeUrl.password = '';
-    runtimeUrl.searchParams.set('options', '-c search_path=pg_catalog');
-    process.env.DATABASE_URL = runtimeUrl.href;
+    await pool.query(`
+      CREATE ROLE finance_login LOGIN;
+      CREATE ROLE identity_login LOGIN;
+      CREATE ROLE proof_issuer_login LOGIN;
+      GRANT lenver_finance TO finance_login;
+      GRANT lenver_identity TO identity_login;
+      GRANT lenver_proof_issuer TO proof_issuer_login;
+    `);
+    const credential = (login: string) => {
+      const url = new URL(runtimeUrl);
+      url.username = login;
+      url.password = '';
+      url.searchParams.set('options', '-c search_path=pg_catalog');
+      return url.href;
+    };
+    process.env.DATABASE_URL = credential('finance_login');
+    process.env.IDENTITY_DATABASE_URL = credential('identity_login');
+    process.env.PROOF_ISSUER_DATABASE_URL = credential('proof_issuer_login');
     process.env.APPLE_REFRESH_TOKEN_ENCRYPTION_KEY = Buffer.alloc(
       32,
       42,
@@ -82,6 +90,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     );
     await app.init();
     database = app.get(DatabaseService);
+    identity = app.get(IdentityDatabaseService);
   });
 
   it('serves readiness from the already-upgraded compatibility marker', async () => {
@@ -99,8 +108,8 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     );
     expect(rows).toEqual([
       {
-        session_user: 'lenver_v1_test_runtime',
-        current_user: 'lenver_v1_test_runtime',
+        session_user: 'finance_login',
+        current_user: 'finance_login',
         path: 'pg_catalog',
         has_temp_schema: true,
         can_create_public: false,
@@ -127,22 +136,43 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
   it('enforces identity, canonical receipts, suspension and revocation with a temporary schema', async () => {
     const createTemporaryShadows = async () => {
       await database.query(
-        `CREATE TEMPORARY TABLE IF NOT EXISTS users AS
-           SELECT * FROM public.users WITH NO DATA;
-         CREATE TEMPORARY TABLE IF NOT EXISTS auth_identities AS
-           SELECT * FROM public.auth_identities WITH NO DATA;
+        `CREATE TEMPORARY TABLE IF NOT EXISTS users (id uuid, password_hash text);
+         CREATE TEMPORARY TABLE IF NOT EXISTS auth_identities (user_id uuid);
          CREATE TEMPORARY TABLE IF NOT EXISTS idempotency_keys AS
            SELECT * FROM public.idempotency_keys WITH NO DATA;
-         CREATE TEMPORARY TABLE IF NOT EXISTS identity_method_receipts AS
-           SELECT * FROM public.identity_method_receipts WITH NO DATA;
+         CREATE TEMPORARY TABLE IF NOT EXISTS identity_method_receipts (id uuid);
          CREATE TEMPORARY TABLE IF NOT EXISTS mvp_accounts AS
            SELECT * FROM public.mvp_accounts WITH NO DATA;
-         CREATE TEMPORARY TABLE IF NOT EXISTS refresh_sessions AS
-           SELECT * FROM public.refresh_sessions WITH NO DATA;
+         CREATE TEMPORARY TABLE IF NOT EXISTS refresh_sessions (id uuid);
          TRUNCATE TABLE pg_temp.users, pg_temp.auth_identities,
            pg_temp.idempotency_keys, pg_temp.identity_method_receipts,
            pg_temp.mvp_accounts, pg_temp.refresh_sessions;`,
       );
+      // Authentication uses its own pool, with a separate temporary schema.
+      await identity.query(
+        `CREATE TEMPORARY TABLE IF NOT EXISTS users (id uuid, password_hash text);
+         CREATE TEMPORARY TABLE IF NOT EXISTS auth_identities (user_id uuid);
+         CREATE TEMPORARY TABLE IF NOT EXISTS identity_method_receipts (id uuid);
+         CREATE TEMPORARY TABLE IF NOT EXISTS refresh_sessions (id uuid);
+         TRUNCATE TABLE pg_temp.users, pg_temp.auth_identities,
+           pg_temp.identity_method_receipts, pg_temp.refresh_sessions;`,
+      );
+      const { rows: identityShadows } = await identity.query(
+        `SELECT current_setting('search_path') AS path,
+         to_regclass('users') = to_regclass('pg_temp.users') AS users_shadowed,
+         to_regclass('auth_identities') = to_regclass('pg_temp.auth_identities') AS identities_shadowed,
+         to_regclass('identity_method_receipts') = to_regclass('pg_temp.identity_method_receipts') AS identity_receipts_shadowed,
+         to_regclass('refresh_sessions') = to_regclass('pg_temp.refresh_sessions') AS sessions_shadowed`,
+      );
+      expect(identityShadows).toEqual([
+        {
+          path: 'pg_catalog',
+          users_shadowed: true,
+          identities_shadowed: true,
+          identity_receipts_shadowed: true,
+          sessions_shadowed: true,
+        },
+      ]);
       const { rows: shadows } = await database.query(
         `SELECT current_setting('search_path') AS path,
          to_regclass('users') = to_regclass('pg_temp.users') AS users_shadowed,
@@ -167,16 +197,16 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     await createTemporaryShadows();
 
     const methodlessUserId = randomUUID();
-    await database.query(
+    await identity.query(
       'INSERT INTO pg_temp.users (id, password_hash) VALUES ($1, NULL)',
       [methodlessUserId],
     );
-    await database.query(
+    await identity.query(
       'INSERT INTO pg_temp.auth_identities (user_id) VALUES ($1)',
       [methodlessUserId],
     );
     await expect(
-      database.query('INSERT INTO public.users (id) VALUES ($1)', [
+      identity.query('INSERT INTO public.users (id) VALUES ($1)', [
         methodlessUserId,
       ]),
     ).rejects.toMatchObject({
@@ -249,7 +279,52 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       [accountId],
     );
     const userId = owner.rows[0].user_id;
-    const counts = await database.query(
+    const untrackedAccountEmail = `${randomUUID()}@example.test`;
+    await http
+      .post('/v1/auth/register')
+      .send({
+        email: untrackedAccountEmail,
+        password: 'synthetic revision-boundary test password',
+      })
+      .expect(201);
+    const untrackedAccountOwner = await pool.query<{ id: string }>(
+      'SELECT id FROM public.users WHERE email = $1',
+      [untrackedAccountEmail],
+    );
+    const untrackedUserId = untrackedAccountOwner.rows[0].id;
+    const untrackedAccountId = randomUUID();
+    const untrackedAccountClient = await database.getClient();
+    try {
+      await untrackedAccountClient.query('BEGIN');
+      try {
+        await untrackedAccountClient.query(
+          `INSERT INTO public.accounts (id, user_id, name, currency)
+           VALUES ($1, $2, 'Disposable account', 'BRL')`,
+          [untrackedAccountId, untrackedUserId],
+        );
+        await expect(
+          untrackedAccountClient.query(
+            `INSERT INTO public.mvp_accounts
+               (user_id, account_id, base_minor, coverage_start, reference_zone, revision)
+             VALUES ($1, $2, 90000, '2026-11-14T12:00:00Z', 'America/Sao_Paulo', 42)`,
+            [untrackedUserId, untrackedAccountId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          message: 'A new account requires its first confirmed base',
+        });
+      } finally {
+        await untrackedAccountClient.query('ROLLBACK');
+      }
+    } finally {
+      untrackedAccountClient.release();
+    }
+    const rejectedInitialAccount = await database.query(
+      'SELECT id FROM public.accounts WHERE user_id = $1 AND id = $2',
+      [untrackedUserId, untrackedAccountId],
+    );
+    expect(rejectedInitialAccount.rows).toEqual([]);
+    const counts = await pool.query(
       `SELECT
         (SELECT count(*)::int FROM public.transactions WHERE account_id = $1) AS movements,
         (SELECT count(*)::int FROM public.idempotency_keys WHERE idempotency_key = $2) AS receipts,
@@ -298,7 +373,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       revision: string;
       previewToken: string;
     };
-    await post(
+    const suspensionResponse = await post(
       '/mvp/audited-changes',
       {
         ...suspend,
@@ -307,30 +382,170 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
         confirmed: true,
       },
       randomUUID(),
-    ).expect(201);
-    await database.query(
-      `INSERT INTO pg_temp.mvp_accounts (account_id, user_id, base_suspended)
-       VALUES ($1, $2, false)`,
-      [accountId, userId],
-    );
-    await expect(unchecked(checkId)).rejects.toMatchObject({
-      code: '23514',
-      constraint: 'mvp_base_suspended',
+    ).expect(409);
+    expect(suspensionResponse.body).toMatchObject({
+      code: 'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
     });
+    const writeKey = randomUUID();
+    const baseVersionId = randomUUID();
+    const nextRevision = (BigInt(revision) + 1n).toString();
+    const directClient = await database.getClient();
+    try {
+      await directClient.query('BEGIN');
+      try {
+        await directClient.query(
+          `INSERT INTO public.idempotency_keys
+             (id, user_id, idempotency_key, request_hash, response)
+           VALUES ($1, $2, $3, $4, $5::jsonb)`,
+          [
+            randomUUID(),
+            userId,
+            writeKey,
+            'b'.repeat(64),
+            JSON.stringify({
+              id: baseVersionId,
+              accountId,
+              authorId: userId,
+              reason: 'Direct SQL reauthentication regression',
+              revision: nextRevision,
+            }),
+          ],
+        );
+        await expect(
+          directClient.query(
+            `INSERT INTO public.mvp_base_versions
+               (id, user_id, account_id, revision, action, base_minor,
+                coverage_start, reference_zone, reason, created_at, write_key)
+             VALUES ($1, $2, $3, $4, 'suspend_base', 90000,
+                     '2026-11-14T12:00:00Z', 'America/Sao_Paulo', $5, now(), $6)`,
+            [
+              baseVersionId,
+              userId,
+              accountId,
+              nextRevision,
+              'Direct SQL reauthentication regression',
+              writeKey,
+            ],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'mvp_base_reauthentication_required',
+        });
+      } finally {
+        await directClient.query('ROLLBACK');
+      }
+    } finally {
+      directClient.release();
+    }
+    const directAttempt = await database.query(
+      `SELECT a.revision::text,
+         (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $3) AS receipts,
+         (SELECT count(*)::int FROM public.mvp_base_versions WHERE user_id = $1 AND account_id = $2 AND write_key = $3) AS versions
+       FROM public.mvp_accounts a WHERE a.user_id = $1 AND a.account_id = $2`,
+      [userId, accountId, writeKey],
+    );
+    expect(directAttempt.rows).toEqual([
+      { revision, receipts: 0, versions: 0 },
+    ]);
+    const revisionClient = await database.getClient();
+    try {
+      await revisionClient.query('BEGIN');
+      try {
+        await expect(
+          revisionClient.query(
+            'UPDATE public.mvp_accounts SET revision = revision - 1 WHERE user_id = $1 AND account_id = $2',
+            [userId, accountId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'mvp_account_revision_monotonic',
+        });
+      } finally {
+        await revisionClient.query('ROLLBACK');
+      }
+    } finally {
+      revisionClient.release();
+    }
+    const skippedRevisionClient = await database.getClient();
+    try {
+      await skippedRevisionClient.query('BEGIN');
+      try {
+        await expect(
+          skippedRevisionClient.query(
+            'UPDATE public.mvp_accounts SET revision = revision + 2 WHERE user_id = $1 AND account_id = $2',
+            [userId, accountId],
+          ),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'mvp_account_revision_monotonic',
+        });
+      } finally {
+        await skippedRevisionClient.query('ROLLBACK');
+      }
+    } finally {
+      skippedRevisionClient.release();
+    }
+    const unbackedRevisionClient = await database.getClient();
+    try {
+      await unbackedRevisionClient.query('BEGIN');
+      try {
+        await unbackedRevisionClient.query(
+          'UPDATE public.mvp_accounts SET revision = revision + 1 WHERE user_id = $1 AND account_id = $2',
+          [userId, accountId],
+        );
+        await expect(
+          unbackedRevisionClient.query('COMMIT'),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'mvp_account_revision_without_operation',
+        });
+      } finally {
+        await unbackedRevisionClient.query('ROLLBACK');
+      }
+    } finally {
+      unbackedRevisionClient.release();
+    }
+    const projectionClient = await database.getClient();
+    try {
+      await projectionClient.query('BEGIN');
+      try {
+        await expect(
+          projectionClient.query(
+            'UPDATE public.mvp_accounts SET base_suspended = true WHERE user_id = $1 AND account_id = $2',
+            [userId, accountId],
+          ),
+        ).rejects.toMatchObject({ code: '42501' });
+      } finally {
+        await projectionClient.query('ROLLBACK');
+      }
+    } finally {
+      projectionClient.release();
+    }
+    const unchangedBase = await database.query(
+      `SELECT revision::text, base_suspended FROM public.mvp_accounts
+       WHERE user_id = $1 AND account_id = $2`,
+      [userId, accountId],
+    );
+    expect(unchangedBase.rows).toEqual([{ revision, base_suspended: false }]);
+    const baseVersions = await database.query(
+      `SELECT action, revision::text FROM public.mvp_base_versions
+       WHERE user_id = $1 AND account_id = $2 ORDER BY revision`,
+      [userId, accountId],
+    );
+    expect(baseVersions.rows).toEqual([{ action: 'original', revision: '1' }]);
     await createTemporaryShadows();
 
     const refreshTokenHash = createHash('sha256')
       .update(refreshToken)
       .digest('hex');
-    const shadowedSession = await database.query(
-      `INSERT INTO pg_temp.refresh_sessions
-       SELECT * FROM public.refresh_sessions
-       WHERE token_hash = $1 AND revoked_at IS NULL`,
-      [refreshTokenHash],
+    const shadowedSession = await identity.query(
+      `INSERT INTO pg_temp.refresh_sessions (id)
+       VALUES ($1)`,
+      [randomUUID()],
     );
     expect(shadowedSession.rowCount).toBe(1);
     await post('/v1/auth/logout', { refreshToken }).expect(204);
-    const revokedSession = await database.query<{ revoked: boolean }>(
+    const revokedSession = await identity.query<{ revoked: boolean }>(
       `SELECT revoked_at IS NOT NULL AS revoked
        FROM public.refresh_sessions WHERE token_hash = $1`,
       [refreshTokenHash],

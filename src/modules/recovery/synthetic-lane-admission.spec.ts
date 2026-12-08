@@ -2,6 +2,9 @@ import { generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ServiceUnavailableException } from '@nestjs/common';
+import type { ExecutionContext } from '@nestjs/common';
+import { RecoveryAdmissionGuard } from './recovery-admission.guard';
 import {
   digestDocument,
   keyIdFor,
@@ -12,7 +15,12 @@ import {
   type SignedDisposableSyntheticAdmission,
 } from './recovery-admission';
 import {
+  INTEGRATED_RECOVERY_WRITERS,
+  REQUIRED_RECOVERY_WRITERS,
   REQUIRED_RECOVERY_WRITER_DIGEST,
+  SYNTHETIC_STAGING_QUERY_DIGEST,
+  SYNTHETIC_STAGING_QUERY_ROUTES,
+  SYNTHETIC_STAGING_WRITERS,
   SYNTHETIC_STAGING_WRITER_DIGEST,
 } from './recovery-writers';
 
@@ -44,6 +52,9 @@ describe('disposable synthetic lane admission', () => {
       service.admission.isWriterCovered('POST /mvp/transactions'),
     ).resolves.toBe(true);
     await expect(
+      service.admission.isRouteAdmitted('POST /mvp/transactions'),
+    ).resolves.toBe(true);
+    await expect(
       service.admission.isWriterCovered('authorized direct SQL/job writers'),
     ).resolves.toBe(false);
     await expect(
@@ -54,8 +65,95 @@ describe('disposable synthetic lane admission', () => {
     ).resolves.toBe(false);
   });
 
+  it('admits iOS queries, previews, and integrated writers through the guard only under an open profile', async () => {
+    const service = await configuredService();
+    await writeAuthorization(service.authorizationPath, signedAuthorization());
+    const guard = new RecoveryAdmissionGuard(service.admission);
+
+    await expect(
+      Promise.all(
+        SYNTHETIC_STAGING_QUERY_ROUTES.map((route) =>
+          service.admission.isRouteAdmitted(route),
+        ),
+      ),
+    ).resolves.toEqual(SYNTHETIC_STAGING_QUERY_ROUTES.map(() => true));
+    expect(SYNTHETIC_STAGING_QUERY_ROUTES).not.toContain(
+      'POST /mvp/audited-changes/receipt',
+    );
+    expect(SYNTHETIC_STAGING_QUERY_ROUTES).not.toContain(
+      'GET /auth/method-operations/:operationId',
+    );
+    expect(SYNTHETIC_STAGING_WRITERS).toContain(
+      'GET /auth/method-operations/:operationId',
+    );
+    expect(
+      SYNTHETIC_STAGING_QUERY_ROUTES.some((route) =>
+        SYNTHETIC_STAGING_WRITERS.includes(route),
+      ),
+    ).toBe(false);
+    expect(SYNTHETIC_STAGING_WRITERS).toContain(
+      'POST /mvp/audited-changes/receipt',
+    );
+    expect(INTEGRATED_RECOVERY_WRITERS).not.toContain(
+      'POST /mvp/audited-changes/receipt',
+    );
+    expect(REQUIRED_RECOVERY_WRITERS).not.toContain(
+      'POST /mvp/audited-changes/receipt',
+    );
+    await expect(
+      service.admission.isWriterCovered('POST /mvp/audited-changes/receipt'),
+    ).resolves.toBe(true);
+    await expect(
+      service.admission.isWriterCovered('POST /mvp/account-previews'),
+    ).resolves.toBe(false);
+
+    await expect(
+      guard.canActivate(routeContext('GET', '/session', '/v1/auth')),
+    ).resolves.toBe(true);
+    await expect(
+      guard.canActivate(routeContext('POST', '/account-previews', '/mvp')),
+    ).resolves.toBe(true);
+    await expect(
+      guard.canActivate(
+        routeContext('POST', '/receipt', '/mvp/audited-changes'),
+      ),
+    ).resolves.toBe(true);
+
+    for (const route of [
+      'POST /auth/apple',
+      'POST /v1/deletions',
+      'POST /mvp/audit-receipts',
+      'authorized direct SQL/job writers',
+    ]) {
+      await expect(service.admission.isRouteAdmitted(route)).resolves.toBe(
+        false,
+      );
+    }
+    await expect(
+      guard.canActivate(routeContext('GET', '/unknown', '/mvp')),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
+  it('rejects query and writer routes when admission is closed', async () => {
+    const service = await configuredService();
+    const guard = new RecoveryAdmissionGuard(service.admission);
+
+    await expect(
+      service.admission.isRouteAdmitted('GET /auth/session'),
+    ).resolves.toBe(false);
+    await expect(
+      service.admission.isRouteAdmitted('POST /mvp/transactions'),
+    ).resolves.toBe(false);
+    await expect(
+      guard.canActivate(routeContext('GET', '/session', '/v1/auth')),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+  });
+
   it.each([
     ['a different Render service', { serviceId: 'srv-other' }],
+    ['a different production service binding', {
+      productionServiceId: 'srv-other-production',
+    }],
     ['a different environment', { environmentId: 'lenver-testflight-02' }],
     ['a different backend candidate', { backendCommit: 'c'.repeat(40) }],
     ['a different iOS candidate', { iosCommit: 'd'.repeat(40) }],
@@ -82,6 +180,9 @@ describe('disposable synthetic lane admission', () => {
         evidenceDigest: 'c'.repeat(64),
       },
     }],
+    ['a different query inventory', {
+      syntheticQueriesDigest: '0'.repeat(64),
+    }],
   ])('stays closed for %s', async (_case, changes) => {
     const service = await configuredService();
     await writeAuthorization(
@@ -90,7 +191,7 @@ describe('disposable synthetic lane admission', () => {
     );
 
     await expect(service.admission.isOpen()).resolves.toBe(false);
-    if ('serviceId' in changes) {
+    if ('serviceId' in changes || 'productionServiceId' in changes) {
       expect(service.currentProvenance).not.toHaveBeenCalled();
     }
     await expect(
@@ -238,6 +339,7 @@ describe('disposable synthetic lane admission', () => {
       syntheticIdentityDigest: digestDocument(['tester@example.test']),
       requiredWritersDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
       syntheticWritersDigest: SYNTHETIC_STAGING_WRITER_DIGEST,
+      syntheticQueriesDigest: SYNTHETIC_STAGING_QUERY_DIGEST,
       recoveryDeferrals: {
         independentJKCustody: 'DEFERRED_FOR_DISPOSABLE_LANE',
         d09RestoreDrills: 'DEFERRED_FOR_DISPOSABLE_LANE',
@@ -278,3 +380,20 @@ describe('disposable synthetic lane admission', () => {
     await writeFile(path, JSON.stringify(authorization));
   }
 });
+
+function routeContext(
+  method: string,
+  path: string,
+  baseUrl = '',
+): ExecutionContext {
+  return {
+    switchToHttp: () => ({
+      getRequest: () => ({
+        method,
+        path: `${baseUrl}${path}`,
+        baseUrl,
+        route: { path },
+      }),
+    }),
+  } as unknown as ExecutionContext;
+}

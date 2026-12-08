@@ -6,7 +6,7 @@ import { RecoveryAdmissionService } from './recovery-admission';
 describe('RecoveryAdmissionGuard', () => {
   it('keeps liveness and readiness probes reachable while fenced', async () => {
     const guard = new RecoveryAdmissionGuard({
-      isWriterCovered: jest.fn().mockResolvedValue(false),
+      isRouteAdmitted: jest.fn().mockResolvedValue(false),
     } as unknown as RecoveryAdmissionService);
 
     await expect(guard.canActivate(context('GET', '/health'))).resolves.toBe(
@@ -19,7 +19,7 @@ describe('RecoveryAdmissionGuard', () => {
 
   it('blocks application routes when independent recovery proof is unavailable', async () => {
     const guard = new RecoveryAdmissionGuard({
-      isWriterCovered: jest.fn().mockResolvedValue(false),
+      isRouteAdmitted: jest.fn().mockResolvedValue(false),
     } as unknown as RecoveryAdmissionService);
 
     await expect(
@@ -28,13 +28,13 @@ describe('RecoveryAdmissionGuard', () => {
   });
 
   it('checks coverage for the resolved method and controller route', async () => {
-    const isWriterCovered = jest
+    const isRouteAdmitted = jest
       .fn()
       .mockImplementation((writer: string) =>
         Promise.resolve(writer === 'POST /auth/login'),
       );
     const guard = new RecoveryAdmissionGuard({
-      isWriterCovered,
+      isRouteAdmitted,
     } as unknown as RecoveryAdmissionService);
 
     await expect(
@@ -43,8 +43,8 @@ describe('RecoveryAdmissionGuard', () => {
     await expect(
       guard.canActivate(context('POST', '/register', '/auth')),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
-    expect(isWriterCovered).toHaveBeenNthCalledWith(1, 'POST /auth/login');
-    expect(isWriterCovered).toHaveBeenNthCalledWith(2, 'POST /auth/register');
+    expect(isRouteAdmitted).toHaveBeenNthCalledWith(1, 'POST /auth/login');
+    expect(isRouteAdmitted).toHaveBeenNthCalledWith(2, 'POST /auth/register');
   });
 });
 

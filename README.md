@@ -85,8 +85,8 @@ connections; the provider baseline still requires external verification.
 
 The signed Ed25519 document binds the staging and production service IDs and
 hostnames, backend and iOS commits, database IDs and target digests, current
-PostgreSQL generation and schema marker, synthetic email allowlist, and both
-the global and synthetic writer-set digests. It must explicitly record
+PostgreSQL generation and schema marker, synthetic email allowlist, and the
+global writer, synthetic writer, and synthetic query-set digests. It must record
 `recoveryDeferrals.independentJKCustody` and
 `recoveryDeferrals.d09RestoreDrills` as
 `DEFERRED_FOR_DISPOSABLE_LANE`. Its `class39` inventory must be complete across
@@ -107,10 +107,16 @@ signed digests bind those artifacts, but runtime validates the attestation and
 digest format; it does not fetch or independently verify provider reports. If
 an inventory source or artifact is unavailable, do not sign or open the lane.
 
-The synthetic writer set excludes Apple and account deletion. It does not
-change financial authorization, SQL attestation, idempotency, or receipts.
+`SYNTHETIC_STAGING_QUERY_ROUTES` lists the iOS reads, receipt lookups, and
+previews allowed by the signed query-set digest. Preview handlers read the
+account state and compute their token in memory. Receipt lookups run a locked
+read transaction; `POST /mvp/audited-changes/receipt` is kept with synthetic
+writers because contextual recovery records J/K evidence. It does
+not enter the global writer inventory. Unknown routes, Apple, account deletion,
+and direct SQL/job writers remain fenced. The route allowlist does not change
+financial authorization or production admission.
 Recheck the evidence and sign a new manifest after any service, database,
-schema, candidate, allowlist, or writer-inventory change.
+schema, candidate, allowlist, writer-set, or query-set change.
 
 ### Sign-in method operation receipts
 

@@ -15,6 +15,8 @@ import {
   INTEGRATED_RECOVERY_WRITERS,
   REQUIRED_RECOVERY_WRITER_DIGEST,
   REQUIRED_RECOVERY_WRITERS,
+  SYNTHETIC_STAGING_QUERY_DIGEST,
+  SYNTHETIC_STAGING_QUERY_ROUTES,
   SYNTHETIC_STAGING_WRITERS,
   SYNTHETIC_STAGING_WRITER_DIGEST,
 } from './recovery-writers';
@@ -109,6 +111,7 @@ export type SignedDisposableSyntheticAdmission = SignedDocument & {
   syntheticIdentityDigest: string;
   requiredWritersDigest: string;
   syntheticWritersDigest: string;
+  syntheticQueriesDigest: string;
   recoveryDeferrals: {
     independentJKCustody: 'DEFERRED_FOR_DISPOSABLE_LANE';
     d09RestoreDrills: 'DEFERRED_FOR_DISPOSABLE_LANE';
@@ -260,6 +263,15 @@ export class RecoveryAdmissionService {
     return (
       REQUIRED_RECOVERY_WRITERS.includes(writer) &&
       this.options?.integratedWriters.includes(writer) === true &&
+      this.isOpen()
+    );
+  }
+
+  async isRouteAdmitted(route: string): Promise<boolean> {
+    if (!this.syntheticLaneRequested) return this.isWriterCovered(route);
+    return (
+      (SYNTHETIC_STAGING_QUERY_ROUTES.includes(route) ||
+        SYNTHETIC_STAGING_WRITERS.includes(route)) &&
       this.isOpen()
     );
   }
@@ -485,6 +497,7 @@ function isValidSyntheticLaneAuthorization(
       authorization.environmentId === lane.environmentId &&
       lane.environmentId.toLowerCase() !== 'production' &&
       authorization.serviceId === lane.serviceId &&
+      authorization.productionServiceId === lane.productionServiceId &&
       authorization.serviceId !== lane.productionServiceId &&
       authorization.serviceHostname === serviceHostname &&
       authorization.productionHostname === productionHostname &&
@@ -503,6 +516,7 @@ function isValidSyntheticLaneAuthorization(
       authorization.syntheticIdentityDigest === syntheticIdentityDigest &&
       authorization.requiredWritersDigest === REQUIRED_RECOVERY_WRITER_DIGEST &&
       authorization.syntheticWritersDigest === SYNTHETIC_STAGING_WRITER_DIGEST &&
+      authorization.syntheticQueriesDigest === SYNTHETIC_STAGING_QUERY_DIGEST &&
       authorization.recoveryDeferrals?.independentJKCustody ===
         'DEFERRED_FOR_DISPOSABLE_LANE' &&
       authorization.recoveryDeferrals?.d09RestoreDrills ===

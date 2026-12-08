@@ -26,8 +26,8 @@ export class RecoveryAdmissionGuard implements CanActivate {
       .filter(Boolean)
       .join('/')}`.replace(/\/{2,}/g, '/');
     const canonicalPath = path.replace(/^\/v1(?=\/auth\/)/, '');
-    const writer = `${request.method.toUpperCase()} ${canonicalPath}`;
-    if (await this.admission.isWriterCovered(writer)) return true;
+    const routeKey = `${request.method.toUpperCase()} ${canonicalPath}`;
+    if (await this.admission.isRouteAdmitted(routeKey)) return true;
     throw new ServiceUnavailableException({ status: 'recovery_fenced' });
   }
 }

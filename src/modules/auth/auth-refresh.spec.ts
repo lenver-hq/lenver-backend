@@ -3,9 +3,15 @@ import { createHash } from 'crypto';
 import { AuthService } from './auth.service';
 import { AuthConfig } from './auth.config';
 import { AppleAuthError, AppleAuthErrorCode } from './apple-auth.errors';
+import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 
 const identityId = '10000000-0000-4000-8000-000000000002';
 const ciphertext = 'ciphertext-sentinel';
+
+function command([sql, values]: [string, unknown[]?]): string | undefined {
+  if (sql.includes('apply_attested_identity_command'))
+    return JSON.parse(String(values?.[3]))[0][0] as string;
+}
 
 function fixture(apple = true, validationDue = true) {
   const identity = {
@@ -22,7 +28,7 @@ function fixture(apple = true, validationDue = true) {
     family_expires_at: new Date('2099-01-01'),
     revoked_at: null as Date | null,
   };
-  const query = jest.fn((sql: string): Promise<{ rows: unknown[] }> => {
+  const query = jest.fn((sql: string, _values?: unknown[]): Promise<{ rows: unknown[] }> => {
     if (sql.includes('FROM public.auth_identities'))
       return Promise.resolve({ rows: [identity] });
     if (sql.includes('FROM public.refresh_sessions'))
@@ -47,6 +53,7 @@ function fixture(apple = true, validationDue = true) {
     } as AuthConfig,
     { validateRefreshToken } as never,
     { decrypt } as never,
+    recoveryWriterEvidenceStub(),
   );
   return {
     service,
@@ -88,14 +95,14 @@ describe('Apple refresh decisions and transaction cleanup', () => {
       'subject',
     );
     const sql = f.query.mock.calls.map(([statement]) => statement);
-    const success = sql.findIndex((s) =>
-      s.includes('SET last_provider_validation_at = clock_timestamp()'),
+    const success = f.query.mock.calls.findIndex(
+      (call) => command(call) === 'confirm_apple_validation',
     );
     expect(success).toBeGreaterThan(
       sql.findIndex((s) => s.includes('AS validation_due')),
     );
     expect(success).toBeLessThan(
-      sql.findIndex((s) => s.includes('INSERT INTO public.refresh_sessions')),
+      f.query.mock.calls.findIndex((call) => command(call) === 'issue_session'),
     );
     expect(sql.indexOf('COMMIT')).toBeGreaterThan(success);
     expect(f.validateRefreshToken.mock.invocationCallOrder[0]).toBeLessThan(
@@ -103,7 +110,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
     );
     expect(
       sql.findIndex((statement) =>
-        statement.includes('FROM public.users WHERE id = $1 FOR UPDATE'),
+        statement.includes('public.lenver_lock_holder'),
       ),
     ).toBeLessThan(success);
   });
@@ -124,9 +131,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
       message: 'Apple authentication is temporarily unavailable',
     });
     expect(
-      f.query.mock.calls.some(([sql]) =>
-        /^(UPDATE|INSERT) /i.test(sql.trimStart()),
-      ),
+      f.query.mock.calls.some((call) => command(call) !== undefined),
     ).toBe(false);
     expect(f.query).not.toHaveBeenCalledWith('BEGIN');
     expect(f.release).not.toHaveBeenCalled();
@@ -143,9 +148,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
     });
     expect(f.validateRefreshToken).not.toHaveBeenCalled();
     expect(
-      f.query.mock.calls.some(([sql]) =>
-        /^(UPDATE|INSERT) /i.test(sql.trimStart()),
-      ),
+      f.query.mock.calls.some((call) => command(call) !== undefined),
     ).toBe(false);
   });
 
@@ -158,17 +161,10 @@ describe('Apple refresh decisions and transaction cleanup', () => {
       status: 401,
       message: 'Invalid refresh token',
     });
-    const sql = f.query.mock.calls.map(([s]) => s);
-    expect(sql.filter((s) => s.trimStart().startsWith('UPDATE '))).toHaveLength(
-      2,
-    );
-    expect(sql.some((s) => s.includes('SET last_provider_validation_at'))).toBe(
-      false,
-    );
-    expect(
-      sql.some((s) => s.includes('INSERT INTO public.refresh_sessions')),
-    ).toBe(false);
-    expect(sql.at(-1)).toBe('COMMIT');
+    expect(f.query.mock.calls.map(command).filter(Boolean)).toEqual([
+      'revoke_apple_identity', 'record_witness',
+    ]);
+    expect(f.query.mock.calls.at(-1)?.[0]).toBe('COMMIT');
   });
 
   it('rejects an already revoked identity without contacting Apple', async () => {

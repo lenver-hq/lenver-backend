@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseService } from '../../common/database/database.service';
 import type { AuthConfig } from '../auth/auth.config';
 import { MvpRecoveryService } from './mvp-recovery.service';
+import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 
 describe('MvpRecoveryService preview', () => {
   const account = '10000000-0000-4000-8000-000000000001';
@@ -23,7 +24,9 @@ describe('MvpRecoveryService preview', () => {
     });
     service = new MvpRecoveryService(
       { query } as unknown as DatabaseService,
-      { jwtSecret: 'fictional-recovery-preview-secret' } as unknown as AuthConfig,
+      {
+        jwtSecret: 'fictional-recovery-preview-secret',
+      } as unknown as AuthConfig,
     );
   });
 
@@ -64,14 +67,16 @@ describe('MvpRecoveryService preview', () => {
   it('binds a selected movement and evidence into a final review token', async () => {
     const movementId = '10000000-0000-4000-8000-000000000004';
     query.mockResolvedValueOnce({
-      rows: [{
-        accountId: account,
-        checkId: check,
-        revision: '4',
-        selectedMovement: { id: movementId, amountMinor: '2500' },
-        remainingDifferenceMinor: '4500',
-        previewToken: null,
-      }],
+      rows: [
+        {
+          accountId: account,
+          checkId: check,
+          revision: '4',
+          selectedMovement: { id: movementId, amountMinor: '2500' },
+          remainingDifferenceMinor: '4500',
+          previewToken: null,
+        },
+      ],
     });
     const preview = await service.preview(user, {
       ...input,
@@ -97,15 +102,17 @@ describe('MvpRecoveryService preview', () => {
 
   it('does not issue a token for a create review without an eligible open difference', async () => {
     query.mockResolvedValueOnce({
-      rows: [{
-        accountId: account,
-        checkId: check,
-        revision: '4',
-        dateStatus: 'eligible',
-        remainingDifferenceMinor: '0',
-        projectedRemainingDifferenceMinor: null,
-        existingRecovery: null,
-      }],
+      rows: [
+        {
+          accountId: account,
+          checkId: check,
+          revision: '4',
+          dateStatus: 'eligible',
+          remainingDifferenceMinor: '0',
+          projectedRemainingDifferenceMinor: null,
+          existingRecovery: null,
+        },
+      ],
     });
     const preview = await service.preview(user, {
       ...input,
@@ -198,6 +205,8 @@ describe('MvpRecoveryService preview', () => {
       {
         jwtSecret: 'fictional-rotated-preview-secret',
       } as unknown as AuthConfig,
+      undefined,
+      recoveryWriterEvidenceStub(),
     );
 
     await expect(

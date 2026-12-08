@@ -1,14 +1,19 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
+import {
+  DatabaseService,
+  IdentityDatabaseService,
+} from '../src/common/database/database.service';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import type { AuthResponse } from '../src/modules/auth/auth.types';
 import { IdentityEmailDelivery } from '../src/modules/auth/identity-email-delivery';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
@@ -18,6 +23,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
   let pool: Pool;
   let database: DatabaseService;
   let identity: IdentityDatabaseService;
+  let writerFixture: ReturnType<typeof createRecoveryWriterFixture>;
   let verificationCode: string;
 
   beforeAll(async () => {
@@ -64,10 +70,18 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       32,
       42,
     ).toString('base64url');
+    const writerKey = randomBytes(32);
+    await pool.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [writerKey],
+    );
+    writerFixture = createRecoveryWriterFixture(undefined, writerKey);
 
     const module = await Test.createTestingModule({
       imports: [AppModule],
     })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(writerFixture.evidence)
       .overrideProvider(IdentityEmailDelivery)
       .useValue({
         assertAvailable: () => undefined,
@@ -93,7 +107,10 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     identity = app.get(IdentityDatabaseService);
   });
 
-  it('serves readiness from the already-upgraded compatibility marker', async () => {
+  it('recognizes the upgraded marker while readiness stays fenced', async () => {
+    await expect(database.authority('lenver_finance')).resolves.toEqual(
+      expect.any(String),
+    );
     await database.query(
       `CREATE TEMPORARY TABLE lenver_schema_version AS
          SELECT * FROM public.lenver_schema_version WITH NO DATA;
@@ -118,8 +135,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     ]);
     await request(app.getHttpServer())
       .get('/ready')
-      .expect(200)
-      .expect({ status: 'ready' });
+      .expect(503, { status: 'not_ready' });
     await expect(
       database.query(
         'UPDATE public.lenver_schema_version SET version = version',
@@ -209,6 +225,11 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       identity.query('INSERT INTO public.users (id) VALUES ($1)', [
         methodlessUserId,
       ]),
+    ).rejects.toMatchObject({ code: '42501' });
+    await expect(
+      pool.query('INSERT INTO public.users (id) VALUES ($1)', [
+        methodlessUserId,
+      ]),
     ).rejects.toMatchObject({
       code: '23514',
       constraint: 'users_auth_method_check',
@@ -249,15 +270,14 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       action: 'apple_link',
     });
 
-    const opened = await post(
-      '/mvp/account',
-      {
-        baseMinor: '90000',
-        coverageStart: '2026-11-14T12:00:00Z',
-        referenceZone: 'America/Sao_Paulo',
-      },
-      randomUUID(),
-    ).expect(201);
+    const opening = {
+      baseMinor: '90000',
+      coverageStart: '2026-11-14T12:00:00Z',
+      referenceZone: 'America/Sao_Paulo',
+    };
+    const openingKey = randomUUID();
+    await post('/mvp/account/reserve', opening, openingKey).expect(200);
+    const opened = await post('/mvp/account', opening, openingKey).expect(201);
     const {
       account: { id: accountId },
     } = opened.body as { account: { id: string } };
@@ -271,6 +291,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       expectedRevision: '1',
     };
     const key = randomUUID();
+    await post('/mvp/transactions/reserve', movement, key).expect(200);
     const applied = await post('/mvp/transactions', movement, key).expect(201);
     const replay = await post('/mvp/transactions', movement, key).expect(201);
     expect(replay.body).toEqual(applied.body);
@@ -293,7 +314,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     );
     const untrackedUserId = untrackedAccountOwner.rows[0].id;
     const untrackedAccountId = randomUUID();
-    const untrackedAccountClient = await database.getClient();
+    const untrackedAccountClient = await pool.connect();
     try {
       await untrackedAccountClient.query('BEGIN');
       try {
@@ -334,15 +355,15 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     expect(counts.rows).toEqual([
       { movements: 1, receipts: 1, identity_receipts: 1 },
     ]);
-    const unchecked = (checkId: string) =>
-      database.query(
-        `INSERT INTO public.mvp_balance_checks
-         (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
-       VALUES ($1, $2, $3, 89980, '2026-11-16T00:00:00Z', 3, $4)`,
-        [checkId, userId, accountId, key],
+    const checkClient = await pool.connect();
+    const checkId = randomUUID();
+    try {
+      await checkClient.query('BEGIN');
+      await checkClient.query(
+        `CREATE TEMPORARY TABLE idempotency_keys AS SELECT * FROM public.idempotency_keys WITH NO DATA;
+         SET LOCAL search_path = pg_catalog`,
       );
-    const addTemporaryCheckReceipt = (checkId: string) =>
-      database.query(
+      await checkClient.query(
         `INSERT INTO pg_temp.idempotency_keys
            (id, user_id, idempotency_key, response)
          VALUES ($1, $2, $3, $4::jsonb)`,
@@ -353,14 +374,20 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
           JSON.stringify({ id: checkId, accountId, revision: '3' }),
         ],
       );
-    const checkId = randomUUID();
-    await addTemporaryCheckReceipt(checkId);
-    await expect(unchecked(checkId)).rejects.toMatchObject({
-      code: '23514',
-      constraint: 'mvp_check_receipt_required',
-    });
-    await createTemporaryShadows();
-    await addTemporaryCheckReceipt(checkId);
+      await checkClient.query(
+        `INSERT INTO public.mvp_balance_checks
+           (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
+         VALUES ($1, $2, $3, 89980, '2026-11-16T00:00:00Z', 3, $4)`,
+        [checkId, userId, accountId, key],
+      );
+      await expect(checkClient.query('COMMIT')).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'mvp_check_receipt_required',
+      });
+    } finally {
+      await checkClient.query('ROLLBACK');
+      checkClient.release();
+    }
 
     const suspend = {
       accountId,
@@ -373,15 +400,22 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       revision: string;
       previewToken: string;
     };
+    const suspension = {
+      ...suspend,
+      expectedRevision: revision,
+      previewToken,
+      confirmed: true,
+    };
+    const suspensionKey = randomUUID();
+    await post(
+      '/mvp/audited-changes/reserve',
+      suspension,
+      suspensionKey,
+    ).expect(200);
     const suspensionResponse = await post(
       '/mvp/audited-changes',
-      {
-        ...suspend,
-        expectedRevision: revision,
-        previewToken,
-        confirmed: true,
-      },
-      randomUUID(),
+      suspension,
+      suspensionKey,
     ).expect(409);
     expect(suspensionResponse.body).toMatchObject({
       code: 'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
@@ -389,28 +423,10 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     const writeKey = randomUUID();
     const baseVersionId = randomUUID();
     const nextRevision = (BigInt(revision) + 1n).toString();
-    const directClient = await database.getClient();
+    const directClient = await pool.connect();
     try {
       await directClient.query('BEGIN');
       try {
-        await directClient.query(
-          `INSERT INTO public.idempotency_keys
-             (id, user_id, idempotency_key, request_hash, response)
-           VALUES ($1, $2, $3, $4, $5::jsonb)`,
-          [
-            randomUUID(),
-            userId,
-            writeKey,
-            'b'.repeat(64),
-            JSON.stringify({
-              id: baseVersionId,
-              accountId,
-              authorId: userId,
-              reason: 'Direct SQL reauthentication regression',
-              revision: nextRevision,
-            }),
-          ],
-        );
         await expect(
           directClient.query(
             `INSERT INTO public.mvp_base_versions
@@ -447,7 +463,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     expect(directAttempt.rows).toEqual([
       { revision, receipts: 0, versions: 0 },
     ]);
-    const revisionClient = await database.getClient();
+    const revisionClient = await pool.connect();
     try {
       await revisionClient.query('BEGIN');
       try {
@@ -466,7 +482,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     } finally {
       revisionClient.release();
     }
-    const skippedRevisionClient = await database.getClient();
+    const skippedRevisionClient = await pool.connect();
     try {
       await skippedRevisionClient.query('BEGIN');
       try {
@@ -485,7 +501,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     } finally {
       skippedRevisionClient.release();
     }
-    const unbackedRevisionClient = await database.getClient();
+    const unbackedRevisionClient = await pool.connect();
     try {
       await unbackedRevisionClient.query('BEGIN');
       try {
@@ -557,6 +573,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
 
   afterAll(async () => {
     await app?.close();
+    await writerFixture?.close();
     await pool?.end();
   });
 });

@@ -15,6 +15,7 @@ import {
 import { createHash, randomUUID } from 'crypto';
 import { isUUID } from 'class-validator';
 import { DatabaseService } from '../../common/database/database.service';
+import { retryDeadlockedOperation } from '../../common/database/deadlock-retry';
 import {
   MvpWriteIntentService,
   type MvpIntentReservation,
@@ -31,6 +32,7 @@ import {
   TransactionPersistenceRecord,
   TransactionResponseDto,
 } from './dto/transaction-response.dto';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 interface IdempotencyKeyRow {
   response: TransactionPersistenceRecord | TransactionResponseDto;
@@ -45,8 +47,10 @@ interface AccountRow {
 export class TransactionsService {
   constructor(
     private readonly db: DatabaseService,
-    private readonly writeIntents: MvpWriteIntentService =
-      new MvpWriteIntentService(db),
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {}
 
   async registerMvp(
@@ -78,6 +82,7 @@ export class TransactionsService {
     }
     key = key.toLowerCase();
     const { accountId, hash, legacyHash } = this.mvpHashes(dto, userId);
+    const operationRef = `mvp.transactions.register:${key}`;
 
     if (receiptOnly) {
       return lookupMvpReceipt<MvpTransactionReceipt>(
@@ -88,139 +93,196 @@ export class TransactionsService {
         [hash, legacyHash],
       );
     }
-    const client = await this.db.getClient();
-    try {
-      await client.query('BEGIN');
-      await client.query("SET LOCAL lock_timeout = '3s'");
-      await authorizeFinancialWrite(client, userId, principal);
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-        `${userId}:${key}`,
-      ]);
-      const {
-        rows: [receipt],
-      } = await client.query<{
-        request_hash: string;
-        response: MvpTransactionReceipt;
-      }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
-        [userId, key],
-      );
-      if (receipt) {
-        if (
-          receipt.request_hash !== hash &&
-          receipt.request_hash !== legacyHash
-        ) {
-          throw new ConflictException({
-            statusCode: 409,
-            code: 'IDEMPOTENCY_CONFLICT',
-            message: 'Idempotency key already used for another request',
-          });
+    const evidenceCovered = await this.reserveMvpEvidence(
+      operationRef,
+      userId,
+      key,
+      hash,
+      [hash, legacyHash],
+    );
+    return retryDeadlockedOperation(async () => {
+      const client = await this.db.getClient();
+      let committed = false;
+      try {
+        await client.query('BEGIN');
+        await client.query("SET LOCAL lock_timeout = '3s'");
+        await authorizeFinancialWrite(client, userId, principal);
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `${userId}:${key}`,
+        ]);
+        const {
+          rows: [receipt],
+        } = await client.query<{
+          request_hash: string;
+          response: MvpTransactionReceipt;
+        }>(
+          'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
+          [userId, key],
+        );
+        const commitAndConfirm = async (response: MvpTransactionReceipt) => {
+          await commitFinancialWrite(client, principal);
+          committed = true;
+          if (!evidenceCovered) return response;
+          const previousRevision = (BigInt(response.revision) - 1n).toString();
+          await this.recoveryEvidence.confirm(
+            operationRef,
+            userId,
+            hash,
+            {
+              id: response.id,
+              accountId: response.accountId,
+              type: response.type,
+              amountMinor: response.amountMinor,
+              currency: response.currency,
+              description: response.description,
+              occurredAt: response.occurredAt,
+              previousRevision,
+              revision: response.revision,
+            },
+            response,
+            { previousRevision, revision: response.revision },
+          );
+          return response;
+        };
+        if (receipt) {
+          if (
+            receipt.request_hash !== hash &&
+            receipt.request_hash !== legacyHash
+          ) {
+            throw new ConflictException({
+              statusCode: 409,
+              code: 'IDEMPOTENCY_CONFLICT',
+              message: 'Idempotency key already used for another request',
+            });
+          }
+          return await commitAndConfirm(receipt.response);
         }
-        await commitFinancialWrite(client, principal);
-        return receipt.response;
-      }
 
-      const completed = await this.writeIntents.claim<MvpTransactionReceipt>(
-        client,
-        principal,
-        key,
-        {
-          operation: 'mvp.transactions.register',
-          targetId: accountId,
-          requestHash: hash,
-          compatibleHashes: [hash, legacyHash],
-          terms: dto,
-        },
-      );
-      if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
-      }
+        const completed = await this.writeIntents.claim<MvpTransactionReceipt>(
+          client,
+          principal,
+          key,
+          {
+            operation: 'mvp.transactions.register',
+            targetId: accountId,
+            requestHash: hash,
+            compatibleHashes: [hash, legacyHash],
+            terms: dto,
+          },
+        );
+        if (completed) {
+          return await commitAndConfirm(completed);
+        }
 
-      const { rowCount } = await client.query(
-        "SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL' FOR NO KEY UPDATE",
-        [userId, accountId],
-      );
-      if (!rowCount) throw new NotFoundException('Account not found');
+        const { rowCount } = await client.query(
+          "SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 AND currency = 'BRL'",
+          [userId, accountId],
+        );
+        if (!rowCount) throw new NotFoundException('Account not found');
 
-      // The trigger checks coverage and expected revision under lock, and advances
-      // the account revision. The deferred constraint requires this receipt at commit.
-      const {
-        rows: [response],
-      } = await client.query<MvpTransactionReceipt>(
-        `INSERT INTO public.transactions (id, user_id, account_id, type, amount_minor,
-            currency, description, occurred_at, mvp_write_key, mvp_revision)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-         RETURNING id, account_id AS "accountId", type, amount_minor::pg_catalog.text AS "amountMinor",
+        // The trigger checks coverage and expected revision under lock, and advances
+        // the account revision. The deferred constraint requires this receipt at commit.
+        const transactionId = randomUUID();
+        const transactionRow = {
+          id: transactionId,
+          user_id: userId,
+          account_id: accountId,
+          category_id: null,
+          type: dto.type,
+          amount_minor: dto.amountMinor,
+          currency: dto.currency,
+          description: dto.description ?? null,
+          occurred_at: dto.occurredAt,
+          mvp_write_key: key,
+          mvp_revision: (revision + 1n).toString(),
+        };
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
+            userId,
+            hash,
+            transactionRow,
+            principal?.familyId,
+            principal?.authMethod,
+          );
+        const {
+          rows: [response],
+        } = await client.query<MvpTransactionReceipt>(
+          `SELECT id, account_id AS "accountId", type, amount_minor::pg_catalog.text AS "amountMinor",
            currency, description, mvp_revision::pg_catalog.text AS revision,
            to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt",
-           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"`,
-        [
-          randomUUID(),
+           to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+           FROM public.insert_authorized_transaction($1,$2,$3,$4::pg_catalog.jsonb,$5,$6,$7,$8,$9)`,
+          [
+            operationRef,
+            userId,
+            hash,
+            JSON.stringify(transactionRow),
+            principal?.familyId ?? null,
+            principal?.authMethod ?? null,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
+          ],
+        );
+        await this.recoveryEvidence.applyFinanceCommand(
+          client,
+          principal,
+          operationRef,
           userId,
-          accountId,
-          dto.type,
-          dto.amountMinor,
-          dto.currency,
-          dto.description ?? null,
-          dto.occurredAt,
-          key,
-          (revision + 1n).toString(),
-        ],
-      );
-      await client.query(
-        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
-        [randomUUID(), userId, key, hash, JSON.stringify(response)],
-      );
-      await commitFinancialWrite(client, principal);
-      return response;
-    } catch (error) {
-      await client.query('ROLLBACK');
-      const { code, constraint } = error as {
-        code?: string;
-        constraint?: string;
-      };
-      if (constraint === 'mvp_transaction_stale_revision') {
-        throw new ConflictException({
-          statusCode: 409,
-          code: 'STALE_REVISION',
-          message: 'Account revision changed',
-        });
-      }
-      if (constraint === 'mvp_base_suspended') {
-        throw new ConflictException({
-          statusCode: 409,
-          code: 'BASE_SUSPENDED',
-          message: 'The opening balance is under review',
-        });
-      }
-      if (constraint === 'mvp_transaction_base_required') {
-        throw new ConflictException({
-          statusCode: 409,
-          code: 'BASE_REQUIRED',
-          message: 'A confirmed base is required',
-        });
-      }
-      if (
-        constraint === 'mvp_transaction_coverage' ||
-        code === '22008' ||
-        code === '22007' ||
-        code === '22009'
-      ) {
-        throw new BadRequestException(
-          'Occurrence must be within the confirmed coverage and in the past or present',
+          hash,
+          'receipt',
+          [randomUUID(), response],
         );
+        return await commitAndConfirm(response);
+      } catch (error) {
+        if (!committed) await client.query('ROLLBACK');
+        const { code, constraint } = error as {
+          code?: string;
+          constraint?: string;
+        };
+        if (constraint === 'mvp_transaction_stale_revision') {
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'STALE_REVISION',
+            message: 'Account revision changed',
+          });
+        }
+        if (constraint === 'mvp_base_suspended') {
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'BASE_SUSPENDED',
+            message: 'The opening balance is under review',
+          });
+        }
+        if (constraint === 'mvp_transaction_base_required') {
+          throw new ConflictException({
+            statusCode: 409,
+            code: 'BASE_REQUIRED',
+            message: 'A confirmed base is required',
+          });
+        }
+        if (
+          constraint === 'mvp_transaction_coverage' ||
+          code === '22008' ||
+          code === '22007' ||
+          code === '22009'
+        ) {
+          throw new BadRequestException(
+            'Occurrence must be within the confirmed coverage and in the past or present',
+          );
+        }
+        if (code === '55P03') {
+          throw new ServiceUnavailableException(
+            'Registration temporarily unavailable',
+          );
+        }
+        throw error;
+      } finally {
+        client.release();
       }
-      if (code === '55P03') {
-        throw new ServiceUnavailableException(
-          'Registration temporarily unavailable',
-        );
-      }
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async createTransaction(
@@ -239,175 +301,196 @@ export class TransactionsService {
     idempotencyKey = idempotencyKey.toLowerCase();
 
     const requestHashes = this.getCompatibleRequestHashes(dto);
+    const operationRef = `transactions.create:${idempotencyKey}`;
 
-    const client = await this.db.getClient();
+    return retryDeadlockedOperation(async () => {
+      const client = await this.db.getClient();
+      let committed = false;
 
-    try {
-      await client.query('BEGIN');
-      await authorizeFinancialWrite(client, userId, principal);
+      try {
+        await client.query('BEGIN');
+        await authorizeFinancialWrite(client, userId, principal);
 
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
-        `${userId}:${idempotencyKey.toLowerCase()}`,
-      ]);
+        await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          `${userId}:${idempotencyKey.toLowerCase()}`,
+        ]);
 
-      const idempotencyResult = await client.query<IdempotencyKeyRow>(
-        `
+        const idempotencyResult = await client.query<IdempotencyKeyRow>(
+          `
             SELECT response, request_hash
             FROM public.idempotency_keys
             WHERE user_id = $1 AND idempotency_key = $2
-            FOR UPDATE
           `,
-        [userId, idempotencyKey],
-      );
+          [userId, idempotencyKey],
+        );
 
-      const existingIdempotencyKey = idempotencyResult.rows[0];
-
-      if (existingIdempotencyKey) {
-        if (!requestHashes.includes(existingIdempotencyKey.request_hash)) {
+        const existingIdempotencyKey = idempotencyResult.rows[0];
+        if (
+          existingIdempotencyKey &&
+          !requestHashes.includes(existingIdempotencyKey.request_hash)
+        ) {
           throw new ConflictException(
             'Idempotency key was already used with a different request',
           );
         }
-
-        await commitFinancialWrite(client, principal);
-
-        return TransactionResponseDto.fromStoredResponse(
-          existingIdempotencyKey.response,
+        const requestHash =
+          existingIdempotencyKey?.request_hash ?? requestHashes[0];
+        const evidenceCovered = await this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          requestHash,
+          Boolean(existingIdempotencyKey),
         );
-      }
+        const commitAndConfirm = async (response: TransactionResponseDto) => {
+          await commitFinancialWrite(client, principal);
+          committed = true;
+          if (!evidenceCovered) return response;
+          await this.recoveryEvidence.confirm(
+            operationRef,
+            userId,
+            requestHash,
+            {
+              id: response.id,
+              accountId: response.accountId,
+              categoryId: response.categoryId ?? null,
+              type: response.type,
+              amountMinor: response.amountMinor,
+              currency: response.currency,
+              description: response.description ?? null,
+              occurredAt: response.occurredAt,
+            },
+            response,
+          );
+          return response;
+        };
 
-      const completed = await this.writeIntents.claim<TransactionResponseDto>(
-        client,
-        principal,
-        idempotencyKey,
-        {
-          operation: 'transactions.create',
-          targetId: dto.accountId.toLowerCase(),
-          requestHash: requestHashes[0],
-          compatibleHashes: requestHashes,
-          terms: dto,
-        },
-      );
-      if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
-      }
+        if (existingIdempotencyKey) {
+          return await commitAndConfirm(
+            TransactionResponseDto.fromStoredResponse(
+              existingIdempotencyKey.response,
+            ),
+          );
+        }
 
-      const accountResult = await client.query<AccountRow>(
-        `
+        const completed = await this.writeIntents.claim<TransactionResponseDto>(
+          client,
+          principal,
+          idempotencyKey,
+          {
+            operation: 'transactions.create',
+            targetId: dto.accountId.toLowerCase(),
+            requestHash: requestHashes[0],
+            compatibleHashes: requestHashes,
+            terms: dto,
+          },
+        );
+        if (completed) {
+          return await commitAndConfirm(completed);
+        }
+
+        const accountResult = await client.query<AccountRow>(
+          `
           SELECT currency
           FROM public.accounts
           WHERE user_id = $1 AND id = $2
-          FOR KEY SHARE
         `,
-        [userId, dto.accountId],
-      );
-      const account = accountResult.rows[0];
-      if (!account) {
-        throw new NotFoundException('Account not found');
-      }
-      if (account.currency !== dto.currency) {
-        throw new BadRequestException(
-          'Transaction currency must match account currency',
+          [userId, dto.accountId],
         );
-      }
+        const account = accountResult.rows[0];
+        if (!account) {
+          throw new NotFoundException('Account not found');
+        }
+        if (account.currency !== dto.currency) {
+          throw new BadRequestException(
+            'Transaction currency must match account currency',
+          );
+        }
 
-      if (dto.categoryId) {
-        const categoryResult = await client.query(
-          `
+        if (dto.categoryId) {
+          // Composite foreign keys recheck ownership and currency; the finance role remains read-only.
+          const categoryResult = await client.query(
+            `
             SELECT 1
             FROM public.categories
             WHERE user_id = $1 AND id = $2
-            FOR KEY SHARE
-          `,
-          [userId, dto.categoryId],
-        );
-        if (!categoryResult.rows[0]) {
-          throw new NotFoundException('Category not found');
+            `,
+            [userId, dto.categoryId],
+          );
+          if (!categoryResult.rows[0]) {
+            throw new NotFoundException('Category not found');
+          }
         }
-      }
 
-      const transactionResult =
-        await client.query<TransactionPersistenceRecord>(
-          `
-            INSERT INTO public.transactions (
-              id,
-              user_id,
-              account_id,
-              category_id,
-              type,
-              amount_minor,
-              currency,
-              description,
-              occurred_at
-            )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-            RETURNING id, account_id, category_id, type, amount_minor::pg_catalog.text AS amount_minor,
-              currency, description,
-              to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at,
-              to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
-          `,
-          [
-            randomUUID(),
+        const transactionRow = {
+          id: randomUUID(),
+          user_id: userId,
+          account_id: dto.accountId,
+          category_id: dto.categoryId ?? null,
+          type: dto.type,
+          amount_minor: dto.amountMinor,
+          currency: dto.currency,
+          description: dto.description ?? null,
+          occurred_at: dto.occurredAt,
+          mvp_write_key: null,
+          mvp_revision: null,
+        };
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
             userId,
-            dto.accountId,
-            dto.categoryId ?? null,
-            dto.type,
-            dto.amountMinor,
-            dto.currency,
-            dto.description ?? null,
-            dto.occurredAt,
-          ],
+            requestHash,
+            transactionRow,
+            principal?.familyId,
+            principal?.authMethod,
+          );
+        const transactionResult =
+          await client.query<TransactionPersistenceRecord>(
+            `SELECT id, account_id, category_id, type,
+             amount_minor::pg_catalog.text AS amount_minor, currency, description,
+             to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at,
+             to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS created_at
+           FROM public.insert_authorized_transaction($1,$2,$3,$4::pg_catalog.jsonb,$5,$6,$7,$8,$9)`,
+            [
+              operationRef,
+              userId,
+              requestHash,
+              JSON.stringify(transactionRow),
+              principal?.familyId ?? null,
+              principal?.authMethod ?? null,
+              attestation.termsDigest,
+              attestation.expires,
+              attestation.mac,
+            ],
+          );
+
+        const response = TransactionResponseDto.fromPersistence(
+          transactionResult.rows[0],
         );
 
-      const response = TransactionResponseDto.fromPersistence(
-        transactionResult.rows[0],
-      );
+        return await commitAndConfirm(response);
+      } catch (error) {
+        if (!committed) await client.query('ROLLBACK');
 
-      await client.query(
-        `
-            INSERT INTO public.idempotency_keys (
-              id,
-              user_id,
-              idempotency_key,
-              request_hash,
-              response
-            )
-            VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)
-          `,
-        [
-          randomUUID(),
-          userId,
-          idempotencyKey,
-          requestHashes[0],
-          JSON.stringify(response),
-        ],
-      );
+        if (error instanceof HttpException) {
+          throw error;
+        }
 
-      await commitFinancialWrite(client, principal);
+        const databaseError = error as { code?: string };
 
-      return response;
-    } catch (error) {
-      await client.query('ROLLBACK');
+        if (databaseError.code === '23505') {
+          throw new ConflictException();
+        }
 
-      if (error instanceof HttpException) {
+        if (databaseError.code === '23514' || databaseError.code === '22P02') {
+          throw new BadRequestException();
+        }
+
         throw error;
+      } finally {
+        client.release();
       }
-
-      const databaseError = error as { code?: string };
-
-      if (databaseError.code === '23505') {
-        throw new ConflictException();
-      }
-
-      if (databaseError.code === '23514' || databaseError.code === '22P02') {
-        throw new BadRequestException();
-      }
-
-      throw error;
-    } finally {
-      client.release();
-    }
+    });
   }
 
   async lookupLegacyReceipt(
@@ -416,11 +499,20 @@ export class TransactionsService {
     userId: string,
     principal: AuthPrincipal,
   ): Promise<TransactionResponseDto | null> {
-    if (!isUUID(key)) throw new BadRequestException('Idempotency key must be a UUID');
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency key must be a UUID');
     const response = await lookupMvpReceipt<
       TransactionPersistenceRecord | TransactionResponseDto
-    >(this.db, principal, userId, key.toLowerCase(), this.getCompatibleRequestHashes(dto));
-    return response ? TransactionResponseDto.fromStoredResponse(response) : null;
+    >(
+      this.db,
+      principal,
+      userId,
+      key.toLowerCase(),
+      this.getCompatibleRequestHashes(dto),
+    );
+    return response
+      ? TransactionResponseDto.fromStoredResponse(response)
+      : null;
   }
 
   private getRequestHash(
@@ -455,13 +547,52 @@ export class TransactionsService {
     if (BigInt(dto.expectedRevision) >= (1n << 63n) - 1n)
       throw new BadRequestException('Invalid expected revision');
     const { accountId, hash, legacyHash } = this.mvpHashes(dto, userId);
-    return this.writeIntents.reserve(principal, key.toLowerCase(), {
-      operation: 'mvp.transactions.register',
-      targetId: accountId,
-      requestHash: hash,
-      compatibleHashes: [hash, legacyHash],
-      terms: dto,
-    });
+    key = key.toLowerCase();
+    return this.writeIntents.reserve(
+      principal,
+      key,
+      {
+        operation: 'mvp.transactions.register',
+        targetId: accountId,
+        requestHash: hash,
+        compatibleHashes: [hash, legacyHash],
+        terms: dto,
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          `mvp.transactions.register:${key}`,
+          userId,
+          hash,
+          existingReceipt,
+          client,
+        ),
+    );
+  }
+
+  private async reserveMvpEvidence(
+    operationRef: string,
+    userId: string,
+    key: string,
+    requestHash: string,
+    compatibleHashes: string[],
+  ): Promise<boolean> {
+    const existing = await this.db.query<{ request_hash: string }>(
+      `SELECT request_hash FROM public.idempotency_keys
+       WHERE user_id = $1 AND idempotency_key = $2`,
+      [userId, key],
+    );
+    if (
+      existing.rows[0] &&
+      !compatibleHashes.includes(existing.rows[0].request_hash)
+    ) {
+      throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
+    }
+    return this.recoveryEvidence.reserve(
+      operationRef,
+      userId,
+      requestHash,
+      Boolean(existing.rowCount),
+    );
   }
 
   async reserveLegacy(
@@ -472,30 +603,63 @@ export class TransactionsService {
     if (!isUUID(idempotencyKey))
       throw new BadRequestException('Idempotency key must be a UUID');
     const compatibleHashes = this.getCompatibleRequestHashes(dto);
-    return this.writeIntents.reserve(principal, idempotencyKey.toLowerCase(), {
-      operation: 'transactions.create',
-      targetId: dto.accountId.toLowerCase(),
-      requestHash: compatibleHashes[0],
-      compatibleHashes,
-      terms: dto,
-    });
+    const key = idempotencyKey.toLowerCase();
+    return this.writeIntents.reserve(
+      principal,
+      key,
+      {
+        operation: 'transactions.create',
+        targetId: dto.accountId.toLowerCase(),
+        requestHash: compatibleHashes[0],
+        compatibleHashes,
+        terms: dto,
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          `transactions.create:${key}`,
+          principal.userId,
+          compatibleHashes[0],
+          existingReceipt,
+          client,
+        ),
+    );
   }
 
   private mvpHashes(dto: MvpTransactionDto, userId: string) {
     const accountId = dto.accountId.toLowerCase();
     const hash = createHash('sha256')
-      .update(JSON.stringify([
-        'mvp.transactions.register', 1, userId, accountId, dto.expectedRevision,
-        dto.type, dto.amountMinor, dto.currency, dto.description ?? null,
-        dto.occurredAt, dto.clientMutationId.toLowerCase(),
-      ]))
+      .update(
+        JSON.stringify([
+          'mvp.transactions.register',
+          1,
+          userId,
+          accountId,
+          dto.expectedRevision,
+          dto.type,
+          dto.amountMinor,
+          dto.currency,
+          dto.description ?? null,
+          dto.occurredAt,
+          dto.clientMutationId.toLowerCase(),
+        ]),
+      )
       .digest('hex');
     const legacyHash = createHash('sha256')
-      .update(JSON.stringify([
-        'mvp.transactions.register', 1, userId, accountId, dto.expectedRevision,
-        dto.type, Number(dto.amountMinor), dto.currency, dto.description ?? null,
-        dto.occurredAt, dto.clientMutationId.toLowerCase(),
-      ]))
+      .update(
+        JSON.stringify([
+          'mvp.transactions.register',
+          1,
+          userId,
+          accountId,
+          dto.expectedRevision,
+          dto.type,
+          Number(dto.amountMinor),
+          dto.currency,
+          dto.description ?? null,
+          dto.occurredAt,
+          dto.clientMutationId.toLowerCase(),
+        ]),
+      )
       .digest('hex');
     return { accountId, hash, legacyHash };
   }

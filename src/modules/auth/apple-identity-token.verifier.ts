@@ -10,6 +10,7 @@ const CLOCK_SKEW_SECONDS = 60;
 
 export interface VerifiedAppleIdentity {
   subject: string;
+  issuedAt: number;
   email?: string;
   isPrivateEmail?: boolean;
 }
@@ -91,7 +92,7 @@ export class AppleIdentityTokenVerifier {
         throw invalidIdentityToken();
       }
 
-      return { subject: payload.sub, ...verifiedEmail(payload) };
+      return { subject: payload.sub, issuedAt: payload.iat, ...verifiedEmail(payload) };
     } catch (error) {
       if (error instanceof AppleAuthError) throw error;
       throw invalidIdentityToken();

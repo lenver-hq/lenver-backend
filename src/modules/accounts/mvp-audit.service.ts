@@ -35,6 +35,7 @@ import {
   type MvpIntentReservation,
 } from './mvp-write-intent.service';
 import { AuthService } from '../auth/auth.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 import {
   auditTimestamp as timestamp,
@@ -195,8 +196,10 @@ export class MvpAuditService {
     config: AuthConfig,
     private readonly auth: AuthService,
     private readonly issuer: ProofIssuerDatabaseService,
-    private readonly writeIntents: MvpWriteIntentService =
-      new MvpWriteIntentService(db),
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {
     this.previewKey = createHmac('sha256', config.jwtSecret)
       .update('mvp.audit.preview.v1')
@@ -272,18 +275,45 @@ export class MvpAuditService {
       throw new BadRequestException('Confirm the reviewed change explicitly');
     const terms = this.contextualTerms(principal, key, dto);
     this.assertPreview(principal.userId, terms.input, dto);
-    const id = randomUUID();
+    key = key.toLowerCase();
+    // shortcut: same-key issuance cannot refresh its five-minute proof; add persisted issuance generations before supporting that.
+    const id = this.authorizationId(principal.userId, key);
+    await this.reserve(principal.userId, key, dto, principal);
     await this.auth.contextualProofWork(
       this.issuer,
       principal,
       dto,
       async (client) => {
-        await client.query(
-          `INSERT INTO public.mvp_contextual_authorizations
-          (id, holder, family, method, intent, revision, request_hash, terms, session_expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-          [id, ...terms.params, new Date(principal.expiresAt!)],
+        const receipt = await this.db.query(
+          `SELECT 1 FROM public.idempotency_keys
+           WHERE user_id = $1 AND idempotency_key = $2`,
+          [principal.userId, key],
         );
+        if (receipt.rowCount)
+          throw new ConflictException({ code: 'AUDIT_AUTHORIZATION_CONSUMED' });
+        await this.recoveryEvidence
+          .issueContextualProof(client, {
+            operationRef: `mvp.audit.confirm:${key}`,
+            id,
+            holderId: principal.userId,
+            familyId: principal.familyId!,
+            method: principal.authMethod!,
+            intentId: key,
+            revision: dto.expectedRevision,
+            requestHash: this.requestHash(principal.userId, terms.input, dto),
+            terms: terms.input,
+            deadline: principal.expiresAt!,
+          })
+          .catch((error: unknown) => {
+            if (
+              (error as { constraint?: string })?.constraint ===
+              'mvp_intent_expired'
+            )
+              throw new ConflictException({
+                code: 'INTENT_RESUBMISSION_EXPIRED',
+              });
+            throw error;
+          });
       },
     );
     return { proofId: id };
@@ -326,10 +356,13 @@ export class MvpAuditService {
     dto: MvpAuditConfirmation,
     confirmation?: { proofId?: string },
   ): Promise<AuditReceipt | null> {
+    key = key.toLowerCase();
     const { input, params } = this.contextualTerms(principal, key, dto);
     const requestHash = this.requestHash(principal.userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
     const client = await this.db.getClient();
     let discard = false;
+    let committed = false;
     try {
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -340,6 +373,38 @@ export class MvpAuditService {
         'SELECT public.recover_mvp_contextual_receipt($1,$2,$3,$4,$5,$6,$7) AS receipt',
         params,
       );
+      const evidenceCovered =
+        receipt !== null || confirmation !== undefined
+          ? await this.recoveryEvidence.reserve(
+              operationRef,
+              principal.userId,
+              requestHash,
+              Boolean(receipt),
+              client,
+            )
+          : false;
+      const commitAndConfirm = async (result: AuditReceipt | null) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        if (!result || !evidenceCovered) return result;
+        const previousRevision = (BigInt(result.revision) - 1n).toString();
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          principal.userId,
+          requestHash,
+          {
+            id: result.id,
+            accountId: result.accountId,
+            targetId: input.targetId,
+            action: result.action,
+            previousRevision,
+            revision: result.revision,
+          },
+          result,
+          { previousRevision, revision: result.revision },
+        );
+        return result;
+      };
       if (!receipt && confirmation) {
         if (dto.confirmed !== true)
           throw new BadRequestException(
@@ -366,13 +431,12 @@ export class MvpAuditService {
           },
         );
         if (completed) {
-          await commitFinancialWrite(client, principal);
-          return completed;
+          return await commitAndConfirm(completed);
         }
         const {
           rows: [active],
         } = await client.query<{ revision: string }>(
-          'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+          'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
           [principal.userId, input.accountId],
         );
         if (!active) throw new NotFoundException('Account not found');
@@ -394,19 +458,36 @@ export class MvpAuditService {
             'OCCURRENCE_TIME_REQUIRED',
             'Resolve the ambiguous movements before changing the base',
           );
+        const proofId = confirmation.proofId.toLowerCase();
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
+            principal.userId,
+            requestHash,
+            [proofId, dto.expectedRevision, input],
+            principal.familyId,
+            principal.authMethod,
+          );
         ({
           rows: [{ receipt }],
         } = await client.query<{ receipt: AuditReceipt }>(
-          'SELECT public.apply_mvp_contextual_authorization($1,$2,$3,$4,$5,$6,$7,$8) AS receipt',
-          [confirmation.proofId, ...params],
+          'SELECT public.apply_mvp_contextual_authorization($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS receipt',
+          [
+            proofId,
+            ...params,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
+          ],
         ));
       }
-      await commitFinancialWrite(client, principal);
-      return receipt;
+      return await commitAndConfirm(receipt);
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => {
-        discard = true;
-      });
+      if (!committed)
+        await client.query('ROLLBACK').catch(() => {
+          discard = true;
+        });
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -477,6 +558,17 @@ export class MvpAuditService {
     return createHash('sha256').update(JSON.stringify(terms)).digest('hex');
   }
 
+  private authorizationId(userId: string, key: string) {
+    const bytes = createHash('sha256')
+      .update(`lenver:mvp.audit.authorization:v1:${userId}:${key}`)
+      .digest()
+      .subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
   private assertPreview(
     userId: string,
     input: MvpAuditInput,
@@ -525,7 +617,9 @@ export class MvpAuditService {
     }
     const revision = dto.expectedRevision;
     const hash = this.requestHash(userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
     const client = await this.db.getClient();
+    let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -536,15 +630,43 @@ export class MvpAuditService {
       const {
         rows: [previous],
       } = await client.query<{ request_hash: string; response: AuditReceipt }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [userId, key],
       );
       if (previous) {
         if (previous.request_hash !== hash)
           this.conflict('IDEMPOTENCY_CONFLICT', 'Idempotency key already used');
-        await commitFinancialWrite(client, principal);
-        return previous.response;
       }
+      const evidenceCovered = await this.recoveryEvidence.reserve(
+        operationRef,
+        userId,
+        previous?.request_hash ?? hash,
+        Boolean(previous),
+        client,
+      );
+      const commitAndConfirm = async (response: AuditReceipt) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        if (!evidenceCovered) return response;
+        const previousRevision = (BigInt(response.revision) - 1n).toString();
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          userId,
+          previous?.request_hash ?? hash,
+          {
+            id: response.id,
+            accountId: response.accountId,
+            targetId: input.targetId,
+            action: response.action,
+            previousRevision,
+            revision: response.revision,
+          },
+          response,
+          { previousRevision, revision: response.revision },
+        );
+        return response;
+      };
+      if (previous) return await commitAndConfirm(previous.response);
       const completed = await this.writeIntents.claim<AuditReceipt>(
         client,
         principal,
@@ -557,13 +679,12 @@ export class MvpAuditService {
         },
       );
       if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
+        return await commitAndConfirm(completed);
       }
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
         [userId, input.accountId],
       );
       if (!active) throw new NotFoundException('Account not found');
@@ -577,58 +698,51 @@ export class MvpAuditService {
       const id = randomUUID();
       const params = [
         id,
-        userId,
         input.accountId,
         input.targetId,
         revision,
-        key,
         input.reason,
-      ];
+      ] as const;
       let receipt: AuditReceipt;
       if (isAttributionAction(input.action)) {
         const {
           rows: [version],
-        } = await client.query<AuditReceipt>(
-          `INSERT INTO public.mvp_attribution_versions
-           (id, user_id, account_id, recovery_id, revision, write_key, reason, action, evidence)
-           VALUES ($1,$2,$3,$4,$5::pg_catalog.int8 + 1,$6,$7,$8,$9)
-           RETURNING id, account_id AS "accountId", user_id AS "authorId", action, reason,
-             recovery_id AS "recoveryId", revision::pg_catalog.text, ${timestamp('created_at')} AS "createdAt"`,
+        } = await this.recoveryEvidence.applyFinanceCommand<AuditReceipt>(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          'attribution',
           [...params, input.action, input.evidence ?? null],
         );
         receipt = version;
       } else {
         const {
           rows: [version],
-        } = await client.query<AuditReceipt>(
-          `INSERT INTO public.mvp_movement_versions
-           (id,user_id,account_id,transaction_id,mvp_revision,mvp_write_key,reason,action,
-             amount_minor,description,occurred_at,occurrence_day)
-           SELECT $1,$2,$3,$4,$5::pg_catalog.int8 + 1,$6,$7,$8,COALESCE($9::pg_catalog.int4,t.amount_minor),
-             CASE WHEN $10::pg_catalog.bool THEN NULLIF($11::pg_catalog.text, '') ELSE t.description END,
-             COALESCE($12::pg_catalog.timestamptz,t.occurred_at), CASE WHEN $12 IS NULL THEN t.occurrence_day END
-           FROM public.mvp_effective_movements t WHERE t.user_id = $2 AND t.account_id = $3 AND t.id = $4
-           RETURNING id, account_id AS "accountId", user_id AS "authorId", action, reason, transaction_id AS "transactionId",
-             mvp_revision::pg_catalog.text AS revision, ${timestamp('created_at')} AS "createdAt"`,
-          [
-            ...params,
-            input.action,
-            input.amountMinor ?? null,
-            input.description !== undefined,
-            input.description ?? null,
-            input.occurredAt ?? null,
-          ],
+        } = await this.recoveryEvidence.applyFinanceCommand<AuditReceipt>(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          'refine_occurrence',
+          [...params, input.occurredAt ?? null],
         );
         receipt = version;
       }
-      await client.query(
-        'INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1,$2,$3,$4,$5)',
-        [randomUUID(), userId, key, hash, JSON.stringify(receipt)],
+      await this.recoveryEvidence.applyFinanceCommand(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'receipt',
+        [randomUUID(), receipt],
       );
-      await commitFinancialWrite(client, principal);
-      return receipt;
+      return await commitAndConfirm(receipt);
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!committed) await client.query('ROLLBACK');
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -665,12 +779,27 @@ export class MvpAuditService {
       throw new BadRequestException('Confirm the reviewed change explicitly');
     const input = this.normalize(dto);
     this.assertPreview(userId, input, dto);
-    return this.writeIntents.reserve(principal, key.toLowerCase(), {
-      operation: 'mvp.audit.confirm',
-      targetId: input.targetId,
-      requestHash: this.requestHash(userId, input, dto),
-      terms: this.writeIntentTerms(input, dto),
-    });
+    key = key.toLowerCase();
+    const requestHash = this.requestHash(userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
+    return this.writeIntents.reserve(
+      principal,
+      key,
+      {
+        operation: 'mvp.audit.confirm',
+        targetId: input.targetId,
+        requestHash,
+        terms: this.writeIntentTerms(input, dto),
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          requestHash,
+          existingReceipt,
+          client,
+        ),
+    );
   }
 
   private writeIntentTerms(input: MvpAuditInput, dto: MvpAuditConfirmation) {

@@ -8,6 +8,7 @@ import {
 } from './dto/create-transaction.dto';
 import { MvpWriteIntentService } from '../accounts/mvp-write-intent.service';
 import { TransactionsService } from './transactions.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 describe('TransactionsService', () => {
   interface TestQueryResult {
@@ -52,8 +53,12 @@ describe('TransactionsService', () => {
   let service: TransactionsService;
   let query: jest.Mock<Promise<TestQueryResult>, [string, unknown[]?]>;
   let release: jest.Mock<void, []>;
+  type TestClientQuery = (
+    text: string,
+    params?: unknown[],
+  ) => Promise<TestQueryResult>;
   let getClient: jest.Mock<
-    Promise<{ query: typeof query; release: typeof release }>,
+    Promise<{ query: TestClientQuery; release: typeof release }>,
     []
   >;
 
@@ -61,7 +66,7 @@ describe('TransactionsService', () => {
     query = jest.fn<Promise<TestQueryResult>, [string, unknown[]?]>();
     release = jest.fn<void, []>();
     getClient = jest
-      .fn<Promise<{ query: typeof query; release: typeof release }>, []>()
+      .fn<Promise<{ query: TestClientQuery; release: typeof release }>, []>()
       .mockResolvedValue({
         query: (text: string, params?: unknown[]) =>
           text.startsWith('SELECT public.lenver_lock_holder')
@@ -79,6 +84,18 @@ describe('TransactionsService', () => {
         {
           provide: DatabaseService,
           useValue: { getClient },
+        },
+        {
+          provide: RecoveryWriterEvidenceService,
+          useValue: {
+            reserve: jest.fn().mockResolvedValue(true),
+            authorizeFinancialMutation: jest.fn().mockResolvedValue({
+              termsDigest: '0'.repeat(64),
+              expires: Date.now() + 15_000,
+              mac: Buffer.alloc(32),
+            }),
+            confirm: jest.fn().mockResolvedValue(undefined),
+          },
         },
       ],
     }).compile();
@@ -101,16 +118,38 @@ describe('TransactionsService', () => {
       service.createTransaction(dto, idempotencyKey, userId),
     ).resolves.toEqual(response);
 
-    const idempotencyInsertParameters = query.mock.calls.find(([sql]) =>
-      sql.includes('INSERT INTO public.idempotency_keys'),
-    )?.[1];
-    if (typeof idempotencyInsertParameters?.[4] !== 'string') {
-      throw new Error('Expected a serialized idempotency response');
-    }
-    const storedResponse: unknown = JSON.parse(idempotencyInsertParameters[4]);
-    expect(storedResponse).toEqual(response);
+    const command = query.mock.calls.find(([sql]) =>
+      sql.includes('FROM public.insert_authorized_transaction'),
+    );
+    expect(command?.[1]).toEqual(
+      expect.arrayContaining([`transactions.create:${idempotencyKey}`]),
+    );
     expect(query).toHaveBeenLastCalledWith('COMMIT');
     expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries the whole transaction after a PostgreSQL deadlock', async () => {
+    query
+      .mockRejectedValueOnce({ code: '40P01' })
+      .mockResolvedValueOnce({ rows: [] }) // rollback
+      .mockResolvedValueOnce({ rows: [] }) // advisory lock
+      .mockResolvedValueOnce({ rows: [] }) // idempotency lookup
+      .mockResolvedValueOnce({ rows: [] }) // durable intent
+      .mockResolvedValueOnce({ rows: [{ currency: 'BRL' }] })
+      .mockResolvedValueOnce({ rows: [{ exists: 1 }] })
+      .mockResolvedValueOnce({ rows: [persistenceRecord] })
+      .mockResolvedValueOnce({ rows: [] }) // receipt
+      .mockResolvedValueOnce({ rows: [] }); // commit
+
+    await expect(
+      service.createTransaction(dto, idempotencyKey, userId),
+    ).resolves.toEqual(response);
+
+    expect(getClient).toHaveBeenCalledTimes(2);
+    expect(query.mock.calls.filter(([sql]) => sql === 'ROLLBACK')).toHaveLength(
+      1,
+    );
+    expect(release).toHaveBeenCalledTimes(2);
   });
 
   it('normalizes a legacy snake_case stored response on identical replay', async () => {
@@ -204,11 +243,11 @@ describe('TransactionsService', () => {
 
     await service.createTransaction(dto, idempotencyKey, userId);
     const parameters = query.mock.calls.find(([sql]) =>
-      sql.includes('INSERT INTO public.idempotency_keys'),
+      sql.includes('FROM public.insert_authorized_transaction'),
     )?.[1];
-    if (typeof parameters?.[3] !== 'string') {
-      throw new Error('Expected the request hash insert parameter');
+    if (typeof parameters?.[2] !== 'string') {
+      throw new Error('Expected the request hash command parameter');
     }
-    return parameters[3];
+    return parameters[2];
   }
 });

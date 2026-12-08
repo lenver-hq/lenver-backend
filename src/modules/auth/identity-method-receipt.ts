@@ -1,43 +1,57 @@
 import { ConflictException } from '@nestjs/common';
 import type { DatabaseService } from '../../common/database/database.service';
-import type { PoolClient } from 'pg';
+import type { IdentityWrite } from './identity-sql-writer';
 import type { AuthPrincipal } from './auth.types';
 
-type IdentityMethodAction =
+export type IdentityMethodAction =
   'apple_link' | 'apple_unlink' | 'password_link' | 'password_unlink';
+
+type StoredMethodReceipt = {
+  action: IdentityMethodAction;
+  recovery_request_ref: string | null;
+};
 
 export class IdentityMethodReceipt {
   constructor(
-    private readonly principal: AuthPrincipal,
-    private readonly operationId: string,
-    private readonly action: IdentityMethodAction,
+    readonly principal: AuthPrincipal,
+    readonly operationId: string,
+    readonly action: IdentityMethodAction,
+    readonly requestRef: string,
   ) {}
 
-  async exists(db: Pick<DatabaseService, 'query'>): Promise<boolean> {
+  static async read(
+    db: Pick<DatabaseService, 'query'>,
+    principal: AuthPrincipal,
+    operationId: string,
+  ): Promise<StoredMethodReceipt | undefined> {
     const {
       rows: [receipt],
-    } = await db.query<{ action: IdentityMethodAction }>(
-      `SELECT action FROM public.identity_method_receipts
+    } = await db.query<StoredMethodReceipt>(
+      `SELECT action, recovery_request_ref FROM public.identity_method_receipts
        WHERE user_id = $1 AND family_id = $2 AND operation_id = $3`,
-      this.scope,
+      [principal.userId, principal.familyId, operationId],
     );
-    if (receipt && receipt.action !== this.action) {
-      throw new ConflictException(
-        'Operation ID already used for another action',
-      );
-    }
-    return receipt !== undefined;
+    return receipt;
   }
 
-  async record(client: PoolClient): Promise<void> {
-    await client.query(
-      `INSERT INTO public.identity_method_receipts (user_id, family_id, operation_id, action)
-       VALUES ($1, $2, $3, $4)`,
-      [...this.scope, this.action],
+  async exists(db: Pick<DatabaseService, 'query'>): Promise<boolean> {
+    const receipt = await IdentityMethodReceipt.read(
+      db,
+      this.principal,
+      this.operationId,
     );
+    if (!receipt) return false;
+    if (!receipt.recovery_request_ref && receipt.action === this.action)
+      return true;
+    if (
+      receipt.action !== this.action ||
+      receipt.recovery_request_ref !== this.requestRef
+    )
+      throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
+    return true;
   }
 
-  private get scope() {
-    return [this.principal.userId, this.principal.familyId, this.operationId];
+  async record(write: IdentityWrite): Promise<void> {
+    await write(['record_method', this.principal.familyId!, this.operationId, this.action]);
   }
 }

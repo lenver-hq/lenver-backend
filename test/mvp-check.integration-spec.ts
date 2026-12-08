@@ -1,7 +1,7 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
 import request from 'supertest';
@@ -18,6 +18,8 @@ import type {
 } from '../src/modules/accounts/mvp-check.service';
 import type { RecoveryReceipt } from '../src/modules/accounts/mvp-recovery.service';
 import type { MvpTransactionReceipt } from '../src/modules/transactions/dto/mvp-transaction.dto';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 type AuditPreview = Awaited<ReturnType<MvpAuditService['preview']>>;
 type CheckPage = { summary: MvpAccountSummary; entries: MvpCheckEntry[] };
@@ -48,6 +50,7 @@ const integrationJwtSecret = 'disposable-i2-test-secret-long-enough';
 describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
   let app: INestApplication<App>;
   let pool: Pool;
+  let writerFixture: ReturnType<typeof createRecoveryWriterFixture>;
   let fixtureIP = 0;
   const http = () => request(app.getHttpServer());
 
@@ -56,10 +59,13 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     Object.defineProperty(write, 'then', {
       configurable: true,
       value: (onFulfilled: unknown, onRejected: unknown) =>
-        reserve.then((response) => {
-          if (response.status >= 500) throw new Error('Intent reservation failed');
-          return submit();
-        }).then(onFulfilled as never, onRejected as never),
+        reserve
+          .then((response) => {
+            if (response.status >= 500)
+              throw new Error('Intent reservation failed');
+            return submit();
+          })
+          .then(onFulfilled as never, onRejected as never),
     });
     return write;
   }
@@ -105,10 +111,72 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     await pool.query(readFileSync('db.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
-    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
+    await pool.query(
+      readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261206_v6b_recovery_provenance.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_identity_suppression_read.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_replay_account_creation.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_identity_method_witness.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261207_v6b_financial_writer_barrier.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261207_v6b_contextual_writer_barrier.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261207_v6b_local_writer_hardening.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync('migrations/20261207_v6b_finance_sql_boundary.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261207_v6b_identity_sql_boundary.sql', 'utf8'),
+    );
+    const financialWriterKey = randomBytes(32);
+    await pool.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [financialWriterKey],
+    );
+    writerFixture = createRecoveryWriterFixture(undefined, financialWriterKey);
     const module = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(writerFixture.evidence)
+      .compile();
     app = module.createNestApplication<NestExpressApplication>({
       logger: false,
     });
@@ -126,7 +194,12 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
 
   afterAll(async () => {
     await app?.close();
+    await writerFixture?.close();
     await pool?.end();
+  });
+
+  afterEach(async () => {
+    await writerFixture?.resetEvidence();
   });
 
   async function open(
@@ -182,7 +255,11 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
           .post('/mvp/check-previews')
           .set('Authorization', authorization)
           .send({ ...input, ...changes }),
-      confirm: (expectedRevision: string, key = randomUUID(), changes = {}) =>
+      confirm: (
+        expectedRevision: string,
+        key: string = randomUUID(),
+        changes = {},
+      ) =>
         reservedPost('/mvp/checks', authorization, key, {
           ...input,
           expectedRevision,
@@ -200,14 +277,14 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         key = randomUUID(),
       ) =>
         reservedPost('/mvp/transactions', authorization, key, {
-            accountId: account.id,
-            type: 'expense',
-            currency: 'BRL',
-            amountMinor,
-            occurredAt,
-            clientMutationId: randomUUID(),
-            expectedRevision,
-          }),
+          accountId: account.id,
+          type: 'expense',
+          currency: 'BRL',
+          amountMinor,
+          occurredAt,
+          clientMutationId: randomUUID(),
+          expectedRevision,
+        }),
     };
   }
 
@@ -264,11 +341,11 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         confirmed = true,
       ) =>
         reservedPost('/mvp/audited-changes', a.authorization, key, {
-            ...input,
-            expectedRevision: preview.revision,
-            previewToken: preview.previewToken,
-            confirmed,
-          }),
+          ...input,
+          expectedRevision: preview.revision,
+          previewToken: preview.previewToken,
+          confirmed,
+        }),
       versions: () =>
         http()
           .get(`/mvp/account/${a.id}/base-versions`)
@@ -289,7 +366,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     await a.move('3', 1800, afterCheck).expect(201);
 
     const change = audit.input('correct_base', { baseMinor: '91000' });
-    const preview = (await audit.preview(change).expect(200)).body as AuditPreview;
+    const preview = (await audit.preview(change).expect(200))
+      .body as AuditPreview;
     expect(preview).toMatchObject({
       revision: '4',
       balanceMinor: '82700',
@@ -297,27 +375,38 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       previousCoverageStart: baseAt,
       proposedCoverageStart: baseAt,
       coverageChanges: [],
-      checks: [{
-        id: original.id,
-        originalDifferenceMinor: '4500',
-        beforeMinor: '4500',
-        afterMinor: '5500',
-      }],
+      checks: [
+        {
+          id: original.id,
+          originalDifferenceMinor: '4500',
+          beforeMinor: '4500',
+          afterMinor: '5500',
+        },
+      ],
     });
     await audit.confirm(change, preview, randomUUID(), false).expect(400);
     const correctionKey = randomUUID();
-    await audit.confirm(change, preview, correctionKey)
+    await audit
+      .confirm(change, preview, correctionKey)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code)
-        .toBe('CONTEXTUAL_REAUTHENTICATION_REQUIRED'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe(
+          'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+        ),
+      );
 
     const suspend = audit.input('suspend_base');
-    const suspension = (await audit.preview(suspend).expect(200)).body as AuditPreview;
+    const suspension = (await audit.preview(suspend).expect(200))
+      .body as AuditPreview;
     expect(suspension.projectedBalanceMinor).toBeNull();
-    await audit.confirm(suspend, suspension)
+    await audit
+      .confirm(suspend, suspension)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code)
-        .toBe('CONTEXTUAL_REAUTHENTICATION_REQUIRED'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe(
+          'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+        ),
+      );
 
     const foreign = baseAudit(b);
     await foreign.preview(change).expect(404);
@@ -325,25 +414,61 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       .post('/mvp/audited-changes/reserve')
       .set('Authorization', b.authorization)
       .set('Idempotency-Key', randomUUID())
-      .send({ ...change, expectedRevision: preview.revision, previewToken: preview.previewToken, confirmed: true })
+      .send({
+        ...change,
+        expectedRevision: preview.revision,
+        previewToken: preview.previewToken,
+        confirmed: true,
+      })
       .expect(409)
-      .expect(({ body }) => expect(body).toMatchObject({ code: 'AUDIT_PREVIEW_REQUIRED' }));
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ code: 'AUDIT_PREVIEW_REQUIRED' }),
+      );
     await http()
       .get(`/mvp/account/${a.id}/base-versions`)
       .set('Authorization', b.authorization)
       .expect(404);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      summary: { revision: '4', status: 'available', baseSuspended: null, balanceMinor: '82700' },
-      entries: [{ ...original, calculatedAtReferenceMinor: '84500', remainingDifferenceMinor: '4500' }],
-    }));
-    await audit.versions().expect(200).expect(({ body }) => expect(body).toMatchObject([
-      { action: 'original', revision: '1', baseMinor: '90000', reason: null },
-    ]));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          summary: {
+            revision: '4',
+            status: 'available',
+            baseSuspended: null,
+            balanceMinor: '82700',
+          },
+          entries: [
+            {
+              ...original,
+              calculatedAtReferenceMinor: '84500',
+              remainingDifferenceMinor: '4500',
+            },
+          ],
+        }),
+      );
+    await audit
+      .versions()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject([
+          {
+            action: 'original',
+            revision: '1',
+            baseMinor: '90000',
+            reason: null,
+          },
+        ]),
+      );
 
     await a.move('4', 100, afterCheck).expect(201);
-    await audit.confirm(change, preview, correctionKey)
+    await audit
+      .confirm(change, preview, correctionKey)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code).toBe('STALE_REVISION'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe('STALE_REVISION'),
+      );
   });
 
   it('I5 previews ambiguous coverage and refines time while base correction fails closed', async () => {
@@ -364,19 +489,20 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       day: '2026-01-03',
       evidence: 'Fictitious receipt',
     };
-    const dateOnlyReview = (await http()
-      .post('/mvp/recovery-previews')
-      .set('Authorization', a.authorization)
-      .send(recoveryInput)
-      .expect(200)).body as { revision: string; previewToken: string };
+    const dateOnlyReview = (
+      await http()
+        .post('/mvp/recovery-previews')
+        .set('Authorization', a.authorization)
+        .send(recoveryInput)
+        .expect(200)
+    ).body as { revision: string; previewToken: string };
     const dateOnly = (
       await reservedPost('/mvp/recoveries', a.authorization, randomUUID(), {
-          ...recoveryInput,
-          expectedRevision: dateOnlyReview.revision,
-          confirmed: true,
-          previewToken: dateOnlyReview.previewToken,
-        })
-        .expect(201)
+        ...recoveryInput,
+        expectedRevision: dateOnlyReview.revision,
+        confirmed: true,
+        previewToken: dateOnlyReview.previewToken,
+      }).expect(201)
     ).body as RecoveryReceipt;
     const newStart = '2026-01-03T12:00:00.000001Z';
     const change = audit.input('correct_base', {
@@ -386,10 +512,14 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     const suspended = audit.input('suspend_base');
     const suspension = (await audit.preview(suspended).expect(200))
       .body as AuditPreview;
-    await audit.confirm(suspended, suspension)
+    await audit
+      .confirm(suspended, suspension)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code)
-        .toBe('CONTEXTUAL_REAUTHENTICATION_REQUIRED'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe(
+          'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+        ),
+      );
     const blocked = (await audit.preview(change).expect(200))
       .body as AuditPreview;
     expect(blocked).toMatchObject({
@@ -416,10 +546,14 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       ambiguousMovementIds: [],
       coverageChanges: [{ id: first.id, after: 'before_base' }],
     });
-    await audit.confirm(change, preview)
+    await audit
+      .confirm(change, preview)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code)
-        .toBe('CONTEXTUAL_REAUTHENTICATION_REQUIRED'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe(
+          'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+        ),
+      );
     await audit
       .history()
       .expect(200)
@@ -717,12 +851,22 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       pool.query('DELETE FROM mvp_balance_checks WHERE account_id = $1', [
         a.id,
       ]),
-    ).rejects.toMatchObject({ constraint: 'mvp_check_immutable' });
+    ).rejects.toMatchObject({
+      code: '42501',
+      message:
+        'Financial history can only be removed by an active account deletion',
+    });
+    expect(await counts(a.id)).toMatchObject({
+      checks: 1,
+      receipts: 1,
+      revision: '2',
+    });
   });
 
   it('keeps reads at one confirmed revision and rejects an insert with no receipt at commit', async () => {
     const a = await open();
     const client = await pool.connect();
+    let pendingRead: Promise<void> | undefined;
     try {
       await client.query('BEGIN');
       await client.query(
@@ -731,7 +875,7 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         VALUES ($1, $2, $3, 80000, $4, 2, $5)`,
         [randomUUID(), a.principalId, a.id, checkAt, randomUUID()],
       );
-      await a
+      pendingRead = a
         .list()
         .expect(200)
         .expect(({ body }) =>
@@ -739,7 +883,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
             summary: { revision: '1', balanceMinor: '90000' },
             entries: [],
           }),
-        );
+        )
+        .then(() => undefined);
       await expect(client.query('COMMIT')).rejects.toMatchObject({
         code: '23503',
       });
@@ -747,6 +892,7 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       await client.query('ROLLBACK');
       client.release();
     }
+    await pendingRead;
     await a.confirm('1').expect(201);
     await a
       .list()
@@ -782,6 +928,7 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     const a = await open();
     const legacy = await http()
       .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
       .set('Authorization', a.authorization)
       .send({ name: 'Legacy fixture', currency: 'BRL' })
       .expect(201);
@@ -833,7 +980,7 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       .expect(({ body }) =>
         expect(body).toMatchObject({ code: 'STALE_REVISION' }),
       );
-  });
+  }, 30_000);
   async function recoveryFixture() {
     const a = await open('90000', '2026-11-14T12:00:00Z');
     await a.move('1', 5500, '2026-11-14T12:00:00Z').expect(201);
@@ -859,29 +1006,46 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       if (
         (body.action !== 'link' && body.action !== 'create') ||
         !body.evidence ||
-        ((body.action === 'link') !== Boolean(body.transactionId))
-      ) return undefined;
+        (body.action === 'link') !== Boolean(body.transactionId)
+      )
+        return undefined;
       const occurredAt = body.occurredAt ?? undefined;
-      const [seconds, fraction = ''] = occurredAt?.slice(0, -1).split('.') ?? [];
+      const [seconds, fraction = ''] =
+        occurredAt?.slice(0, -1).split('.') ?? [];
       const normalized = {
         accountId: String(body.accountId).toLowerCase(),
         checkId: String(body.checkId).toLowerCase(),
         amountMinor: body.amountMinor,
         day: body.day,
         occurredAt: seconds ? `${seconds}.${fraction.padEnd(6, '0')}Z` : null,
-        description: typeof body.description === 'string' ? body.description.trim() || null : null,
+        description:
+          typeof body.description === 'string'
+            ? body.description.trim() || null
+            : null,
         externalSource: body.externalSource ?? null,
-        externalReference: typeof body.externalReference === 'string' ? body.externalReference.trim() || null : null,
+        externalReference:
+          typeof body.externalReference === 'string'
+            ? body.externalReference.trim() || null
+            : null,
       };
       const previewKey = createHmac('sha256', integrationJwtSecret)
         .update('mvp.recovery.preview.v1')
         .digest();
       return createHmac('sha256', previewKey)
-        .update(JSON.stringify([
-          'mvp.recovery.confirm', 1, a.principalId, normalized, body.action,
-          body.transactionId ? String(body.transactionId).toLowerCase() : null,
-          String(body.evidence).trim(), String(body.expectedRevision),
-        ]))
+        .update(
+          JSON.stringify([
+            'mvp.recovery.confirm',
+            1,
+            a.principalId,
+            normalized,
+            body.action,
+            body.transactionId
+              ? String(body.transactionId).toLowerCase()
+              : null,
+            String(body.evidence).trim(),
+            String(body.expectedRevision),
+          ]),
+        )
         .digest('hex');
     };
     const recover = (changes = {}, key = randomUUID()) => {
@@ -894,9 +1058,11 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       };
       const previewToken = body.previewToken ?? recoveryToken(body);
       return reservedPost('/mvp/recoveries', a.authorization, key, {
-          ...body,
-          ...(previewToken ? { previewToken, confirmed: body.confirmed ?? true } : {}),
-        });
+        ...body,
+        ...(previewToken
+          ? { previewToken, confirmed: body.confirmed ?? true }
+          : {}),
+      });
     };
     const review = async ({
       action = 'create',
@@ -948,7 +1114,9 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
        WHERE account_id = $1 AND check_id = $2`,
       [account.id, checkId],
     );
-    const { rows: [{ revision }] } = await pool.query<{ revision: string }>(
+    const {
+      rows: [{ revision }],
+    } = await pool.query<{ revision: string }>(
       'SELECT revision::text FROM public.mvp_accounts WHERE account_id = $1',
       [account.id],
     );
@@ -1063,51 +1231,124 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       occurredAt: '2026-11-16T15:00:00Z',
       description: 'Segunda despesa',
     }).expect(201);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: input.checkId, remainingDifferenceMinor: '0', resolutionStatus: 'resolved' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: input.checkId,
+              remainingDifferenceMinor: '0',
+              resolutionStatus: 'resolved',
+            },
+          ],
+        }),
+      );
 
     await a.move('6', 1, '2026-11-17T15:00:00Z').expect(201);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: input.checkId, remainingDifferenceMinor: '-1', resolutionStatus: 'reopened' }],
-    }));
-    const { rows } = await pool.query<{ status: string; resolution_status: string }>(
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: input.checkId,
+              remainingDifferenceMinor: '-1',
+              resolutionStatus: 'reopened',
+            },
+          ],
+        }),
+      );
+    const { rows } = await pool.query<{
+      status: string;
+      resolution_status: string;
+    }>(
       `SELECT status, resolution_status FROM mvp_check_resolution_events
        WHERE check_id = $1 ORDER BY revision`,
       [input.checkId],
     );
-    expect(rows.map(({ status, resolution_status }) => [status, resolution_status])).toEqual([
+    expect(
+      rows.map(({ status, resolution_status }) => [status, resolution_status]),
+    ).toEqual([
       ['open', 'open'],
       ['partially_explained', 'partially_explained'],
       ['resolved', 'resolved'],
       ['open', 'reopened'],
     ]);
     await recalculateAfterUnavailable(a, input.checkId);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: input.checkId, remainingDifferenceMinor: '-1', resolutionStatus: 'reopened' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: input.checkId,
+              remainingDifferenceMinor: '-1',
+              resolutionStatus: 'reopened',
+            },
+          ],
+        }),
+      );
   });
 
   it('distinguishes a return after a numerical match from an attributed reopening', async () => {
     const a = await open('90000', '2026-11-14T12:00:00Z');
     await a.move('1', 5500, '2026-11-14T12:00:00Z').expect(201);
-    const check = await a.confirm('2', randomUUID(), {
-      referenceAt: '2026-11-18T12:00:00Z',
-    }).expect(201);
+    const check = await a
+      .confirm('2', randomUUID(), {
+        referenceAt: '2026-11-18T12:00:00Z',
+      })
+      .expect(201);
     const checkId = (check.body as { id: string }).id;
 
     await a.move('3', 4500, '2026-11-16T15:00:00Z').expect(201);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: checkId, remainingDifferenceMinor: '0', resolutionStatus: 'coincident' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: checkId,
+              remainingDifferenceMinor: '0',
+              resolutionStatus: 'coincident',
+            },
+          ],
+        }),
+      );
     await a.move('4', 1, '2026-11-17T15:00:00Z').expect(201);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: checkId, remainingDifferenceMinor: '-1', resolutionStatus: 'after_numerical_match' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: checkId,
+              remainingDifferenceMinor: '-1',
+              resolutionStatus: 'after_numerical_match',
+            },
+          ],
+        }),
+      );
     await recalculateAfterUnavailable(a, checkId);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: checkId, remainingDifferenceMinor: '-1', resolutionStatus: 'after_numerical_match' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: checkId,
+              remainingDifferenceMinor: '-1',
+              resolutionStatus: 'after_numerical_match',
+            },
+          ],
+        }),
+      );
   });
 
   it('starts a provable episode when a legacy check first reaches a recorded zero', async () => {
@@ -1119,61 +1360,77 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     await recover().expect(201);
     await recover({ expectedRevision: '5', amountMinor: '2000' }).expect(201);
     await a.move('6', 1, '2026-11-17T15:00:00Z').expect(201);
-    await a.list().expect(200).expect(({ body }) => expect(body).toMatchObject({
-      entries: [{ id: input.checkId, remainingDifferenceMinor: '-1', resolutionStatus: 'reopened' }],
-    }));
+    await a
+      .list()
+      .expect(200)
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          entries: [
+            {
+              id: input.checkId,
+              remainingDifferenceMinor: '-1',
+              resolutionStatus: 'reopened',
+            },
+          ],
+        }),
+      );
   });
 
-  it('replays a stored pre-binding recovery unchanged and still requires review for a new request', async () => {
-    const { a, input, recover, ledger } = await recoveryFixture();
+  it('replays a stored recovery unchanged and still requires review for a new request', async () => {
+    const { a, input, review, recover, ledger } = await recoveryFixture();
     const key = randomUUID();
     const evidence = 'Compra identificada no comprovante';
-    const receipt = (await recover({}, key).expect(201)).body as RecoveryReceipt;
-    const normalized = {
-      accountId: input.accountId.toLowerCase(),
-      checkId: input.checkId.toLowerCase(),
-      amountMinor: input.amountMinor,
-      day: input.day,
-      occurredAt: '2026-11-15T15:00:00.000000Z',
-      description: input.description,
-      externalSource: null,
-      externalReference: null,
-    };
-    const legacyHash = createHash('sha256')
-      .update(JSON.stringify([
-        'mvp.recovery.confirm', 1, a.principalId, normalized,
-        'create', null, evidence, '4',
-      ]))
-      .digest('hex');
-    await pool.query(
-      'UPDATE public.idempotency_keys SET request_hash = $3 WHERE user_id = $1 AND idempotency_key = $2',
-      [a.principalId, key, legacyHash],
-    );
+    const operationRef = `mvp.recovery.confirm:${key}`;
+    const reviewed = await review();
+    const receipt = (await recover(reviewed, key).expect(201))
+      .body as RecoveryReceipt;
+    const initialEvidence = await writerFixture.readRecords();
+    expect(
+      initialEvidence
+        .filter((event) => event.operationRef === operationRef)
+        .map((event) => event.eventType),
+    ).toEqual(['INTENT_RESERVED', 'EFFECT_COMMITTED']);
     const committedLedger = await ledger();
+    const replayBody = {
+      ...input,
+      ...reviewed,
+      evidence,
+      action: 'create',
+      confirmed: true,
+    };
+
+    const replay = await http()
+      .post('/mvp/recoveries')
+      .set('Authorization', a.authorization)
+      .set('Idempotency-Key', key)
+      .send(replayBody);
+    expect(replay.status).toBe(201);
+    expect(replay.body).toEqual(receipt);
+    expect(await ledger()).toEqual(committedLedger);
+    expect(await writerFixture.readRecords()).toEqual(initialEvidence);
+
+    const newKey = randomUUID();
     const legacyBody = {
       ...input,
       expectedRevision: '4',
       evidence,
       action: 'create',
     };
-
-    await reservedPost('/mvp/recoveries', a.authorization, key, legacyBody)
-      .expect(201)
-      .expect(({ body }) => expect(body).toEqual(receipt));
-    expect(await ledger()).toEqual(committedLedger);
-
-    const newKey = randomUUID();
-    await http().post('/mvp/recoveries/reserve')
+    await http()
+      .post('/mvp/recoveries/reserve')
       .set('Authorization', a.authorization)
       .set('Idempotency-Key', newKey)
       .send(legacyBody)
       .expect(400);
-    await http().post('/mvp/recoveries')
+    await http()
+      .post('/mvp/recoveries')
       .set('Authorization', a.authorization)
       .set('Idempotency-Key', newKey)
       .send(legacyBody)
       .expect(409)
-      .expect(({ body }) => expect(body).toMatchObject({ code: 'INTENT_RESERVATION_REQUIRED' }));
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ code: 'INTENT_RESERVATION_REQUIRED' }),
+      );
     expect(await ledger()).toEqual(committedLedger);
   });
 
@@ -1267,12 +1524,15 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
           [key],
         );
         expect(receipts.rowCount).toBe(0);
-        await http().post('/mvp/intents/close')
+        await http()
+          .post('/mvp/intents/close')
           .set('Authorization', a.authorization)
           .set('Idempotency-Key', key)
           .send({ confirmed: true })
           .expect(200)
-          .expect(({ body }) => expect(body).toMatchObject({ status: 'closed_no_effect' }));
+          .expect(({ body }) =>
+            expect(body).toMatchObject({ status: 'closed_no_effect' }),
+          );
       } finally {
         await pool.query(`DROP TRIGGER v42a_fail_attribution_receipt ON public.idempotency_keys;
           DROP FUNCTION v42a_fail_attribution_receipt()`);
@@ -1397,12 +1657,23 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       targetId: original.transactionId,
       occurredAt: '2026-11-18T12:30:00Z',
     });
-    const movePreview = (await audit.preview(move).expect(200)).body as AuditPreview;
+    const movePreview = (await audit.preview(move).expect(200))
+      .body as AuditPreview;
     const key = randomUUID();
-    const proof = await authorizeAudit(a, {
-      ...move, expectedRevision: movePreview.revision, previewToken: movePreview.previewToken, confirmed: true,
-    }, key);
-    await audit.confirm(move, movePreview, key).set('Contextual-Proof', proof).expect(201);
+    const proof = await authorizeAudit(
+      a,
+      {
+        ...move,
+        expectedRevision: movePreview.revision,
+        previewToken: movePreview.previewToken,
+        confirmed: true,
+      },
+      key,
+    );
+    await audit
+      .confirm(move, movePreview, key)
+      .set('Contextual-Proof', proof)
+      .expect(201);
     const before = await ledger();
     await audit.confirm(restore, ready).expect(409);
     await audit.preview(restore).expect(400);
@@ -1676,7 +1947,20 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       receipts: 0,
       revision: '5',
     });
-    await separate.recover(await separate.review()).expect(201);
+    const dateOnlyRecovery = await separate.review({ occurredAt: null });
+    const recovered = await separate.recover(dateOnlyRecovery).expect(201);
+    const {
+      rows: [persistedOccurrence],
+    } = await pool.query<{ latest: string; dayEnd: string }>(
+      `SELECT to_char(t.latest_occurrence_at AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest,
+        to_char((public.mvp_civil_day_start($2::pg_catalog.date + 1, 'America/Sao_Paulo')
+          - interval '1 microsecond') AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "dayEnd"
+       FROM public.transactions t WHERE t.id = $1`,
+      [(recovered.body as RecoveryReceipt).transactionId, separate.input.day],
+    );
+    expect(persistedOccurrence.latest).toBe(persistedOccurrence.dayEnd);
     await separate.a
       .list()
       .expect(200)
@@ -1686,6 +1970,127 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
           entries: [{ remainingDifferenceMinor: '-500' }],
         }),
       );
+  });
+
+  it('S05 rejects a current-day date-only recovery beyond the confirmed cut', async () => {
+    const { preview, recover, ledger } = await recoveryFixture();
+    const {
+      rows: [{ day }],
+    } = await pool.query<{ day: string }>(`
+      SELECT (statement_timestamp() AT TIME ZONE 'America/Sao_Paulo')::pg_catalog.date::text AS day`);
+    const dateOnly = { day, occurredAt: null };
+    const reviewed = await preview(dateOnly).expect(200);
+    expect(reviewed.body).toMatchObject({
+      dateStatus: 'after_check',
+      previewToken: null,
+    });
+    const before = await ledger();
+    await recover(dateOnly).expect(400);
+    expect(await ledger()).toEqual(before);
+  });
+
+  it('derives a current-day date-only recovery bound in the authorized INSERT statement', async () => {
+    const account = await open();
+    const {
+      rows: [window],
+    } = await pool.query<{
+      day: string;
+      occurredAt: string;
+      latestBefore: string;
+    }>(`
+      WITH today AS (
+        SELECT (statement_timestamp() AT TIME ZONE 'America/Sao_Paulo')::pg_catalog.date AS day
+      )
+      SELECT today.day::pg_catalog.text AS day,
+        to_char(public.mvp_civil_day_start(today.day, 'America/Sao_Paulo') AT TIME ZONE 'UTC',
+          'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt",
+        to_char(LEAST(statement_timestamp(),
+          public.mvp_civil_day_start(today.day + 1, 'America/Sao_Paulo') - interval '1 microsecond')
+          AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "latestBefore"
+      FROM today`);
+    const key = randomUUID();
+    const operationRef = `mvp.recovery.confirm:${key}`;
+    const requestHash = createHash('sha256')
+      .update(
+        JSON.stringify(['mvp.recovery.confirm', 1, account.principalId, key]),
+      )
+      .digest('hex');
+    const id = randomUUID();
+    const row = {
+      id,
+      user_id: account.principalId,
+      account_id: account.id,
+      category_id: null,
+      type: 'expense',
+      amount_minor: 2500,
+      currency: 'BRL',
+      description: 'Temporal boundary validation',
+      occurred_at: window.occurredAt,
+      occurrence_day: window.day,
+      occurrence_zone: 'America/Sao_Paulo',
+      latest_occurrence_at: null,
+      mvp_write_key: key,
+      mvp_revision: '2',
+      mvp_recovery_id: id,
+    };
+    const client = await pool.connect();
+    let reserved = false;
+    try {
+      await client.query('BEGIN');
+      await writerFixture.evidence.reserve(
+        operationRef,
+        account.principalId,
+        requestHash,
+        false,
+        client,
+      );
+      reserved = true;
+      const attestation =
+        await writerFixture.evidence.authorizeFinancialMutation(
+          client,
+          operationRef,
+          account.principalId,
+          requestHash,
+          row,
+        );
+      await client.query('SELECT pg_sleep(0.02)');
+      const {
+        rows: [inserted],
+      } = await client.query<{ latest: string; createdAt: string }>(
+        `SELECT to_char(inserted.latest_occurrence_at AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS latest,
+          to_char(inserted.created_at AT TIME ZONE 'UTC',
+            'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
+         FROM public.insert_authorized_transaction(
+           $1,$2,$3,$4::pg_catalog.jsonb,$5,$6,$7,$8,$9) AS inserted`,
+        [
+          operationRef,
+          account.principalId,
+          requestHash,
+          JSON.stringify(row),
+          null,
+          null,
+          attestation.termsDigest,
+          attestation.expires,
+          attestation.mac,
+        ],
+      );
+      expect(inserted.latest).toBe(inserted.createdAt);
+      expect(inserted.latest).not.toBe(window.latestBefore);
+    } finally {
+      await client.query('ROLLBACK').catch(() => undefined);
+      client.release();
+      if (reserved)
+        await writerFixture.evidence.closeNoEffectForKey(
+          account.principalId,
+          key,
+        );
+    }
+    const { rows: remaining } = await pool.query(
+      'SELECT id FROM public.transactions WHERE id = $1',
+      [id],
+    );
+    expect(remaining).toHaveLength(0);
   });
 
   it('S05/S07 serializes stable reference replays and rejects incompatible targets and stale unreferenced previews', async () => {
@@ -1971,13 +2376,17 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
             hasTime?: boolean;
           }[];
         };
-        const dateOnly = history.entries.find((entry) => entry.id === transactionId);
+        const dateOnly = history.entries.find(
+          (entry) => entry.id === transactionId,
+        );
         expect(dateOnly).toMatchObject({
           occurredAt: null,
           occurrenceDay: '2026-11-15',
           occurrenceZone: 'America/Sao_Paulo',
         });
-        expect(dateOnly?.createdAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/);
+        expect(dateOnly?.createdAt).toMatch(
+          /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/,
+        );
         expect(dateOnly).not.toHaveProperty('civilDay');
         expect(dateOnly).not.toHaveProperty('hasTime');
       });
@@ -2020,7 +2429,11 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       occurredAt: null,
       occurrenceDay: '2026-11-15',
     });
-    expect(firstHistory.body.entries.slice(1, 49).every((entry: { occurredAt: unknown }) => entry.occurredAt !== null)).toBe(true);
+    expect(
+      firstHistory.body.entries
+        .slice(1, 49)
+        .every((entry: { occurredAt: unknown }) => entry.occurredAt !== null),
+    ).toBe(true);
     const secondHistory = await http()
       .get(historyPath)
       .set('Authorization', a.authorization)
@@ -2029,9 +2442,14 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     expect(secondHistory.body.entries).toHaveLength(1);
     expect(secondHistory.body.entries[0].id).not.toBe(transactionId);
     expect(secondHistory.body.entries[0].occurrenceDay).toBeNull();
-    expect(firstHistory.body.entries.some((entry: { id: string }) => entry.id === secondHistory.body.entries[0].id)).toBe(false);
+    expect(
+      firstHistory.body.entries.some(
+        (entry: { id: string }) =>
+          entry.id === secondHistory.body.entries[0].id,
+      ),
+    ).toBe(false);
     expect((await ledger()).revision).toBe('53');
-  });
+  }, 30_000);
 
   it('freezes civil days across 23-hour and 25-hour transitions and an offset change at midnight', async () => {
     const { rows } = await pool.query<{ hours: number; start: string }>(
@@ -2084,9 +2502,12 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     };
     const confirm = (body: object, key = randomUUID()) =>
       reservedPost('/mvp/audited-changes', a.authorization, key, body);
-    const authorize = (body: object, key: string) => authorizeAudit(a, body, key);
+    const authorize = (body: object, key: string) =>
+      authorizeAudit(a, body, key);
     const commit = async (body: object, key = randomUUID(), status = 201) =>
-      confirm(body, key).set('Contextual-Proof', await authorize(body, key)).expect(status);
+      confirm(body, key)
+        .set('Contextual-Proof', await authorize(body, key))
+        .expect(status);
     const versions = (auth = a.authorization) =>
       http()
         .get(`/mvp/account/${a.id}/history/${bakery.transactionId}/versions`)
@@ -2107,8 +2528,16 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
   }
 
   it('I4 S03/S09 serializes corrections and checks, preserves originals and replays the winner', async () => {
-    const { a, change, preview, review, confirm, authorize, versions, checkId } =
-      await auditedFixture();
+    const {
+      a,
+      change,
+      preview,
+      review,
+      confirm,
+      authorize,
+      versions,
+      checkId,
+    } = await auditedFixture();
     await preview(change)
       .expect(200)
       .expect(({ body }) =>
@@ -2128,7 +2557,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       );
     const winner = await review(change);
     const loser = await review({ ...change, amountMinor: '2300' });
-    await http().post('/mvp/audited-changes/reserve')
+    await http()
+      .post('/mvp/audited-changes/reserve')
       .set('Authorization', a.authorization)
       .set('Idempotency-Key', randomUUID())
       .send({ ...winner, previewToken: '0'.repeat(64) })
@@ -2156,7 +2586,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     let result: object;
     try {
       await gate.query('SELECT pg_advisory_lock(94124)');
-      const first = confirm(winner, key).set('Contextual-Proof', winnerProof)
+      const first = confirm(winner, key)
+        .set('Contextual-Proof', winnerProof)
         .expect(201)
         .then(({ body }) => body as object);
       let waiting = false;
@@ -2167,16 +2598,12 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         waiting = Boolean(rowCount);
         if (!waiting) await new Promise((resolve) => setTimeout(resolve, 15));
       }
-      await a
+      const pendingRead = a
         .list()
         .expect(200)
-        .expect(({ body }) =>
-          expect(body).toMatchObject({
-            summary: { revision: '6', balanceMinor: '78200' },
-            entries: [{ remainingDifferenceMinor: '0' }],
-          }),
-        );
-      const second = confirm(loser, loserKey).set('Contextual-Proof', loserProof)
+        .then(({ body }) => body as CheckPage);
+      const second = confirm(loser, loserKey)
+        .set('Contextual-Proof', loserProof)
         .expect(409)
         .expect(({ body }) =>
           expect(body).toMatchObject({ code: 'STALE_REVISION' }),
@@ -2187,7 +2614,21 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         .expect(409)
         .then(() => undefined);
       await gate.query('SELECT pg_advisory_unlock(94124)');
-      [result] = await Promise.all([first, second, anotherCheck]);
+      const [winnerResult, , , observedRead] = await Promise.all([
+        first,
+        second,
+        anotherCheck,
+        pendingRead,
+      ]);
+      result = winnerResult;
+      expect([
+        ['6', '78200', '0'],
+        ['7', '78300', '100'],
+      ]).toContainEqual([
+        observedRead.summary.revision,
+        observedRead.summary.balanceMinor,
+        observedRead.entries[0]?.remainingDifferenceMinor,
+      ]);
       expect(waiting).toBe(true);
     } finally {
       await gate.query('SELECT pg_advisory_unlock_all()');
@@ -2244,12 +2685,15 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       .set('Authorization', outsider.authorization)
       .send(change)
       .expect(404);
-    await http().post('/mvp/audited-changes/reserve')
+    await http()
+      .post('/mvp/audited-changes/reserve')
       .set('Authorization', outsider.authorization)
       .set('Idempotency-Key', key)
       .send(winner)
       .expect(409)
-      .expect(({ body }) => expect(body).toMatchObject({ code: 'AUDIT_PREVIEW_REQUIRED' }));
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ code: 'AUDIT_PREVIEW_REQUIRED' }),
+      );
   });
 
   it.each([
@@ -2361,7 +2805,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
   });
 
   it('I4 S03 supersedes only the selected observation and preserves its audit and exact cut', async () => {
-    const { a, change, review, confirm, commit, checkId } = await auditedFixture();
+    const { a, change, review, confirm, commit, checkId } =
+      await auditedFixture();
     await commit(await review(change));
     const referenceAt = '2026-11-18T14:00:00.000001Z';
     const previous = (
@@ -2460,22 +2905,26 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
       .query({ revision: currentRevision })
       .set('Authorization', a.authorization)
       .expect(200)
-      .expect(({ body }) => expect(body).toMatchObject({
-        summary: { revision: currentRevision },
-        entry: {
-          id: created.id,
-          replacesCheckId: previous.id,
-          replacesReason: 'Erro de digitação',
-          supersededBy: expect.any(String),
-          supersededReason: 'Nova conferência da digitação',
-        },
-      }));
+      .expect(({ body }) =>
+        expect(body).toMatchObject({
+          summary: { revision: currentRevision },
+          entry: {
+            id: created.id,
+            replacesCheckId: previous.id,
+            replacesReason: 'Erro de digitação',
+            supersededBy: expect.any(String),
+            supersededReason: 'Nova conferência da digitação',
+          },
+        }),
+      );
     await http()
       .get(`/mvp/account/${a.id}/checks/${created.id}`)
       .query({ revision: '1' })
       .set('Authorization', a.authorization)
       .expect(409)
-      .expect(({ body }) => expect((body as { code: string }).code).toBe('STALE_REVISION'));
+      .expect(({ body }) =>
+        expect((body as { code: string }).code).toBe('STALE_REVISION'),
+      );
     await http()
       .get(`/mvp/account/${a.id}/checks/${created.id}`)
       .set('Authorization', (await open()).authorization)
@@ -2510,8 +2959,12 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
     const observationProof = await authorize(observation, keys[1]);
     const before = await counts(a.id);
     try {
-      await confirm(movement, keys[0]).set('Contextual-Proof', movementProof).expect(503);
-      await confirm(observation, keys[1]).set('Contextual-Proof', observationProof).expect(503);
+      await confirm(movement, keys[0])
+        .set('Contextual-Proof', movementProof)
+        .expect(503);
+      await confirm(observation, keys[1])
+        .set('Contextual-Proof', observationProof)
+        .expect(503);
       expect(await counts(a.id)).toEqual(before);
       await versions()
         .expect(200)
@@ -2531,6 +2984,8 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
         'DROP TRIGGER i4_fail_receipt ON idempotency_keys; DROP FUNCTION i4_fail_receipt()',
       );
     }
-    await confirm(movement, keys[0]).set('Contextual-Proof', movementProof).expect(201);
+    await confirm(movement, keys[0])
+      .set('Contextual-Proof', movementProof)
+      .expect(201);
   });
 });

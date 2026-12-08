@@ -1,10 +1,17 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { readFileSync } from 'fs';
+import { generateKeyPairSync, randomBytes, randomUUID } from 'crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
+import { DatabaseService } from '../src/common/database/database.service';
+import { PostgresRecoveryProvenanceObserver } from '../src/modules/recovery/recovery-postgres-observer';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { LocalRecoveryEvidenceStore } from '../src/modules/recovery/recovery-evidence';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
@@ -25,6 +32,8 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
   let pool: Pool;
   let firstAccessToken: string;
   let secondAccessToken: string;
+  let fixtureEvidenceRoot: string;
+  let fixtureEvidenceDb: DatabaseService;
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
@@ -47,11 +56,79 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
     await pool.query(readFileSync('db.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
-    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
+    await pool.query(
+      readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261206_v6b_recovery_provenance.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_identity_suppression_read.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_replay_account_creation.sql',
+        'utf8',
+      ),
+    );
+    await pool.query(
+      readFileSync(
+        'migrations/20261206_v6b_identity_method_witness.sql',
+        'utf8',
+      ),
+    );
 
+    for (const migration of [
+      'migrations/20261207_v6b_financial_writer_barrier.sql',
+      'migrations/20261207_v6b_contextual_writer_barrier.sql',
+      'migrations/20261207_v6b_local_writer_hardening.sql',
+      'migrations/20261207_v6b_finance_sql_boundary.sql',
+      'migrations/20261207_v6b_identity_sql_boundary.sql',
+    ]) {
+      await pool.query(readFileSync(migration, 'utf8'));
+    }
+    const financialWriterKey = randomBytes(32);
+    await pool.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [financialWriterKey],
+    );
+
+    fixtureEvidenceRoot = mkdtempSync(join(tmpdir(), 'lenver-accounts-jk-'));
+    const evidenceKeys = generateKeyPairSync('ed25519');
+    const pinKeys = generateKeyPairSync('ed25519');
+    const store = new LocalRecoveryEvidenceStore({
+      evidencePath: join(fixtureEvidenceRoot, 'events', 'records.jsonl'),
+      trustedHeadPath: join(fixtureEvidenceRoot, 'head', 'trusted.json'),
+      pinnedHeadPath: join(fixtureEvidenceRoot, 'pin', 'pinned.json'),
+      environmentId: `lenver-accounts-test-${randomUUID()}`,
+      publicKey: evidenceKeys.publicKey,
+      privateKey: evidenceKeys.privateKey,
+      pinnedHeadPublicKey: pinKeys.publicKey,
+      pinnedHeadPrivateKey: pinKeys.privateKey,
+    });
+    fixtureEvidenceDb = new DatabaseService();
+    const observer = new PostgresRecoveryProvenanceObserver(fixtureEvidenceDb);
+    const evidence = new RecoveryWriterEvidenceService({
+      store,
+      provenance: (client) => observer.observe(client),
+      referenceKey: randomBytes(32),
+      financialWriterKey,
+    });
     const module = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(evidence)
+      .compile();
     app = module.createNestApplication();
     app.useGlobalPipes(
       new ValidationPipe({
@@ -107,6 +184,10 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
     expect(firstAccounts).toEqual([first, second]);
     expect(secondAccounts).toEqual([foreign]);
     expect(firstAccounts.every((account) => !('userId' in account))).toBe(true);
+    await request(app.getHttpServer())
+      .get('/mvp/intents/pending')
+      .set('Authorization', `Bearer ${firstAccessToken}`)
+      .expect(200, { intents: [] });
   });
 
   it.each([
@@ -123,6 +204,7 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
   ])('rejects invalid account creation %j', async (body) => {
     await request(app.getHttpServer())
       .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
       .set('Authorization', `Bearer ${firstAccessToken}`)
       .send(body)
       .expect(400);
@@ -149,13 +231,17 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
   });
 
   afterAll(async () => {
-    await app.close();
-    await pool.end();
+    await app?.close();
+    await fixtureEvidenceDb?.onModuleDestroy();
+    await pool?.end();
+    if (fixtureEvidenceRoot)
+      rmSync(fixtureEvidenceRoot, { recursive: true, force: true });
   });
 
   async function createAccount(token: string, name: string) {
     const response = await request(app.getHttpServer())
       .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
       .set('Authorization', `Bearer ${token}`)
       .send({ name, currency: 'BRL' })
       .expect(201);

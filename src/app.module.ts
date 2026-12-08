@@ -7,9 +7,18 @@ import { RequestLoggingMiddleware } from './common/logging/request-logging.middl
 import { AppController } from './app.controller';
 import { AuthModule } from './modules/auth/auth.module';
 import { AccountsModule } from './modules/accounts/accounts.module';
+import { DeletionsModule } from './modules/deletions/deletions.module';
+import { RecoveryModule } from './modules/recovery/recovery.module';
 
 @Module({
-  imports: [DatabaseModule, AuthModule, AccountsModule, TransactionsModule],
+  imports: [
+    DatabaseModule,
+    AuthModule,
+    AccountsModule,
+    TransactionsModule,
+    DeletionsModule,
+    RecoveryModule,
+  ],
   controllers: [AppController],
   providers: [
     {

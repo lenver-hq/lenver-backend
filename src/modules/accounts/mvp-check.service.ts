@@ -25,6 +25,7 @@ import {
   MvpWriteIntentService,
   type MvpIntentReservation,
 } from './mvp-write-intent.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 export interface MvpCheckReceipt extends MvpCheckInput {
   id: string;
@@ -127,8 +128,10 @@ const checksSql = `
 export class MvpCheckService {
   constructor(
     private readonly db: DatabaseService,
-    private readonly writeIntents: MvpWriteIntentService =
-      new MvpWriteIntentService(db),
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {}
 
   async preview(userId: string, dto: MvpCheckInput) {
@@ -253,6 +256,7 @@ export class MvpCheckService {
     const input = this.normalize(dto);
     const hash = this.requestHash(userId, input, dto.expectedRevision);
     const terms = { ...input, expectedRevision: dto.expectedRevision };
+    const operationRef = `mvp.check.confirm:${key}`;
     if (receiptOnly) {
       return lookupMvpReceipt<MvpCheckReceipt>(
         this.db,
@@ -263,6 +267,7 @@ export class MvpCheckService {
       );
     }
     const client = await this.db.getClient();
+    let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -276,7 +281,7 @@ export class MvpCheckService {
         request_hash: string;
         response: MvpCheckReceipt;
       }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [userId, key],
       );
       if (receipt) {
@@ -287,9 +292,41 @@ export class MvpCheckService {
             message: 'Idempotency key already used for another request',
           });
         }
-        await commitFinancialWrite(client, principal);
-        return receipt.response;
       }
+      const requestHash = receipt?.request_hash ?? hash;
+      const evidenceCovered = await this.recoveryEvidence.reserve(
+        operationRef,
+        userId,
+        requestHash,
+        Boolean(receipt),
+      );
+      const commitAndConfirm = async (response: MvpCheckReceipt) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        if (!evidenceCovered) return response;
+        const previousRevision = (BigInt(response.revision) - 1n).toString();
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          userId,
+          requestHash,
+          {
+            id: response.id,
+            accountId: response.accountId,
+            observedMinor: response.observedMinor,
+            referenceAt: response.referenceAt,
+            baseConfirmedAt: response.baseConfirmedAt,
+            originalCalculatedMinor: response.originalCalculatedMinor,
+            originalDifferenceMinor: response.originalDifferenceMinor,
+            createdAt: response.createdAt,
+            previousRevision,
+            revision: response.revision,
+          },
+          response,
+          { previousRevision, revision: response.revision },
+        );
+        return response;
+      };
+      if (receipt) return await commitAndConfirm(receipt.response);
 
       const completed = await this.writeIntents.claim<MvpCheckReceipt>(
         client,
@@ -303,14 +340,13 @@ export class MvpCheckService {
         },
       );
       if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
+        return await commitAndConfirm(completed);
       }
 
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
         [userId, input.accountId],
       );
       if (!active) {
@@ -323,28 +359,33 @@ export class MvpCheckService {
       if (active.revision !== dto.expectedRevision) this.stale();
       const {
         rows: [created],
-      } = await client.query<MvpCheckReceipt>(
-        `INSERT INTO public.mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
-         VALUES ($1, $2, $3, $4, $5, $6::pg_catalog.int8 + 1, $7) RETURNING ${receiptFields}`,
+      } = await this.recoveryEvidence.applyFinanceCommand<MvpCheckReceipt>(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'check',
         [
           randomUUID(),
-          userId,
           input.accountId,
           input.observedMinor,
           input.referenceAt,
           active.revision,
-          key,
         ],
       );
-      await client.query(
-        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
-        [randomUUID(), userId, key, hash, JSON.stringify(created)],
+      await this.recoveryEvidence.applyFinanceCommand(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'receipt',
+        [randomUUID(), created],
       );
-      await commitFinancialWrite(client, principal);
-      return created;
+      return await commitAndConfirm(created);
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!committed) await client.query('ROLLBACK');
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -379,17 +420,44 @@ export class MvpCheckService {
       throw new BadRequestException('Revision is outside the supported range');
     const input = this.normalize(dto);
     const terms = { ...input, expectedRevision: dto.expectedRevision };
-    return this.writeIntents.reserve(principal, key.toLowerCase(), {
-      operation: 'mvp.check.confirm',
-      targetId: input.accountId,
-      requestHash: this.requestHash(userId, input, dto.expectedRevision),
-      terms,
-    });
+    key = key.toLowerCase();
+    const requestHash = this.requestHash(userId, input, dto.expectedRevision);
+    const operationRef = `mvp.check.confirm:${key}`;
+    return this.writeIntents.reserve(
+      principal,
+      key,
+      {
+        operation: 'mvp.check.confirm',
+        targetId: input.accountId,
+        requestHash,
+        terms,
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          requestHash,
+          existingReceipt,
+          client,
+        ),
+    );
   }
 
-  private requestHash(userId: string, input: MvpCheckInput, expectedRevision: string) {
+  private requestHash(
+    userId: string,
+    input: MvpCheckInput,
+    expectedRevision: string,
+  ) {
     return createHash('sha256')
-      .update(JSON.stringify(['mvp.check.confirm', 1, userId, input, expectedRevision]))
+      .update(
+        JSON.stringify([
+          'mvp.check.confirm',
+          1,
+          userId,
+          input,
+          expectedRevision,
+        ]),
+      )
       .digest('hex');
   }
 

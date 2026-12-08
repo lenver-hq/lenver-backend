@@ -1,12 +1,16 @@
 import { Controller, Get, ServiceUnavailableException } from '@nestjs/common';
 import { DatabaseService } from './common/database/database.service';
 import { COMPATIBILITY_SCHEMA_VERSION } from './common/database/schema-compatibility';
+import { RecoveryAdmissionService } from './modules/recovery/recovery-admission';
 
 const READINESS_QUERY_TIMEOUT_MILLISECONDS = 1_500;
 
 @Controller()
 export class AppController {
-  constructor(private readonly database: DatabaseService) {}
+  constructor(
+    private readonly database: DatabaseService,
+    private readonly recoveryAdmission: RecoveryAdmissionService,
+  ) {}
 
   @Get()
   getServiceStatus() {
@@ -25,6 +29,8 @@ export class AppController {
 
   @Get('ready')
   async getReadiness() {
+    if (!(await this.recoveryAdmission.isOpen()))
+      throw new ServiceUnavailableException({ status: 'not_ready' });
     try {
       const result = await this.database.queryWithTimeout<{ version: string }>(
         'SELECT version FROM public.lenver_schema_version WHERE singleton = true',

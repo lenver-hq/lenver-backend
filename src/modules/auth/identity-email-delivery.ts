@@ -1,12 +1,9 @@
-import {
-  BadRequestException,
-  Injectable,
-  ServiceUnavailableException,
-} from '@nestjs/common';
+import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { constants } from 'fs';
 import { lstat, writeFile } from 'fs/promises';
 import { isAbsolute, join } from 'path';
+import { assertSyntheticIdentityEmail } from '../../common/synthetic-staging';
 
 export type EmailPurpose = 'verify' | 'recover' | 'add_password';
 const subjects: Record<EmailPurpose, string> = {
@@ -16,14 +13,7 @@ const subjects: Record<EmailPurpose, string> = {
 };
 
 export function assertSyntheticDeviceDevelopmentEmail(email: string): void {
-  if (
-    process.env.LENVER_DEVICE_DEVELOPMENT === '1' &&
-    !email.toLowerCase().endsWith('@example.test')
-  ) {
-    throw new BadRequestException(
-      'DeviceDevelopment accepts synthetic @example.test email addresses only',
-    );
-  }
+  assertSyntheticIdentityEmail(email);
 }
 
 @Injectable()

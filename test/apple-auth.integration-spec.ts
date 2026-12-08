@@ -1,6 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createDecipheriv, createHash } from 'crypto';
+import { createDecipheriv, createHash, randomBytes } from 'crypto';
 import { readFileSync } from 'fs';
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
 import { IdentityDatabaseService } from '../src/common/database/database.service';
@@ -12,15 +12,19 @@ import {
   AppleAuthorizationExchange,
   AppleTokenService,
 } from '../src/modules/auth/apple-token.service';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
 const encryptionKey = Buffer.alloc(32, 11);
 const nonce = 'n'.repeat(43);
+jest.setTimeout(20_000);
 
 describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
   let app: INestApplication<App>;
   let pool: Pool;
+  let recovery: ReturnType<typeof createRecoveryWriterFixture>;
   let nextIp = 1;
   const exchangeAuthorizationCode = jest.fn<
     Promise<AppleAuthorizationExchange>,
@@ -51,6 +55,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
     await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'));
     // Keep these Apple-focused fixtures independent from email delivery.
     await pool.query(`
       CREATE FUNCTION fixture_verify_password() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -62,7 +68,27 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       FOR EACH ROW EXECUTE FUNCTION fixture_verify_password()
     `);
 
+    for (const migration of [
+      '20261206_v6b_recovery_provenance.sql',
+      '20261206_v6b_identity_suppression_read.sql',
+      '20261206_v6b_identity_method_witness.sql',
+      '20261206_v6b_replay_account_creation.sql',
+      '20261206_v6b_deletion_proof_witness.sql',
+      '20261206_v6b_deletion_acceptance_witness.sql',
+      '20261207_v6b_financial_writer_barrier.sql',
+      '20261207_v6b_contextual_writer_barrier.sql',
+      '20261207_v6b_local_writer_hardening.sql',
+      '20261207_v6b_finance_sql_boundary.sql',
+      '20261207_v6b_identity_sql_boundary.sql',
+    ]) {
+      await pool.query(readFileSync(`migrations/${migration}`, 'utf8'));
+    }
+    const financialWriterKey = randomBytes(32);
+    await pool.query('INSERT INTO public.financial_writer_evidence_key (key_bytes) VALUES ($1)', [financialWriterKey]);
+    recovery = createRecoveryWriterFixture(undefined, financialWriterKey);
     const module = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(recovery.evidence)
       .overrideProvider(AppleTokenService)
       .useValue({ exchangeAuthorizationCode })
       .compile();
@@ -82,10 +108,20 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
     await app.init();
   });
 
-  beforeEach(() => exchangeAuthorizationCode.mockReset());
+  beforeEach(() => {
+    exchangeAuthorizationCode.mockReset();
+    jest.spyOn(globalThis, 'fetch').mockRejectedValue(
+      new Error('Live traffic is forbidden'),
+    );
+  });
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await recovery?.resetEvidence();
+  });
 
   afterAll(async () => {
     await app?.close();
+    await recovery?.close();
     await pool?.end();
   });
 
@@ -96,11 +132,13 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         refreshToken: 'apple-refresh-first',
         email: 'relay@privaterelay.appleid.com',
         isPrivateEmail: true,
+        issuedAt: Math.floor(Date.now() / 1000),
       })
       .mockResolvedValueOnce({
         subject: 'apple-existing-subject',
         refreshToken: 'apple-refresh-second',
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       });
 
     const first = authBody((await postApple('first')).body as unknown);
@@ -211,6 +249,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       subject: 'apple-concurrent-subject',
       refreshToken: 'apple-concurrent-refresh',
       isPrivateEmail: false,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
 
     const responses = await Promise.all([
@@ -253,7 +292,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           .expect(201)
       ).body as unknown,
     );
-    const userId = accessTokenClaims(registered.accessToken).sub;
+    const userId = accessTokenSubject(registered.accessToken);
     const passwordSession = await snapshotLinkedState(
       pool,
       'apple-link-subject',
@@ -267,11 +306,13 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         refreshToken: 'apple-link-refresh-first',
         email: 'relay@privaterelay.appleid.com',
         isPrivateEmail: true,
+        issuedAt: Math.floor(Date.now() / 1000),
       })
       .mockResolvedValueOnce({
         subject: 'apple-link-subject',
         refreshToken: 'apple-link-refresh-second',
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       });
 
     await postAppleLink(registered.accessToken, 'link-first').expect(204);
@@ -282,7 +323,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
     );
     expect(firstLinked.sessions).toEqual(passwordSession.sessions);
     await pool.query(
-      `UPDATE auth_identities SET revoked_at = now(),
+      `UPDATE auth_identities SET revoked_at = clock_timestamp() - interval '2 seconds',
          last_provider_validation_at = TIMESTAMPTZ '2026-01-01 00:00:00+00'
        WHERE provider = 'apple' AND provider_subject = $1`,
       ['apple-link-subject'],
@@ -374,6 +415,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       refreshToken: 'apple-email-link-refresh',
       email: 'link-email-owner@example.com',
       isPrivateEmail: false,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
 
     await postAppleLink(first.accessToken, 'email-link').expect(204);
@@ -423,6 +465,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       subject: 'apple-owned-by-first',
       refreshToken: 'apple-owned-refresh',
       isPrivateEmail: false,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
 
     await postAppleLink(first.accessToken, 'owner').expect(204);
@@ -463,6 +506,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       subject: 'apple-link-race-subject',
       refreshToken: 'apple-link-race-refresh',
       isPrivateEmail: false,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
 
     const responses = await Promise.all([
@@ -538,10 +582,13 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           [`apple:${subject}`],
         )
       ).rows[0].key;
-      checkout = jest
-        .spyOn(app.get(IdentityDatabaseService), 'getClient')
-        .mockResolvedValueOnce(firstClient)
-        .mockResolvedValueOnce(secondClient);
+      const identityDb = app.get(IdentityDatabaseService);
+      const getClient = identityDb.getClient.bind(identityDb);
+      checkout = jest.spyOn(identityDb, 'getClient');
+      if (linkFirst) checkout.mockImplementationOnce(getClient);
+      checkout.mockResolvedValueOnce(firstClient);
+      if (!linkFirst) checkout.mockImplementationOnce(getClient);
+      checkout.mockResolvedValueOnce(secondClient);
       await pool.query(`
         CREATE FUNCTION test_block_apple_identity_insert()
         RETURNS trigger LANGUAGE plpgsql AS $$
@@ -562,6 +609,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         subject,
         refreshToken: `refresh-${subject}`,
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       });
 
       firstResponse = (
@@ -571,7 +619,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       ).then((response) => response);
       void firstResponse.catch(() => undefined);
       await waitForAdvisoryWait(pool, firstPid, blockerPid, String(lockKey));
-      expect(checkout).toHaveBeenCalledTimes(1);
+      expect(checkout).toHaveBeenCalledTimes(linkFirst ? 2 : 1);
       secondResponse = (
         linkFirst
           ? postApple(`second-${subject}`)
@@ -579,7 +627,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       ).then((response) => response);
       void secondResponse.catch(() => undefined);
       await waitForAdvisoryWait(pool, secondPid, firstPid, appleKey);
-      expect(checkout).toHaveBeenCalledTimes(2);
+      expect(checkout).toHaveBeenCalledTimes(3);
       await blocker.query('COMMIT');
       const [first, second] = await Promise.all([
         firstResponse,
@@ -674,9 +722,10 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       refreshToken: 'rollback-first',
       email: 'before@example.com',
       isPrivateEmail: true,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
     await postAppleLink(registered.accessToken, 'rollback-first').expect(204);
-    const userId = accessTokenClaims(registered.accessToken).sub;
+    const userId = accessTokenSubject(registered.accessToken);
     await pool.query(
       `UPDATE auth_identities
        SET revoked_at = TIMESTAMPTZ '2026-01-01 00:00:00+00',
@@ -707,8 +756,11 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       const pid = (
         await client.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
       ).rows[0].pid;
+      const identityDb = app.get(IdentityDatabaseService);
+      const getClient = identityDb.getClient.bind(identityDb);
       checkout = jest
-        .spyOn(app.get(IdentityDatabaseService), 'getClient')
+        .spyOn(identityDb, 'getClient')
+        .mockImplementationOnce(getClient)
         .mockResolvedValueOnce(client);
       const execute = client.query.bind(client) as <
         Row extends QueryResultRow = QueryResultRow,
@@ -724,7 +776,8 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         if (statement === 'COMMIT') phases.push('commit-start');
         try {
           const result = await execute<QueryResultRow>(sql, values);
-          if (statement.startsWith('UPDATE public.auth_identities')) {
+          if (statement.includes('apply_attested_identity_command') &&
+            JSON.parse(String(values?.[3]))[0][0] === 'relink_apple_identity') {
             phases.push('update-completed');
             transactionState = (
               await pool.query<{ state: string }>(
@@ -773,6 +826,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         refreshToken: 'rollback-second',
         email: 'after@example.com',
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       });
       const response = await postAppleLink(
         registered.accessToken,
@@ -807,7 +861,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         before.identity[0].last_provider_validation_at!.getTime(),
       );
       expect(exchangeAuthorizationCode).toHaveBeenCalledTimes(2);
-      expect(checkout).toHaveBeenCalledTimes(1);
+      expect(checkout).toHaveBeenCalledTimes(2);
       await expect(
         snapshotLinkedState(pool, 'apple-rollback-subject', userId),
       ).resolves.toEqual(before);
@@ -867,6 +921,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
           : 'apple-subject-two',
         refreshToken: `refresh-${code}`,
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       }),
     );
     const lockKey = 730_404;
@@ -899,9 +954,13 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       const blockerPid = (
         await blocker.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
       ).rows[0].pid;
+      const identityDb = app.get(IdentityDatabaseService);
+      const getClient = identityDb.getClient.bind(identityDb);
       checkout = jest
-        .spyOn(app.get(IdentityDatabaseService), 'getClient')
+        .spyOn(identityDb, 'getClient')
+        .mockImplementationOnce(getClient)
         .mockResolvedValueOnce(clients[0])
+        .mockResolvedValueOnce(clients[1])
         .mockResolvedValueOnce(clients[1]);
       querySpies.push(...clients.map((client) => jest.spyOn(client, 'query')));
       await pool.query(`
@@ -949,7 +1008,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       ).then((response) => response);
       void secondResponse.catch(() => undefined);
       await waitForBackendLock(pool, pids[1], pids[0]);
-      expect(checkout).toHaveBeenCalledTimes(2);
+      expect(checkout).toHaveBeenCalledTimes(3);
       await blocker.query('SELECT pg_advisory_unlock($1)', [lockKey]);
       const winnerPid = pids[0];
       await waitForAdvisoryWait(
@@ -964,9 +1023,9 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       expect(responses[loserIndex].status).toBe(409);
       expect(responses[1 - loserIndex].status).toBe(204);
       const insertIndex = querySpies[loserIndex].mock.calls.findIndex(
-        ([sql]) =>
-          typeof sql === 'string' &&
-          sql.trim().startsWith('INSERT INTO public.auth_identities'),
+        ([sql, values]) =>
+          typeof sql === 'string' && sql.includes('apply_attested_identity_command') &&
+          JSON.parse(String((values as unknown[] | undefined)?.[3]))[0][0] === 'create_apple_identity',
       );
       expect(insertIndex).toBeGreaterThanOrEqual(0);
       await expect(
@@ -1097,6 +1156,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       refreshToken: 'apple-collision-refresh',
       email: 'collision@example.com',
       isPrivateEmail: false,
+      issuedAt: Math.floor(Date.now() / 1000),
     });
 
     const response = await postApple('collision').expect(409);
@@ -1128,10 +1188,11 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
     expect(JSON.stringify(unavailable.body)).not.toContain('provider detail');
   });
 
-  it('lets users.email resolve an Apple signup versus password registration race', async () => {
+  it('serializes Apple signup and password registration for the same email', async () => {
     const lockKey = 730_401;
     const blocker = await pool.connect();
     let appleResponse: Promise<request.Response> | undefined;
+    let passwordResponse: Promise<request.Response> | undefined;
 
     await pool.query(`
       CREATE FUNCTION test_block_apple_user_insert()
@@ -1156,24 +1217,23 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         refreshToken: 'apple-race-refresh',
         email: 'race@example.com',
         isPrivateEmail: false,
+        issuedAt: Math.floor(Date.now() / 1000),
       });
 
       appleResponse = postApple('race').then((response) => response);
-      await waitForBlockedUserInsert(pool);
-
-      const registration = await request(app.getHttpServer())
+      const applePid = await waitForBlockedSignup(pool, lockKey);
+      passwordResponse = request(app.getHttpServer())
         .post('/auth/register')
         .set('X-Forwarded-For', `198.51.100.${nextIp++}`)
         .send({ email: 'race@example.com', password: 'correct horse' })
-        .expect(201);
-      const winningUserId = accessTokenClaims(
-        authBody(registration.body as unknown).accessToken,
-      ).sub;
+        .then((response) => response);
+      await waitForBlockedSignup(pool, lockKey, applePid);
 
       await blocker.query('COMMIT');
-      const apple = await appleResponse;
-      expect(apple.status).toBe(409);
-      expect(apple.body).toMatchObject({ code: 'ACCOUNT_LINK_REQUIRED' });
+      const [apple, password] = await Promise.all([appleResponse, passwordResponse]);
+      expect(apple.status).toBe(200);
+      expect(password.status).toBe(409);
+      const winningUserId = accessTokenClaims(authBody(apple.body as unknown).accessToken).sub;
 
       const users = await pool.query<{
         id: string;
@@ -1183,7 +1243,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
       ]);
       expect(users.rows).toHaveLength(1);
       expect(users.rows[0].id).toBe(winningUserId);
-      expect(users.rows[0].password_hash).toMatch(/^scrypt\$/);
+      expect(users.rows[0].password_hash).toBeNull();
       const identities = await pool.query(
         `
           SELECT 1 FROM auth_identities
@@ -1191,11 +1251,11 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
         `,
         ['apple-race-subject', winningUserId],
       );
-      expect(identities.rowCount).toBe(0);
+      expect(identities.rowCount).toBe(1);
     } finally {
       await blocker.query('ROLLBACK').catch(() => undefined);
       blocker.release();
-      if (appleResponse) await appleResponse.catch(() => undefined);
+      await Promise.allSettled([appleResponse, passwordResponse]);
       await pool.query(`
         DROP TRIGGER IF EXISTS test_block_apple_user_insert ON users;
         DROP FUNCTION IF EXISTS test_block_apple_user_insert();
@@ -1260,6 +1320,12 @@ function accessTokenClaims(token: string): Record<string, unknown> {
   return claims;
 }
 
+function accessTokenSubject(token: string): string {
+  const subject = accessTokenClaims(token).sub;
+  if (typeof subject !== 'string') throw new Error('Access token subject missing');
+  return subject;
+}
+
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
 }
@@ -1318,31 +1384,21 @@ async function waitForAdvisoryWait(
   );
 }
 
-async function waitForBlockedUserInsert(pool: Pool): Promise<void> {
-  return waitForBlockedQuery(pool, 'INSERT INTO public.users');
-}
-
-async function waitForBlockedQuery(
-  pool: Pool,
-  queryFragment: string,
-  minimum = 1,
-): Promise<void> {
-  for (let attempt = 0; attempt < 200; attempt += 1) {
-    const blocked = await pool.query<{ count: number }>(
-      `
-        SELECT COUNT(*)::int AS count
-        FROM pg_stat_activity
-        WHERE datname = current_database()
-          AND pid <> pg_backend_pid()
-          AND wait_event_type = 'Lock'
-          AND query LIKE $1
-      `,
-      [`%${queryFragment}%`],
+async function waitForBlockedSignup(pool: Pool, fixtureKey: number, applePid?: number): Promise<number> {
+  const deadline = Date.now() + 5_000;
+  do {
+    const { rows: [waiter] } = await pool.query<{ pid: number }>(
+      `SELECT l.pid FROM pg_locks l
+       WHERE l.locktype = 'advisory' AND NOT l.granted
+         AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+         AND CASE WHEN $2::int IS NULL THEN l.classid = 0 AND l.objid = $1 AND l.objsubid = 1
+                  ELSE $2 = ANY(pg_blocking_pids(l.pid)) END`,
+      [fixtureKey, applePid ?? null],
     );
-    if (blocked.rows[0].count >= minimum) return;
+    if (waiter) return waiter.pid;
     await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  throw new Error(`Timed out waiting for database barrier: ${queryFragment}`);
+  } while (Date.now() < deadline);
+  throw new Error('Expected a signup to wait for its advisory lock');
 }
 
 async function snapshotLinkedState(

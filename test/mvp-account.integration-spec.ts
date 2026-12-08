@@ -1,7 +1,7 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
 import request from 'supertest';
@@ -9,18 +9,28 @@ import type { Request, Response } from 'express';
 import { tap } from 'rxjs';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
+import { AuthService } from '../src/modules/auth/auth.service';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
 const coverageStart = '2026-01-01T12:00:00.000001Z';
 const opening = { coverageStart, referenceZone: 'America/Sao_Paulo' };
+const fixturePassword = 'disposable fake password';
 
 describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
   let pool: Pool;
   let app: INestApplication<App>;
+  const financialWriterKey = randomBytes(32);
+  let recoveryFixture: ReturnType<typeof createRecoveryWriterFixture>;
   let legacyAuth: string;
   let legacyId: string;
-  let legacyMove: Record<string, unknown>;
+  let legacyMove: Record<string, unknown> & {
+    description?: string;
+    occurredAt: string;
+    clientMutationId: string;
+  };
   let legacyReceipt: unknown;
   let legacyRows: unknown;
   const legacyKey = randomUUID();
@@ -40,12 +50,12 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     pool = new Pool({ connectionString: databaseUrl });
     const {
       rows: [db],
-    } = await pool.query<{ current_database: string }>(
-      'SELECT current_database()',
+    } = await pool.query<{ current_database: string; encoding: string }>(
+      "SELECT current_database(), current_setting('server_encoding') AS encoding",
     );
-    if (!db.current_database.endsWith('_test')) {
+    if (!db.current_database.endsWith('_test') || db.encoding !== 'UTF8') {
       throw new Error(
-        'Integration tests require a disposable database ending in _test',
+        'Integration tests require a disposable UTF-8 database ending in _test',
       );
     }
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
@@ -63,16 +73,16 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       readFileSync('migrations/20261127_identity_session.sql', 'utf8'),
     );
 
-    const authority = readFileSync('migrations/20261202_er03_p04.sql', 'utf8');
-    const sessionRoutines = authority.match(
-      /CREATE OR REPLACE FUNCTION public.lenver_lock_holder[\s\S]*?(?=CREATE TABLE public.lenver_environment)/,
-    )?.[0];
-    if (!sessionRoutines) throw new Error('The product session routines are missing');
-    await pool.query(sessionRoutines.replace(/^GRANT.*?;$/gm, ''));
-
+    recoveryFixture = createRecoveryWriterFixture(
+      undefined,
+      financialWriterKey,
+    );
     const module = await Test.createTestingModule({
       imports: [AppModule],
-    }).compile();
+    })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(recoveryFixture.evidence)
+      .compile();
     app = module.createNestApplication<NestExpressApplication>({
       logger: false,
     });
@@ -87,22 +97,21 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     app.useGlobalInterceptors({
       intercept(context, next) {
         const exchange = context.switchToHttp();
-        return next.handle().pipe(tap(() => {
-          if (exchange.getRequest<Request>().get('X-S06-Response-Loss') === '1') {
-            exchange.getResponse<Response>().destroy();
-          }
-        }));
+        return next.handle().pipe(
+          tap(() => {
+            if (
+              exchange.getRequest<Request>().get('X-S06-Response-Loss') === '1'
+            ) {
+              exchange.getResponse<Response>().destroy();
+            }
+          }),
+        );
       },
     });
     await app.listen(0, '127.0.0.1');
 
-    legacyAuth = await register();
-    const legacy = await http()
-      .post('/accounts')
-      .set('Authorization', legacyAuth)
-      .send({ name: 'Fictícia anterior', currency: 'BRL' })
-      .expect(201);
-    legacyId = (legacy.body as { id: string }).id;
+    const legacy = await seedLegacyAccount('Fictícia anterior');
+    legacyId = legacy.id;
     legacyMove = {
       accountId: legacyId,
       type: 'expense',
@@ -118,7 +127,10 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       occurredAt: '2026-11-18T12:00:00Z',
       clientMutationId: randomUUID(),
     };
-    legacyCoffeeReceipt = await seedLegacyTransaction(legacyCoffeeKey, legacyCoffee);
+    legacyCoffeeReceipt = await seedLegacyTransaction(
+      legacyCoffeeKey,
+      legacyCoffee,
+    );
     legacyRows = await readLegacyRows();
     expect(legacyRows).toHaveLength(2);
     await pool.query(
@@ -137,11 +149,21 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       readFileSync('migrations/20261123_recover_mvp_expenses.sql', 'utf8'),
     );
     await seedAndUpgradeI3();
+    legacyAuth = await loginLegacy(legacy.email);
   });
 
-  async function seedLegacyTransaction(key: string, terms: Record<string, unknown>) {
+  async function seedLegacyTransaction(
+    key: string,
+    terms: Record<string, unknown>,
+  ) {
     const id = randomUUID();
-    const { rows: [write] } = await pool.query<{ userId: string; createdAt: string; occurredAt: string }>(
+    const {
+      rows: [write],
+    } = await pool.query<{
+      userId: string;
+      createdAt: string;
+      occurredAt: string;
+    }>(
       `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
        SELECT $1, user_id, id, 'expense', $3, 'BRL', $4 FROM accounts WHERE id = $2
        RETURNING user_id AS "userId",
@@ -149,15 +171,30 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
          to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "occurredAt"`,
       [id, terms.accountId, terms.amountMinor, terms.occurredAt],
     );
-    const requestHash = createHash('sha256').update(JSON.stringify({
-      accountId: terms.accountId, categoryId: null, type: terms.type,
-      amountMinor: terms.amountMinor, currency: terms.currency, description: null,
-      occurredAt: terms.occurredAt, clientMutationId: terms.clientMutationId,
-    })).digest('hex');
+    const requestHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          accountId: terms.accountId,
+          categoryId: null,
+          type: terms.type,
+          amountMinor: terms.amountMinor,
+          currency: terms.currency,
+          description: null,
+          occurredAt: terms.occurredAt,
+          clientMutationId: terms.clientMutationId,
+        }),
+      )
+      .digest('hex');
     const receipt = {
-      id, accountId: terms.accountId, categoryId: null, type: terms.type,
-      amountMinor: terms.amountMinor, currency: terms.currency, description: null,
-      occurredAt: write.occurredAt, createdAt: write.createdAt,
+      id,
+      accountId: terms.accountId,
+      categoryId: null,
+      type: terms.type,
+      amountMinor: terms.amountMinor,
+      currency: terms.currency,
+      description: null,
+      occurredAt: write.occurredAt,
+      createdAt: write.createdAt,
     };
     await pool.query(
       'INSERT INTO idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1,$2,$3,$4,$5)',
@@ -167,20 +204,8 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
   }
 
   async function seedAndUpgradeI3() {
-    const auth = await register();
-    const accountResponse = await http()
-      .post('/accounts')
-      .set('Authorization', auth)
-      .send({ name: 'Conta pessoal', currency: 'BRL' })
-      .expect(201);
-    const account = accountResponse.body as { id: string };
-    const {
-      rows: [owner],
-    } = await pool.query<{ user_id: string }>(
-      'SELECT user_id FROM accounts WHERE id = $1',
-      [account.id],
-    );
-    const principalId = owner.user_id;
+    const account = await seedLegacyAccount('Conta pessoal');
+    const { user_id: principalId } = account;
     const cut = '2026-11-18T12:00:00.000001Z';
     const checkId = randomUUID();
     const checkKey = randomUUID();
@@ -268,9 +293,24 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       'migrations/20261202_er03_p05.sql',
       'migrations/20261203_v44b_durable_intents.sql',
       'migrations/20261205_v5_legacy_writer_fence.sql',
+      'migrations/20261205_v6a_coordinated_deletion.sql',
+      'migrations/20261206_v6b_recovery_provenance.sql',
+      'migrations/20261206_v6b_identity_suppression_read.sql',
+      'migrations/20261206_v6b_replay_account_creation.sql',
+      'migrations/20261206_v6b_identity_method_witness.sql',
+      'migrations/20261207_v6b_financial_writer_barrier.sql',
+      'migrations/20261207_v6b_contextual_writer_barrier.sql',
+      'migrations/20261207_v6b_local_writer_hardening.sql',
+      'migrations/20261207_v6b_finance_sql_boundary.sql',
+      'migrations/20261207_v6b_identity_sql_boundary.sql',
     ]) {
       await pool.query(readFileSync(migration, 'utf8'));
     }
+    await pool.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [financialWriterKey],
+    );
+    const auth = await loginLegacy(account.email);
     await http()
       .get(`/mvp/account/${account.id}/base-versions`)
       .set('Authorization', auth)
@@ -318,8 +358,41 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
 
   afterAll(async () => {
     await app?.close();
+    await recoveryFixture?.close();
     await pool?.end();
   });
+
+  async function seedLegacyAccount(name: string) {
+    const email = `${randomUUID()}@example.test`;
+    // Seed historical rows before the J/K provenance migration is available.
+    const passwordHash = await app
+      .get(AuthService)
+      .hashPassword(fixturePassword);
+    const userId = randomUUID();
+    await pool.query(
+      `INSERT INTO users (id, email, password_hash, email_verified_at)
+       VALUES ($1, $2, $3, clock_timestamp())`,
+      [userId, email, passwordHash],
+    );
+    const {
+      rows: [account],
+    } = await pool.query<{ id: string; user_id: string }>(
+      `INSERT INTO accounts (id, user_id, name, currency)
+       VALUES ($1, $2, $3, 'BRL')
+       RETURNING id, user_id`,
+      [randomUUID(), userId, name],
+    );
+    return { ...account, email };
+  }
+
+  async function loginLegacy(email: string) {
+    const response = await http()
+      .post('/auth/login')
+      .set('X-Forwarded-For', `192.0.2.${++fixtureIP}`)
+      .send({ email, password: fixturePassword })
+      .expect(200);
+    return `Bearer ${(response.body as { accessToken: string }).accessToken}`;
+  }
 
   it.each([
     '0',
@@ -513,17 +586,22 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     try {
       const email = `${randomUUID()}@example.test`;
       const auth = await register(email);
-      const { rows: [owner] } = await pool.query<{ id: string }>(
+      const {
+        rows: [owner],
+      } = await pool.query<{ id: string }>(
         'SELECT id FROM users WHERE email = $1',
         [email],
       );
       const accountResponse = await http()
         .post('/accounts')
+        .set('Idempotency-Key', randomUUID())
         .set('Authorization', auth)
         .send({ name: 'Conta legada sintética', currency: 'BRL' })
         .expect(201);
       const accountId = (accountResponse.body as { id: string }).id;
-      const { rows: [accountOwner] } = await pool.query<{ user_id: string }>(
+      const {
+        rows: [accountOwner],
+      } = await pool.query<{ user_id: string }>(
         'SELECT user_id FROM accounts WHERE id = $1',
         [accountId],
       );
@@ -589,10 +667,11 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         referenceZone: 'America/Sao_Paulo',
         accountId,
       };
-      const history = () => http()
-        .get(`/mvp/account/${accountId}/history`)
-        .set('Authorization', auth)
-        .expect(200);
+      const history = () =>
+        http()
+          .get(`/mvp/account/${accountId}/history`)
+          .set('Authorization', auth)
+          .expect(200);
       expect((await history()).body).toMatchObject({
         summary: { status: 'base_required', balanceMinor: null },
         entries: [
@@ -600,6 +679,23 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
           { id: before[0].movement.id, coverage: 'no_base' },
         ],
       });
+      await pool.query(
+        'ALTER TABLE public.transactions DISABLE TRIGGER mvp_transaction_writes_disabled',
+      );
+      try {
+        await http()
+          .post('/mvp/account-previews')
+          .set('Authorization', auth)
+          .send(terms)
+          .expect(409)
+          .expect(({ body }) =>
+            expect(body).toMatchObject({ code: 'LEGACY_ADOPTION_INELIGIBLE' }),
+          );
+      } finally {
+        await pool.query(
+          'ALTER TABLE public.transactions ENABLE TRIGGER mvp_transaction_writes_disabled',
+        );
+      }
       await http()
         .post('/mvp/account-previews')
         .set('Authorization', auth)
@@ -610,6 +706,7 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       const otherAuth = await register(otherEmail);
       const otherAccount = await http()
         .post('/accounts')
+        .set('Idempotency-Key', randomUUID())
         .set('Authorization', otherAuth)
         .send({ name: 'Conta de outro titular', currency: 'BRL' })
         .expect(201);
@@ -629,7 +726,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         [inconsistentId, missingReceiptId, mismatchedReceiptId, owner.id],
       );
       const inconsistentMove = await postMove(auth, randomUUID(), {
-        ...covered, accountId: inconsistentId, clientMutationId: randomUUID(),
+        ...covered,
+        accountId: inconsistentId,
+        clientMutationId: randomUUID(),
       }).expect(201);
       await pool.query(
         "UPDATE transactions SET occurred_at = '-infinity' WHERE id = $1",
@@ -637,7 +736,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       );
       const mismatchedKey = randomUUID();
       await postMove(auth, mismatchedKey, {
-        ...covered, accountId: mismatchedReceiptId, clientMutationId: randomUUID(),
+        ...covered,
+        accountId: mismatchedReceiptId,
+        clientMutationId: randomUUID(),
       }).expect(201);
       await pool.query(
         `UPDATE idempotency_keys
@@ -650,28 +751,31 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
          VALUES ($1, $2, $3, 'expense', 100, 'BRL', $4)`,
         [randomUUID(), owner.id, missingReceiptId, covered.occurredAt],
       );
-      const readFinancialState = async () => (
-        await pool.query(
-          `WITH holders AS (SELECT id FROM users WHERE email IN ($1, $2))
+      const readFinancialState = async () =>
+        (
+          await pool.query(
+            `WITH holders AS (SELECT id FROM users WHERE email IN ($1, $2))
            SELECT
              (SELECT jsonb_agg(a ORDER BY a.id) FROM accounts a WHERE a.user_id IN (SELECT id FROM holders)) AS accounts,
              (SELECT jsonb_agg(m ORDER BY m.account_id) FROM mvp_accounts m WHERE m.user_id IN (SELECT id FROM holders)) AS bases,
              (SELECT jsonb_agg(t ORDER BY t.id) FROM transactions t WHERE t.user_id IN (SELECT id FROM holders)) AS movements,
              (SELECT jsonb_agg(c ORDER BY c.id) FROM categories c WHERE c.user_id IN (SELECT id FROM holders)) AS categories,
              (SELECT jsonb_agg(i ORDER BY i.id) FROM idempotency_keys i WHERE i.user_id IN (SELECT id FROM holders)) AS receipts`,
-          [email, otherEmail],
-        )
-      ).rows[0];
-      const reserve = (key: string, input = terms) => http()
-        .post('/mvp/account/reserve')
-        .set('Authorization', auth)
-        .set('Idempotency-Key', key)
-        .send(input);
-      const confirm = (key: string, input = terms) => http()
-        .post('/mvp/account')
-        .set('Authorization', auth)
-        .set('Idempotency-Key', key)
-        .send(input);
+            [email, otherEmail],
+          )
+        ).rows[0];
+      const reserve = (key: string, input = terms) =>
+        http()
+          .post('/mvp/account/reserve')
+          .set('Authorization', auth)
+          .set('Idempotency-Key', key)
+          .send(input);
+      const confirm = (key: string, input = terms) =>
+        http()
+          .post('/mvp/account')
+          .set('Authorization', auth)
+          .set('Idempotency-Key', key)
+          .send(input);
       const financialBefore = await readFinancialState();
       for (const [id, status] of [
         [(otherAccount.body as { id: string }).id, 404],
@@ -690,18 +794,24 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         await reserve(key, input).expect(200);
         const response = await confirm(key, input).expect(status);
         if (status === 409) {
-          expect(response.body).toMatchObject({ code: 'LEGACY_ADOPTION_INELIGIBLE' });
+          expect(response.body).toMatchObject({
+            code: 'LEGACY_ADOPTION_INELIGIBLE',
+          });
         }
         expect(await readFinancialState()).toEqual(financialBefore);
       }
       const adoptionKey = randomUUID();
-      const lookup = (token = auth) => http().post('/mvp/account/receipt')
-        .set('Authorization', token)
-        .set('Idempotency-Key', adoptionKey)
-        .send(terms);
-      await confirm(adoptionKey).expect(409).expect(({ body }) =>
-        expect(body).toMatchObject({ code: 'INTENT_RESERVATION_REQUIRED' }),
-      );
+      const lookup = (token = auth) =>
+        http()
+          .post('/mvp/account/receipt')
+          .set('Authorization', token)
+          .set('Idempotency-Key', adoptionKey)
+          .send(terms);
+      await confirm(adoptionKey)
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'INTENT_RESERVATION_REQUIRED' }),
+        );
       const reservation = await reserve(adoptionKey).expect(200);
       expect(reservation.body).toMatchObject({
         intent: {
@@ -713,8 +823,12 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         },
       });
       await reserve(adoptionKey).expect(200, reservation.body);
-      await reserve(adoptionKey, { ...terms, accountId: usdAccountId }).expect(409);
-      await confirm(adoptionKey, { ...terms, accountId: usdAccountId }).expect(409);
+      await reserve(adoptionKey, { ...terms, accountId: usdAccountId }).expect(
+        409,
+      );
+      await confirm(adoptionKey, { ...terms, accountId: usdAccountId }).expect(
+        409,
+      );
       expect(await readFinancialState()).toEqual(financialBefore);
 
       await pool.query(`
@@ -736,8 +850,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       await lookup().expect(200, { receipt: null });
 
       const [, first] = await Promise.all([
-        expect(confirm(adoptionKey).set('X-S06-Response-Loss', '1'))
-          .rejects.toHaveProperty('code', 'ECONNRESET'),
+        expect(
+          confirm(adoptionKey).set('X-S06-Response-Loss', '1'),
+        ).rejects.toHaveProperty('code', 'ECONNRESET'),
         confirm(adoptionKey).expect(201),
       ]);
       await confirm(adoptionKey).expect(201, first.body);
@@ -770,9 +885,13 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         bases: [{ user_id: owner.id, account_id: accountId, revision: 1 }],
       });
       expect(adopted.bases).toHaveLength(1);
-      expect(adopted.receipts).toHaveLength(financialBefore.receipts.length + 1);
+      expect(adopted.receipts).toHaveLength(
+        financialBefore.receipts.length + 1,
+      );
       expect(await readLegacySnapshot()).toEqual(before);
-      const { rows: [adoptionReceipt] } = await pool.query<{ count: number }>(
+      const {
+        rows: [adoptionReceipt],
+      } = await pool.query<{ count: number }>(
         'SELECT count(*)::int AS count FROM idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [owner.id, adoptionKey],
       );
@@ -808,11 +927,17 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     process.env.LENVER_LEGACY_ADOPTION_ENABLED = '1';
     try {
       const auth = await register();
-      const { body: account } = await http().post('/accounts')
+      const { body: account } = await http()
+        .post('/accounts')
+        .set('Idempotency-Key', randomUUID())
         .set('Authorization', auth)
         .send({ name: 'Conta sintética concorrente', currency: 'BRL' })
         .expect(201);
-      const before = { ...legacyCoffee, accountId: account.id, clientMutationId: randomUUID() };
+      const before = {
+        ...legacyCoffee,
+        accountId: account.id,
+        clientMutationId: randomUUID(),
+      };
       const beforeKey = randomUUID();
       await postMove(auth, beforeKey, before).expect(201);
       await pool.query(
@@ -823,7 +948,11 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
          ) WHERE idempotency_key = $1`,
         [beforeKey],
       );
-      const racingMove = { ...before, clientMutationId: randomUUID(), amountMinor: 200 };
+      const racingMove = {
+        ...before,
+        clientMutationId: randomUUID(),
+        amountMinor: 200,
+      };
       const racingKey = randomUUID();
       const [adoption, writer] = await Promise.all([
         open(auth, randomUUID(), {
@@ -846,10 +975,12 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
            (SELECT count(*)::int FROM idempotency_keys WHERE idempotency_key = $2) AS racing_receipts`,
         [account.id, racingKey],
       );
-      expect(rows).toEqual([{
-        movements: writerCommitted ? 2 : 1,
-        racing_receipts: writerCommitted ? 1 : 0,
-      }]);
+      expect(rows).toEqual([
+        {
+          movements: writerCommitted ? 2 : 1,
+          racing_receipts: writerCommitted ? 1 : 0,
+        },
+      ]);
     } finally {
       delete process.env.LENVER_LEGACY_ADOPTION_ENABLED;
     }
@@ -858,43 +989,71 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
   it('fences direct SQL inserts by the restricted finance role during S06 adoption', async () => {
     const email = `${randomUUID()}@example.test`;
     const auth = await register(email);
-    const { body: account } = await http().post('/accounts')
+    const { body: account } = await http()
+      .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
       .set('Authorization', auth)
       .send({ name: 'Conta sintética SQL', currency: 'BRL' })
       .expect(201);
-    const { rows: [owner] } = await pool.query<{ id: string }>(
-      'SELECT id FROM users WHERE email = $1', [email],
+    const {
+      rows: [owner],
+    } = await pool.query<{ id: string }>(
+      'SELECT id FROM users WHERE email = $1',
+      [email],
     );
     const adoption = await pool.connect();
     const writer = await pool.connect();
     try {
       await writer.query('SET ROLE lenver_finance');
-      const { rows: [effective] } = await writer.query(
+      const {
+        rows: [effective],
+      } = await writer.query(
         `SELECT current_user AS role, pg_backend_pid() AS pid,
                 has_table_privilege('public.transactions', 'INSERT') AS can_insert,
                 has_table_privilege('public.transactions', 'UPDATE') AS can_update,
                 has_table_privilege('public.transactions', 'DELETE') AS can_delete`,
       );
       expect(effective).toMatchObject({
-        role: 'lenver_finance', can_insert: true, can_update: false, can_delete: false,
+        role: 'lenver_finance',
+        can_insert: false,
+        can_update: false,
+        can_delete: false,
       });
+      await expect(
+        writer.query(
+          `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
+         VALUES ($1, $2, $3, 'expense', 100, 'BRL', $4)`,
+          [randomUUID(), owner.id, account.id, legacyCoffee.occurredAt],
+        ),
+      ).rejects.toMatchObject({ code: '42501' });
+      await writer.query('RESET ROLE');
       await adoption.query('BEGIN');
       await adoption.query('SELECT lenver_lock_holder($1)', [owner.id]);
-      await adoption.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [account.id]);
-      const attempt = writer.query(
-        `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
+      await adoption.query('SELECT id FROM accounts WHERE id = $1 FOR UPDATE', [
+        account.id,
+      ]);
+      const attempt = writer
+        .query(
+          `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
          VALUES ($1, $2, $3, 'expense', 100, 'BRL', $4)`,
-        [randomUUID(), owner.id, account.id, legacyCoffee.occurredAt],
-      ).then(() => ({ inserted: true }), (error: unknown) => error);
+          [randomUUID(), owner.id, account.id, legacyCoffee.occurredAt],
+        )
+        .then(
+          () => ({ inserted: true }),
+          (error: unknown) => error,
+        );
       try {
         const deadline = Date.now() + 2000;
         let blocked = false;
         while (!blocked && Date.now() < deadline) {
-          const { rows: [observation] } = await adoption.query(
-            'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked', [effective.pid],
+          const {
+            rows: [observation],
+          } = await adoption.query(
+            'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked',
+            [effective.pid],
           );
           blocked = observation.blocked === true;
-          if (!blocked) await new Promise(resolve => setTimeout(resolve, 20));
+          if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
         }
         expect(blocked).toBe(true);
         await adoption.query(
@@ -904,17 +1063,23 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
         );
         await adoption.query('COMMIT');
         expect(await attempt).toMatchObject({
-          code: '23514', constraint: 'mvp_transaction_writes_disabled',
+          code: '23514',
+          constraint: 'mvp_transaction_writes_disabled',
         });
-        const { rowCount } = await pool.query('SELECT 1 FROM transactions WHERE account_id = $1', [account.id]);
+        const { rowCount } = await pool.query(
+          'SELECT 1 FROM transactions WHERE account_id = $1',
+          [account.id],
+        );
         expect(rowCount).toBe(0);
         await writer.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
         try {
-          await expect(writer.query(
-            `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
+          await expect(
+            writer.query(
+              `INSERT INTO transactions (id, user_id, account_id, type, amount_minor, currency, occurred_at)
              VALUES ($1, $2, $3, 'expense', 100, 'BRL', $4)`,
-            [randomUUID(), owner.id, account.id, legacyCoffee.occurredAt],
-          )).rejects.toMatchObject({ code: '25000' });
+              [randomUUID(), owner.id, account.id, legacyCoffee.occurredAt],
+            ),
+          ).rejects.toMatchObject({ code: '25000' });
         } finally {
           await writer.query('ROLLBACK');
         }
@@ -926,6 +1091,286 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       await writer.query('RESET ROLE');
       writer.release();
       adoption.release();
+    }
+  });
+
+  it('serializes maintenance writes on the holder and keeps changes atomic', async () => {
+    const email = `${randomUUID()}@example.test`;
+    const auth = await register(email);
+    await http()
+      .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
+      .set('Authorization', auth)
+      .send({ name: 'Conta sintética de barreira', currency: 'BRL' })
+      .expect(201);
+    const {
+      rows: [owner],
+    } = await pool.query<{ id: string }>(
+      'SELECT id FROM users WHERE email = $1',
+      [email],
+    );
+    const adoption = await pool.connect();
+    const writer = await pool.connect();
+    const insertedId = randomUUID();
+    const rolledBackId = randomUUID();
+    let attempt: Promise<unknown> | undefined;
+    try {
+      const {
+        rows: [effective],
+      } = await writer.query('SELECT pg_backend_pid() AS pid');
+      const { rows: uncoveredWriters } = await writer.query(
+        `WITH expected(table_name, trigger_name, trigger_type) AS (
+           VALUES
+             ('public.accounts'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.transactions'::pg_catalog.regclass, 'a_mvp_acquire_transaction_holder', 7),
+             ('public.idempotency_keys'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_accounts'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_balance_checks'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_expense_recoveries'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_movement_versions'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_base_versions'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_attribution_versions'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.auth_identities'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.refresh_sessions'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.identity_method_receipts'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.identity_email_proofs'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.identity_password_changes'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31),
+             ('public.mvp_contextual_authorizations'::pg_catalog.regclass, 'a_lenver_acquire_holder', 31)
+         )
+         SELECT expected.table_name::pg_catalog.text AS table_name
+         FROM expected
+         WHERE NOT EXISTS (
+           SELECT 1 FROM pg_catalog.pg_trigger t
+           WHERE t.tgrelid = expected.table_name
+             AND t.tgname = expected.trigger_name
+             AND t.tgtype::pg_catalog.int4 = expected.trigger_type
+             AND t.tgenabled IN ('O', 'A')
+             AND NOT t.tgisinternal
+         )
+         ORDER BY table_name`,
+      );
+      expect(uncoveredWriters).toEqual([]);
+
+      await writer.query('BEGIN');
+      await adoption.query('BEGIN');
+      await adoption.query('SELECT public.lenver_lock_holder($1)', [owner.id]);
+      attempt = writer.query(
+        `INSERT INTO public.accounts (id, user_id, name, currency)
+         VALUES ($1, $2, 'Conta SQL sintética', 'BRL')`,
+        [insertedId, owner.id],
+      );
+      const deadline = Date.now() + 2000;
+      let blocked = false;
+      while (!blocked && Date.now() < deadline) {
+        const {
+          rows: [observation],
+        } = await adoption.query(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked',
+          [effective.pid],
+        );
+        blocked = observation.blocked === true;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await adoption.query('COMMIT');
+      await attempt;
+      await writer.query('COMMIT');
+
+      await writer.query('BEGIN');
+      await adoption.query('BEGIN');
+      await adoption.query('SELECT public.lenver_lock_holder($1)', [owner.id]);
+      attempt = writer.query(
+        "UPDATE public.accounts SET name = 'Conta SQL atualizada' WHERE id = $1",
+        [
+          (
+            await pool.query<{ id: string }>(
+              'SELECT id FROM public.accounts WHERE user_id = $1 ORDER BY id LIMIT 1',
+              [owner.id],
+            )
+          ).rows[0].id,
+        ],
+      );
+      const updateDeadline = Date.now() + 2000;
+      blocked = false;
+      while (!blocked && Date.now() < updateDeadline) {
+        const {
+          rows: [observation],
+        } = await adoption.query(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked',
+          [effective.pid],
+        );
+        blocked = observation.blocked === true;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await adoption.query('COMMIT');
+      await attempt;
+      await writer.query('COMMIT');
+
+      await writer.query('BEGIN');
+      await writer.query(
+        `INSERT INTO public.accounts (id, user_id, name, currency)
+         VALUES ($1, $2, 'Conta SQL revertida', 'BRL')`,
+        [rolledBackId, owner.id],
+      );
+      await writer.query('ROLLBACK');
+
+      await writer.query('RESET ROLE');
+      await writer.query(
+        `INSERT INTO public.identity_email_proofs
+           (user_id, purpose, email, proof_hash, expires_at)
+         VALUES ($1, 'verify', $2, repeat('a', 64), now() + interval '5 minutes')`,
+        [owner.id, email],
+      );
+      await writer.query('BEGIN');
+      await adoption.query('BEGIN');
+      await adoption.query('SELECT public.lenver_lock_holder($1)', [owner.id]);
+      attempt = writer.query(
+        "DELETE FROM public.identity_email_proofs WHERE user_id = $1 AND purpose = 'verify'",
+        [owner.id],
+      );
+      const deleteDeadline = Date.now() + 2000;
+      blocked = false;
+      while (!blocked && Date.now() < deleteDeadline) {
+        const {
+          rows: [observation],
+        } = await adoption.query(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked',
+          [effective.pid],
+        );
+        blocked = observation.blocked === true;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+      await adoption.query('COMMIT');
+      await attempt;
+      await writer.query('ROLLBACK');
+      const {
+        rows: [proof],
+      } = await pool.query(
+        "SELECT count(*)::integer AS count FROM public.identity_email_proofs WHERE user_id = $1 AND purpose = 'verify'",
+        [owner.id],
+      );
+      expect(proof.count).toBe(1);
+      await writer.query(
+        "DELETE FROM public.identity_email_proofs WHERE user_id = $1 AND purpose = 'verify'",
+        [owner.id],
+      );
+      const {
+        rows: [deletedProof],
+      } = await pool.query(
+        "SELECT count(*)::integer AS count FROM public.identity_email_proofs WHERE user_id = $1 AND purpose = 'verify'",
+        [owner.id],
+      );
+      expect(deletedProof.count).toBe(0);
+
+      const { rows } = await pool.query(
+        'SELECT id FROM public.accounts WHERE id = ANY($1::pg_catalog.uuid[]) ORDER BY id',
+        [[insertedId, rolledBackId]],
+      );
+      expect(rows).toEqual([{ id: insertedId }]);
+    } finally {
+      await adoption.query('ROLLBACK').catch(() => undefined);
+      await attempt?.catch(() => undefined);
+      await writer.query('ROLLBACK').catch(() => undefined);
+      await writer.query('RESET ROLE');
+      writer.release();
+      adoption.release();
+    }
+  });
+
+  it('rolls back one writer when a direct update races after taking the child row lock', async () => {
+    const email = `${randomUUID()}@example.test`;
+    const auth = await register(email);
+    await http()
+      .post('/accounts')
+      .set('Idempotency-Key', randomUUID())
+      .set('Authorization', auth)
+      .send({ name: 'Conta de disputa sintética', currency: 'BRL' })
+      .expect(201);
+    const {
+      rows: [owner],
+    } = await pool.query<{ id: string; account_id: string }>(
+      `SELECT u.id, a.id AS account_id FROM public.users u
+       JOIN public.accounts a ON a.user_id = u.id WHERE u.email = $1 ORDER BY a.id LIMIT 1`,
+      [email],
+    );
+    const coordinator = await pool.connect();
+    const writer = await pool.connect();
+    let writerAttempt:
+      | Promise<{ ok: true } | { ok: false; error: { code?: string } }>
+      | undefined;
+    try {
+      await writer.query("SET deadlock_timeout = '100ms'");
+      await coordinator.query("SET deadlock_timeout = '100ms'");
+      await coordinator.query('BEGIN');
+      await coordinator.query('SELECT public.lenver_lock_holder($1)', [
+        owner.id,
+      ]);
+      const {
+        rows: [writerBackend],
+      } = await writer.query('SELECT pg_backend_pid() AS pid');
+      await writer.query('BEGIN');
+      writerAttempt = writer
+        .query(
+          "UPDATE public.accounts SET name = 'SQL terminou após retry' WHERE id = $1",
+          [owner.account_id],
+        )
+        .then(
+          () => ({ ok: true as const }),
+          (error: { code?: string }) => ({ ok: false as const, error }),
+        );
+      const deadline = Date.now() + 2000;
+      let blocked = false;
+      while (!blocked && Date.now() < deadline) {
+        const {
+          rows: [observation],
+        } = await coordinator.query(
+          'SELECT pg_backend_pid() = ANY(pg_blocking_pids($1)) AS blocked',
+          [writerBackend.pid],
+        );
+        blocked = observation.blocked === true;
+        if (!blocked) await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(blocked).toBe(true);
+
+      const coordinatorAttempt = coordinator
+        .query(
+          "UPDATE public.accounts SET name = 'Coordenador terminou' WHERE id = $1",
+          [owner.account_id],
+        )
+        .then(
+          () => ({ ok: true as const }),
+          (error: { code?: string }) => ({ ok: false as const, error }),
+        );
+      const [writerResult, coordinatorResult] = await Promise.all([
+        writerAttempt,
+        coordinatorAttempt,
+      ]);
+      expect(writerResult.ok).not.toBe(coordinatorResult.ok);
+      const failedResult = writerResult.ok ? coordinatorResult : writerResult;
+      if (!('error' in failedResult))
+        throw new Error('Expected one writer to deadlock');
+      expect(failedResult.error.code).toBe('40P01');
+      await writer.query(writerResult.ok ? 'COMMIT' : 'ROLLBACK');
+      await coordinator.query(coordinatorResult.ok ? 'COMMIT' : 'ROLLBACK');
+
+      const {
+        rows: [account],
+      } = await pool.query<{ name: string }>(
+        'SELECT name FROM public.accounts WHERE id = $1',
+        [owner.account_id],
+      );
+      expect(account.name).toBe(
+        writerResult.ok ? 'SQL terminou após retry' : 'Coordenador terminou',
+      );
+    } finally {
+      await coordinator.query('ROLLBACK').catch(() => undefined);
+      await writerAttempt?.catch(() => undefined);
+      await writer.query('ROLLBACK').catch(() => undefined);
+      await writer.query('RESET ROLE');
+      writer.release();
+      coordinator.release();
     }
   });
 
@@ -994,7 +1439,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       .set('Idempotency-Key', key)
       .send({ confirmed: true })
       .expect(200)
-      .expect(({ body }) => expect(body).toMatchObject({ status: 'closed_no_effect' }));
+      .expect(({ body }) =>
+        expect(body).toMatchObject({ status: 'closed_no_effect' }),
+      );
     await open(auth, randomUUID(), { ...opening, baseMinor: '0' }).expect(201);
   });
 
@@ -1276,10 +1723,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
 
   it('searches normalized literal descriptions across filtered history before limiting the page', async () => {
     const auth = await register();
-    const { principalId } = (await http()
-      .get('/mvp/account')
-      .set('Authorization', auth)
-      .expect(200)).body as { principalId: string };
+    const { principalId } = (
+      await http().get('/mvp/account').set('Authorization', auth).expect(200)
+    ).body as { principalId: string };
     const accountId = randomUUID();
     await pool.query(
       "INSERT INTO accounts (id,user_id,name,currency) VALUES ($1,$2,'Busca P05','BRL')",
@@ -1304,7 +1750,9 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
        VALUES ($1,$2,0,'2026-01-01T00:00:00Z','America/Sao_Paulo')`,
       [principalId, accountId],
     );
-    const { rows: [candidateCount] } = await pool.query<{ count: number }>(
+    const {
+      rows: [candidateCount],
+    } = await pool.query<{ count: number }>(
       'SELECT count(*)::int AS count FROM transactions WHERE account_id = $1',
       [accountId],
     );
@@ -1332,13 +1780,16 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     expect(response.body.nextCursor).toBeNull();
   });
 
-  it('replays a pre-P05 numeric amount receipt through the canonical string contract', async () => {
+  it('replays a receipt with a pre-P05 numeric request hash through the canonical string contract', async () => {
     const auth = await register();
     const opened = await open(auth, randomUUID(), {
       ...opening,
       baseMinor: '0',
     }).expect(201);
-    const { account: { id: accountId }, principalId } = opened.body as {
+    const {
+      account: { id: accountId },
+      principalId,
+    } = opened.body as {
       account: { id: string };
       principalId: string;
     };
@@ -1349,22 +1800,76 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       expectedRevision: '1',
       amountMinor: 5500,
     };
-    const original = await postMvp(auth, key, move).expect(201);
     const legacyHash = createHash('sha256')
-      .update(JSON.stringify([
-        'mvp.transactions.register', 1, principalId, accountId, '1', 'expense', 5500,
-        'BRL', move.description ?? null, move.occurredAt, move.clientMutationId,
-      ]))
+      .update(
+        JSON.stringify([
+          'mvp.transactions.register',
+          1,
+          principalId,
+          accountId,
+          '1',
+          'expense',
+          5500,
+          'BRL',
+          move.description ?? null,
+          move.occurredAt,
+          move.clientMutationId,
+        ]),
+      )
       .digest('hex');
-    await pool.query(
-      'UPDATE idempotency_keys SET request_hash = $2 WHERE user_id = $1 AND idempotency_key = $3',
-      [principalId, legacyHash, key],
-    );
-    const replay = await postMvp(auth, key, { ...move, amountMinor: '5500' }).expect(201);
+    const historical = await pool.connect();
+    let original: unknown;
+    try {
+      await historical.query('BEGIN');
+      await historical.query(
+        `ALTER TABLE public.idempotency_keys DISABLE TRIGGER mvp_intent_receipt_reservation;
+         ALTER TABLE public.idempotency_keys DISABLE TRIGGER mvp_intent_commit_with_receipt`,
+      );
+      const result = await historical.query<{ response: unknown }>(
+        `WITH movement AS (
+           INSERT INTO public.transactions
+             (id,user_id,account_id,type,amount_minor,currency,description,occurred_at,mvp_revision,mvp_write_key)
+           VALUES (gen_random_uuid(),$1,$2,'expense',5500,'BRL',$3,$4,2,$5)
+           RETURNING id,type,currency,description,occurred_at,created_at
+         )
+         INSERT INTO public.idempotency_keys (id,user_id,idempotency_key,request_hash,response)
+         SELECT gen_random_uuid(),$1,$5,$6,jsonb_build_object(
+           'id',id,'accountId',$2::uuid,'type',type,'amountMinor','5500','currency',currency,
+           'description',description,'revision','2',
+           'occurredAt',public.lenver_receipt_timestamp(occurred_at),
+           'createdAt',public.lenver_receipt_timestamp(created_at)
+         ) FROM movement RETURNING response`,
+        [
+          principalId,
+          accountId,
+          move.description ?? null,
+          move.occurredAt,
+          key,
+          legacyHash,
+        ],
+      );
+      original = result.rows[0].response;
+      await historical.query(
+        `ALTER TABLE public.idempotency_keys ENABLE TRIGGER mvp_intent_receipt_reservation;
+         ALTER TABLE public.idempotency_keys ENABLE TRIGGER mvp_intent_commit_with_receipt`,
+      );
+      await historical.query('COMMIT');
+    } catch (error) {
+      await historical.query('ROLLBACK');
+      throw error;
+    } finally {
+      historical.release();
+    }
+    const replay = await postMvp(auth, key, {
+      ...move,
+      amountMinor: '5500',
+    }).expect(201);
 
-    expect(replay.body).toEqual(original.body);
+    expect(replay.body).toEqual(original);
     expect(replay.body.amountMinor).toBe('5500');
-    const { rows: [state] } = await pool.query<{ count: number; revision: string }>(
+    const {
+      rows: [state],
+    } = await pool.query<{ count: number; revision: string }>(
       `SELECT count(*)::int AS count, revision::text FROM transactions t
        JOIN mvp_accounts m ON m.account_id = t.account_id WHERE t.account_id = $1 GROUP BY m.revision`,
       [accountId],
@@ -1530,15 +2035,25 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
     Object.defineProperty(write, 'then', {
       configurable: true,
       value: (onFulfilled: unknown, onRejected: unknown) =>
-        reserve.then((response) => {
-          if (response.status >= 500) throw new Error('Intent reservation failed');
-          return submit();
-        }).then(onFulfilled as never, onRejected as never),
+        reserve
+          .then((response) => {
+            if (response.status >= 500)
+              throw new Error(
+                `Intent reservation failed (${response.status}): ${JSON.stringify(response.body)}`,
+              );
+            return submit();
+          })
+          .then(onFulfilled as never, onRejected as never),
     });
     return write;
   }
 
-  function protectedPost(path: string, auth: string, key: string, terms: object) {
+  function protectedPost(
+    path: string,
+    auth: string,
+    key: string,
+    terms: object,
+  ) {
     const reserve = http()
       .post(`${path}/reserve`)
       .set('Authorization', auth)
@@ -1558,7 +2073,7 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       .set('X-Forwarded-For', `192.0.2.${++fixtureIP}`)
       .send({
         email,
-        password: 'disposable fake password',
+        password: fixturePassword,
       })
       .expect(201);
     await pool.query(

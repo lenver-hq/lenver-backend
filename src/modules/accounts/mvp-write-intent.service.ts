@@ -14,6 +14,8 @@ import {
   commitFinancialWrite,
 } from '../auth/session-authority';
 import type { AuthPrincipal } from '../auth/auth.types';
+import { createHash } from 'node:crypto';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 export type MvpIntentOperation =
   | 'mvp.account.open'
@@ -51,6 +53,7 @@ interface MvpIntentReservationRow {
   reserved_at: string;
   expires_at: string;
   terminal_at: string | null;
+  request_hash: string;
 }
 
 export interface MvpPendingIntent {
@@ -66,12 +69,19 @@ export interface MvpPendingIntent {
 
 @Injectable()
 export class MvpWriteIntentService {
-  constructor(private readonly db: DatabaseService) {}
+  constructor(
+    private readonly db: DatabaseService,
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
+  ) {}
 
   async reserve(
     principal: AuthPrincipal,
     key: string,
     intent: MvpIntentTerms,
+    reserveEvidence: (
+      client: PoolClient,
+      existingReceipt: boolean,
+    ) => Promise<unknown>,
   ): Promise<MvpIntentReservation> {
     this.validateKey(key);
     const client = await this.db.getClient();
@@ -79,22 +89,76 @@ export class MvpWriteIntentService {
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
       await client.query("SET LOCAL lock_timeout = '3s'");
       await authorizeFinancialWrite(client, principal.userId, principal);
-      const result = await client.query<{ intent: MvpIntentReservationRow }>(
-        `SELECT public.reserve_mvp_write_intent($1,$2,$3,$4,$5,$6,$7,$8::pg_catalog.text[],$9::pg_catalog.jsonb) AS intent`,
-        [
-          principal.userId,
-          this.family(principal),
-          this.method(principal),
-          key.toLowerCase(),
-          intent.operation,
-          intent.targetId,
-          intent.requestHash,
-          intent.compatibleHashes ?? [intent.requestHash],
-          JSON.stringify(intent.terms),
-        ],
+      const compatibleHashes = intent.compatibleHashes ?? [intent.requestHash];
+      const args = [
+        principal.userId,
+        this.family(principal),
+        this.method(principal),
+        key.toLowerCase(),
+        intent.operation,
+        intent.targetId,
+        intent.requestHash,
+        compatibleHashes,
+        JSON.stringify(intent.terms),
+      ];
+      const {
+        rows: [{ inspected }],
+      } = await client.query<{
+        inspected: {
+          intent?: MvpIntentReservationRow;
+          legacyReceiptHash?: string;
+        };
+      }>(
+        'SELECT public.inspect_mvp_intent_reservation($1,$2,$3,$4,$5,$6,$7,$8,$9) AS inspected',
+        args,
       );
+      const legacyReceiptHash = inspected.legacyReceiptHash ?? null;
+      await reserveEvidence(
+        client,
+        inspected.intent?.status === 'committed' || legacyReceiptHash !== null,
+      );
+      let row = inspected.intent;
+      if (!row) {
+        const operationRef = `${intent.operation}:${key.toLowerCase()}`;
+        const terms = [
+          'intent.reserve',
+          intent.targetId,
+          compatibleHashes,
+          intent.terms,
+        ] as const;
+        const attestation =
+          legacyReceiptHash === null
+            ? await this.recoveryEvidence.authorizeFinancialMutation(
+                client,
+                operationRef,
+                principal.userId,
+                intent.requestHash,
+                [...terms, legacyReceiptHash],
+                this.family(principal),
+                this.method(principal),
+              )
+            : await this.recoveryEvidence.authorizeHistoricalIntentBinding(
+                client,
+                operationRef,
+                principal.userId,
+                intent.requestHash,
+                [...terms, legacyReceiptHash],
+                this.family(principal),
+                this.method(principal),
+              );
+        const written = await client.query<{ intent: MvpIntentReservationRow }>(
+          'SELECT public.reserve_attested_mvp_write_intent($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) AS intent',
+          [
+            ...args,
+            legacyReceiptHash,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
+          ],
+        );
+        row = written.rows[0].intent;
+      }
       await commitFinancialWrite(client, principal);
-      const row = result.rows[0].intent;
       return {
         intentKey: row.intent_key,
         operation: row.operation,
@@ -145,14 +209,15 @@ export class MvpWriteIntentService {
 
     const receipt = await client.query<{ request_hash: string; response: T }>(
       `SELECT request_hash, response FROM public.idempotency_keys
-       WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE`,
+       WHERE user_id = $1 AND idempotency_key = $2`,
       [principal.userId, key.toLowerCase()],
     );
     const row = receipt.rows[0];
     if (row && compatibleHashes.includes(row.request_hash)) return row.response;
     throw new ServiceUnavailableException({
       code: 'INTENT_RECEIPT_INCONCLUSIVE',
-      message: 'The intent is committed but its canonical receipt is unavailable',
+      message:
+        'The intent is committed but its canonical receipt is unavailable',
     });
   }
 
@@ -169,55 +234,126 @@ export class MvpWriteIntentService {
   }
 
   async close(principal: AuthPrincipal, key: string) {
-    return this.terminalCommand(
-      principal,
-      key,
-      'SELECT public.close_mvp_write_intent($1,$2,$3,$4) AS outcome',
-    );
+    const outcome = await this.terminalCommand(principal, key, 'close');
+    if (outcome.status === 'closed_no_effect')
+      await this.recoveryEvidence.closeNoEffectForKey(principal.userId, key);
+    return outcome;
   }
 
   async acknowledge(principal: AuthPrincipal, key: string) {
-    this.validateKey(key);
-    const client = await this.db.getClient();
-    try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
-      await client.query("SET LOCAL lock_timeout = '3s'");
-      await authorizeFinancialWrite(client, principal.userId, principal);
-      await client.query(
-        'SELECT public.acknowledge_mvp_write_intent($1,$2,$3,$4)',
-        [principal.userId, this.family(principal), this.method(principal), key.toLowerCase()],
-      );
-      await commitFinancialWrite(client, principal);
-      return { acknowledged: true };
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
-      throw this.mapError(error);
-    } finally {
-      client.release();
-    }
+    await this.terminalCommand(principal, key, 'acknowledge');
+    return { acknowledged: true };
   }
 
-  private async terminalCommand(principal: AuthPrincipal, key: string, sql: string) {
+  private async terminalCommand(
+    principal: AuthPrincipal,
+    key: string,
+    command: 'close' | 'acknowledge',
+  ) {
     this.validateKey(key);
+    key = key.toLowerCase();
+    const args = [
+      principal.userId,
+      this.family(principal),
+      this.method(principal),
+      key,
+      command,
+    ];
     const client = await this.db.getClient();
+    let operationRef: string;
+    let requestHash: string;
+    let outcome: {
+      status: string;
+      intentKey: string;
+      receipt: unknown;
+      terminalAt: string | null;
+    };
     try {
       await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
       await client.query("SET LOCAL lock_timeout = '3s'");
       await authorizeFinancialWrite(client, principal.userId, principal);
-      const result = await client.query<{ outcome: { status: string } }>(sql, [
-        principal.userId,
-        this.family(principal),
-        this.method(principal),
-        key.toLowerCase(),
-      ]);
+      const {
+        rows: [{ inspected }],
+      } = await client.query<{
+        inspected: typeof outcome & {
+          needsWrite: boolean;
+          operationRef: string;
+          requestHash: string;
+        };
+      }>(
+        'SELECT public.inspect_mvp_intent_terminal($1,$2,$3,$4,$5) AS inspected',
+        args,
+      );
+      const {
+        needsWrite,
+        operationRef: intentRef,
+        requestHash: intentHash,
+        ...current
+      } = inspected;
+      outcome = current;
+      operationRef =
+        command === 'close' ? intentRef : `mvp.intent.acknowledge:${key}`;
+      requestHash =
+        command === 'close'
+          ? intentHash
+          : createHash('sha256')
+              .update(
+                JSON.stringify([
+                  'mvp.intent.acknowledge',
+                  1,
+                  principal.userId,
+                  key,
+                ]),
+              )
+              .digest('hex');
+      if (command === 'acknowledge') {
+        await this.recoveryEvidence.reserveWithoutReceipt(
+          operationRef,
+          principal.userId,
+          requestHash,
+          client,
+        );
+      }
+      if (needsWrite) {
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
+            principal.userId,
+            requestHash,
+            ['intent.terminal', command, key],
+            this.family(principal),
+            this.method(principal),
+          );
+        const result = await client.query<{ outcome: typeof outcome }>(
+          'SELECT public.apply_attested_mvp_intent_terminal($1,$2,$3,$4,$5,$6,$7,$8,$9) AS outcome',
+          [
+            ...args,
+            requestHash,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
+          ],
+        );
+        if (command === 'close') outcome = result.rows[0].outcome;
+      }
       await commitFinancialWrite(client, principal);
-      return result.rows[0].outcome;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       throw this.mapError(error);
     } finally {
       client.release();
     }
+    if (command === 'acknowledge') {
+      await this.recoveryEvidence.confirm(
+        operationRef,
+        principal.userId,
+        requestHash,
+        { intentKey: key, acknowledged: true },
+        { acknowledged: true },
+      );
+    }
+    return outcome;
   }
 
   private family(principal: AuthPrincipal): string {
@@ -231,16 +367,21 @@ export class MvpWriteIntentService {
   }
 
   private validateKey(key: string) {
-    if (!isUUID(key)) throw new BadRequestException('Idempotency-Key must be a UUID');
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
   }
 
   private mapError(error: unknown): unknown {
-    const { constraint, code } = error as { constraint?: string; code?: string };
+    const { constraint, code } = error as {
+      constraint?: string;
+      code?: string;
+    };
     switch (constraint) {
       case 'mvp_intent_reconciliation_required':
         return new ServiceUnavailableException({
           code: 'RESTORE_RECONCILIATION_REQUIRED',
-          message: 'Financial actions remain blocked until restore reconciliation is complete',
+          message:
+            'Financial actions remain blocked until restore reconciliation is complete',
         });
       case 'mvp_intent_reservation_required':
         return new ConflictException({ code: 'INTENT_RESERVATION_REQUIRED' });
@@ -249,7 +390,9 @@ export class MvpWriteIntentService {
       case 'mvp_intent_closed_no_effect':
         return new ConflictException({ code: 'INTENT_CLOSED_NO_EFFECT' });
       case 'mvp_intent_receipt_inconclusive':
-        return new ServiceUnavailableException({ code: 'INTENT_RECEIPT_INCONCLUSIVE' });
+        return new ServiceUnavailableException({
+          code: 'INTENT_RECEIPT_INCONCLUSIVE',
+        });
       case 'mvp_intent_equivalent_pending':
         return new ConflictException({ code: 'EQUIVALENT_INTENT_PENDING' });
       case 'mvp_intent_key_conflict':

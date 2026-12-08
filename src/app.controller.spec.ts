@@ -1,6 +1,7 @@
 import { ServiceUnavailableException } from '@nestjs/common';
 import { DatabaseService } from './common/database/database.service';
 import { AppController } from './app.controller';
+import { RecoveryAdmissionService } from './modules/recovery/recovery-admission';
 
 describe('AppController', () => {
   it('keeps liveness independent from database readiness', async () => {
@@ -9,7 +10,7 @@ describe('AppController', () => {
         .fn()
         .mockRejectedValue(new Error('database unavailable')),
     } as unknown as DatabaseService;
-    const controller = new AppController(database);
+    const controller = new AppController(database, closedRecoveryAdmission());
 
     expect(controller.getServiceStatus()).toEqual({
       name: 'lenver-api',
@@ -23,10 +24,10 @@ describe('AppController', () => {
 
   it('reports ready only for the compatible database schema', async () => {
     const queryWithTimeout = jest.fn().mockResolvedValue({
-      rows: [{ version: '20261203_v44b_durable_intents' }],
+      rows: [{ version: '20261205_v6a_coordinated_deletion' }],
     });
     const database = { queryWithTimeout } as unknown as DatabaseService;
-    const controller = new AppController(database);
+    const controller = new AppController(database, openRecoveryAdmission());
 
     await expect(controller.getReadiness()).resolves.toEqual({
       status: 'ready',
@@ -53,7 +54,7 @@ describe('AppController', () => {
               : Promise.resolve(result),
           ),
       } as unknown as DatabaseService;
-      const controller = new AppController(database);
+      const controller = new AppController(database, openRecoveryAdmission());
 
       await expect(controller.getReadiness()).rejects.toMatchObject({
         status: 503,
@@ -62,3 +63,15 @@ describe('AppController', () => {
     },
   );
 });
+
+function closedRecoveryAdmission(): RecoveryAdmissionService {
+  return {
+    isOpen: jest.fn().mockResolvedValue(false),
+  } as unknown as RecoveryAdmissionService;
+}
+
+function openRecoveryAdmission(): RecoveryAdmissionService {
+  return {
+    isOpen: jest.fn().mockResolvedValue(true),
+  } as unknown as RecoveryAdmissionService;
+}

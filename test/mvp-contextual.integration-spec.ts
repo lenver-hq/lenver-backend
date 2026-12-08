@@ -2,7 +2,7 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { readFileSync } from 'node:fs';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { tap } from 'rxjs';
@@ -16,6 +16,8 @@ import {
 } from '../src/common/database/database.service';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AuthResponse } from '../src/modules/auth/auth.types';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const ownerUrl = process.env.TEST_CONTEXTUAL_DATABASE_URL;
 const describeWithDatabase = ownerUrl ? describe : describe.skip;
@@ -33,8 +35,10 @@ describeWithDatabase(
   () => {
     let app: INestApplication<App>;
     let owner: Pool;
+    let recoveryFixture: ReturnType<typeof createRecoveryWriterFixture>;
     let origin: string;
     let fixtureNumber = 0;
+    let authorizationResponseLossTested = false;
     const http = () => request(origin);
 
     beforeAll(async () => {
@@ -68,11 +72,108 @@ describeWithDatabase(
         'SELECT version FROM public.lenver_schema_version WHERE singleton',
       );
       if (schema.rows[0]?.version === '20261202_er03_p05') {
-        await owner.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
-      } else if (schema.rows[0]?.version !== '20261203_v44b_durable_intents') {
-        throw new Error('The disposable integration database must be at ER03-P05 or V4.4B');
+        await owner.query(
+          readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'),
+        );
       }
+      if (
+        schema.rows[0]?.version === '20261202_er03_p05' ||
+        schema.rows[0]?.version === '20261203_v44b_durable_intents'
+      ) {
+        await owner.query(
+          readFileSync(
+            'migrations/20261205_v5_legacy_writer_fence.sql',
+            'utf8',
+          ),
+        );
+        await owner.query(
+          readFileSync(
+            'migrations/20261205_v6a_coordinated_deletion.sql',
+            'utf8',
+          ),
+        );
+      } else if (
+        schema.rows[0]?.version !== '20261205_v6a_coordinated_deletion'
+      ) {
+        throw new Error(
+          'The disposable integration database must be at ER03-P05, V4.4B or V6-A',
+        );
+      }
+      await owner.query(
+        readFileSync('migrations/20261206_v6b_recovery_provenance.sql', 'utf8'),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261206_v6b_identity_suppression_read.sql',
+          'utf8',
+        ),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261206_v6b_replay_account_creation.sql',
+          'utf8',
+        ),
+      );
+      const barrier = await owner.query<{ installed: boolean }>(
+        `SELECT to_regclass('public.financial_writer_evidence_key') IS NOT NULL AS installed`,
+      );
+      if (!barrier.rows[0].installed) {
+        await owner.query(
+          readFileSync(
+            'migrations/20261207_v6b_financial_writer_barrier.sql',
+            'utf8',
+          ),
+        );
+      }
+      await owner.query(
+        readFileSync(
+          'migrations/20261206_v6b_identity_method_witness.sql',
+          'utf8',
+        ),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261207_v6b_contextual_writer_barrier.sql',
+          'utf8',
+        ),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261207_v6b_local_writer_hardening.sql',
+          'utf8',
+        ),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261207_v6b_finance_sql_boundary.sql',
+          'utf8',
+        ),
+      );
+      await owner.query(
+        readFileSync(
+          'migrations/20261207_v6b_identity_sql_boundary.sql',
+          'utf8',
+        ),
+      );
+      let financialWriterKey = (
+        await owner.query<{ key_bytes: Buffer }>(
+          'SELECT key_bytes FROM public.financial_writer_evidence_key WHERE singleton',
+        )
+      ).rows[0]?.key_bytes;
+      if (!financialWriterKey) {
+        financialWriterKey = randomBytes(32);
+        await owner.query(
+          'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+          [financialWriterKey],
+        );
+      }
+      recoveryFixture = createRecoveryWriterFixture(
+        undefined,
+        financialWriterKey,
+      );
       const module = await Test.createTestingModule({ imports: [AppModule] })
+        .overrideProvider(RecoveryWriterEvidenceService)
+        .useValue(recoveryFixture.evidence)
         .overrideProvider(AppleTokenService)
         .useValue({
           exchangeAuthorizationCode: (_token: string, subject: string) => ({
@@ -123,6 +224,7 @@ describeWithDatabase(
 
     afterAll(async () => {
       await app?.close();
+      await recoveryFixture?.close();
       await owner?.end();
     });
 
@@ -165,7 +267,10 @@ describeWithDatabase(
     async function register(method: 'password' | 'apple' = 'password') {
       const holder = await signup(method);
       const key = randomUUID();
-      await holder.post('/mvp/account/reserve', key).send(openingTerms).expect(200);
+      await holder
+        .post('/mvp/account/reserve', key)
+        .send(openingTerms)
+        .expect(200);
       const opening = await holder
         .post('/mvp/account', key)
         .send(openingTerms)
@@ -204,15 +309,19 @@ describeWithDatabase(
       };
       const key = randomUUID();
       await post('/mvp/audited-changes/reserve', key).send(terms).expect(200);
+      const proofSource = `192.0.2.${++fixtureNumber}`;
       const proof = (credential: object) =>
-        post('/mvp/audit-authorizations', key).send({
-          ...terms,
-          ...credential,
-        });
+        post('/mvp/audit-authorizations', key)
+          .set('X-Forwarded-For', proofSource)
+          .send({
+            ...terms,
+            ...credential,
+          });
       const credential = fixture.method === 'apple' ? { apple } : { password };
       return {
         key,
         terms,
+        holderId: fixture.principalId,
         proof,
         credential,
         recover: () => post('/mvp/audit-receipts', key).send(terms),
@@ -235,11 +344,39 @@ describeWithDatabase(
             code: 'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
           });
         });
+      let proofIdAfterLoss: string | undefined;
+      if (!authorizationResponseLossTested) {
+        await expect(
+          change.proof(change.credential).set('X-V44-Response-Loss', '1'),
+        ).rejects.toHaveProperty('code', 'ECONNRESET');
+        const saved = await owner.query<{ id: string }>(
+          `SELECT id FROM public.mvp_contextual_authorizations
+           WHERE holder = $1 AND intent = $2`,
+          [change.holderId, change.key],
+        );
+        expect(saved.rows).toHaveLength(1);
+        proofIdAfterLoss = saved.rows[0].id;
+        authorizationResponseLossTested = true;
+      }
       const result = await change.proof(change.credential).expect(200);
       const { proofId } = result.body as { proofId: string };
+      expect(proofId).toBe(proofIdAfterLoss ?? proofId);
+      const repeated = await change.proof(change.credential).expect(200);
+      expect(repeated.body).toEqual({ proofId });
+      const activeProofs = await owner.query(
+        'SELECT count(*)::int FROM public.mvp_contextual_authorizations WHERE id = $1',
+        [proofId],
+      );
+      expect(activeProofs.rows[0].count).toBe(1);
       const committed = await change.confirm(proofId).expect(201);
       expect(committed.body).toMatchObject({ action: change.terms.action });
       await change.recover().expect(200, { receipt: committed.body });
+      await change
+        .proof(change.credential)
+        .expect(409)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'AUDIT_AUTHORIZATION_CONSUMED' }),
+        );
       const footprint = await owner.query(
         'SELECT (SELECT count(*)::int FROM public.mvp_protected_receipt_anchors WHERE intent=$1) AS anchors, (SELECT count(*)::int FROM public.mvp_contextual_authorizations WHERE id=$2) AS pending',
         [change.key, proofId],
@@ -279,6 +416,8 @@ describeWithDatabase(
       type FinancialSnapshot = {
         idempotency_keys: unknown[] | null;
         mvp_accounts: { revision: number }[] | null;
+        anchors: unknown[] | null;
+        proofs: unknown[] | null;
       };
       const snapshot = async (holder = a.principalId) =>
         (
@@ -295,6 +434,8 @@ describeWithDatabase(
             [holder],
           )
         ).rows[0];
+      let recoveryPostCommitFailureTested = false;
+      let auditPostCommitFailureTested = false;
       async function exercise(
         route: string,
         terms: object,
@@ -302,6 +443,12 @@ describeWithDatabase(
         key = randomUUID(),
         proofId?: string,
       ) {
+        const failRecoveryAfterCommit =
+          route === '/mvp/recoveries' && !recoveryPostCommitFailureTested;
+        const failAuditAfterCommit =
+          route === '/mvp/audited-changes' &&
+          Boolean(proofId) &&
+          !auditPostCommitFailureTested;
         const lookup = () => a.post(route + '/receipt', key).send(terms);
         const send = (dropResponse = false) => {
           const submission = a.post(route, key).send(terms);
@@ -310,7 +457,15 @@ describeWithDatabase(
             ? submission.set('Contextual-Proof', proofId)
             : submission;
         };
-        await a.post(route + '/reserve', key).send(terms).expect(200);
+        const reserve = () => a.post(route + '/reserve', key).send(terms);
+        if (route === '/mvp/recoveries' || route === '/mvp/audited-changes') {
+          const [first, second] = await Promise.all([reserve(), reserve()]);
+          expect(first.status).toBe(200);
+          expect(second.status).toBe(200);
+          expect(second.body).toEqual(first.body);
+        } else {
+          await reserve().expect(200);
+        }
         const before = await snapshot();
         await lookup().expect(200, { receipt: null });
         expect(await snapshot()).toEqual(before);
@@ -325,6 +480,27 @@ describeWithDatabase(
           [key],
         );
 
+        if (failRecoveryAfterCommit || failAuditAfterCommit) {
+          const operation = failRecoveryAfterCommit
+            ? 'mvp.recovery.confirm'
+            : 'mvp.audit.confirm';
+          recoveryFixture.failNextConfirmationFor(`${operation}:${key}`);
+          await send().expect(503);
+          const committed = await snapshot();
+          const receipt = await lookup().expect(200);
+          if (failAuditAfterCommit) {
+            expect(committed.anchors).toHaveLength(
+              (before.anchors?.length ?? 0) + 1,
+            );
+            expect(before.proofs).toHaveLength(1);
+            expect(committed.proofs ?? []).toHaveLength(0);
+          }
+          await send().expect(201, receipt.body.receipt);
+          expect(await snapshot()).toEqual(committed);
+          if (failRecoveryAfterCommit) recoveryPostCommitFailureTested = true;
+          if (failAuditAfterCommit) auditPostCommitFailureTested = true;
+        }
+
         const [, observed] = await Promise.all([
           expect(send(true)).rejects.toHaveProperty('code', 'ECONNRESET'),
           send().expect(201),
@@ -334,6 +510,7 @@ describeWithDatabase(
           id: string;
           transactionId: string;
           account: { id: string };
+          revision?: string;
         };
         expect(committed.idempotency_keys).toHaveLength(
           (before.idempotency_keys?.length ?? 0) + 1,
@@ -343,6 +520,30 @@ describeWithDatabase(
           (before.mvp_accounts?.[0].revision ?? 0) + 1,
         );
         await lookup().expect(200, { receipt: response });
+        if (route === '/mvp/recoveries' || route === '/mvp/audited-changes') {
+          const operation =
+            route === '/mvp/recoveries'
+              ? 'mvp.recovery.confirm'
+              : 'mvp.audit.confirm';
+          const matching = (await recoveryFixture.readRecords()).filter(
+            (record) => record.operationRef === `${operation}:${key}`,
+          );
+          expect(
+            matching.filter((record) => record.eventType === 'INTENT_RESERVED'),
+          ).toHaveLength(1);
+          expect(
+            matching.filter(
+              (record) => record.eventType === 'EFFECT_COMMITTED',
+            ),
+          ).toHaveLength(1);
+          const effect = matching.find(
+            (record) => record.eventType === 'EFFECT_COMMITTED',
+          )!;
+          expect(effect.revision).toBe(response.revision);
+          expect(effect.previousRevision).toBe(
+            (BigInt(response.revision!) - 1n).toString(),
+          );
+        }
         const foreign = await b.post(route + '/receipt', key).send(terms);
         expect(foreign.status).toBe(200);
         expect(foreign.body).toEqual({ receipt: null });
@@ -369,7 +570,10 @@ describeWithDatabase(
         );
         const adoption = { ...openingTerms, accountId: legacy };
         const before = await snapshot(b.principalId);
-        await b.post('/mvp/account/reserve', adoptionKey).send(adoption).expect(200);
+        await b
+          .post('/mvp/account/reserve', adoptionKey)
+          .send(adoption)
+          .expect(200);
         await b
           .post('/mvp/account/receipt', adoptionKey)
           .send(adoption)
@@ -425,7 +629,9 @@ describeWithDatabase(
         });
         const staleKey = randomUUID();
         await post('/mvp/checks/reserve', staleKey).send(check).expect(200);
-        const stale = await post('/mvp/checks', staleKey).send(check).expect(409);
+        const stale = await post('/mvp/checks', staleKey)
+          .send(check)
+          .expect(409);
         expect(stale.body).toMatchObject({ code: 'STALE_REVISION' });
 
         async function recover(input: object) {
@@ -578,7 +784,10 @@ describeWithDatabase(
         expectedRevision: '1',
         clientMutationId: randomUUID(),
       };
-      await f.post('/mvp/transactions/reserve', movementKey).send(movementTerms).expect(200);
+      await f
+        .post('/mvp/transactions/reserve', movementKey)
+        .send(movementTerms)
+        .expect(200);
       const moved = await f
         .post('/mvp/transactions', movementKey)
         .send(movementTerms)
@@ -591,7 +800,10 @@ describeWithDatabase(
         referenceAt,
         expectedRevision: '2',
       };
-      await f.post('/mvp/checks/reserve', checkKey).send(checkTerms).expect(200);
+      await f
+        .post('/mvp/checks/reserve', checkKey)
+        .send(checkTerms)
+        .expect(200);
       const checked = await f
         .post('/mvp/checks', checkKey)
         .send(checkTerms)
@@ -632,19 +844,35 @@ describeWithDatabase(
         expectedRevision: '1',
         clientMutationId: randomUUID(),
       };
-      await f.post('/mvp/transactions/reserve', mvpKey).send(mvpTerms).expect(200);
-      const mvpReceipt = await f.post('/mvp/transactions', mvpKey).send(mvpTerms).expect(201);
+      await f
+        .post('/mvp/transactions/reserve', mvpKey)
+        .send(mvpTerms)
+        .expect(200);
+      const mvpReceipt = await f
+        .post('/mvp/transactions', mvpKey)
+        .send(mvpTerms)
+        .expect(201);
       const mvpLegacyHash = createHash('sha256')
-        .update(JSON.stringify([
-          'mvp.transactions.register', 1, f.principalId, f.accountId, mvpTerms.expectedRevision,
-          mvpTerms.type, Number(mvpTerms.amountMinor), mvpTerms.currency, null,
-          mvpTerms.occurredAt, mvpTerms.clientMutationId,
-        ]))
+        .update(
+          JSON.stringify([
+            'mvp.transactions.register',
+            1,
+            f.principalId,
+            f.accountId,
+            mvpTerms.expectedRevision,
+            mvpTerms.type,
+            Number(mvpTerms.amountMinor),
+            mvpTerms.currency,
+            null,
+            mvpTerms.occurredAt,
+            mvpTerms.clientMutationId,
+          ]),
+        )
         .digest('hex');
-      await owner.query('DELETE FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2', [
-        f.principalId,
-        mvpKey,
-      ]);
+      await owner.query(
+        'DELETE FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2',
+        [f.principalId, mvpKey],
+      );
       await owner.query(
         'UPDATE public.idempotency_keys SET request_hash=$3 WHERE user_id=$1 AND idempotency_key=$2',
         [f.principalId, mvpKey, mvpLegacyHash],
@@ -653,17 +881,26 @@ describeWithDatabase(
         'SELECT count(*)::int AS count FROM public.transactions WHERE user_id=$1 AND account_id=$2',
         [f.principalId, f.accountId],
       );
-      const mvpReserved = await f.post('/mvp/transactions/reserve', mvpKey).send(mvpTerms).expect(200);
-      const mvpRetry = await f.post('/mvp/transactions/reserve', mvpKey).send(mvpTerms).expect(200);
+      const mvpReserved = await f
+        .post('/mvp/transactions/reserve', mvpKey)
+        .send(mvpTerms)
+        .expect(200);
+      const mvpRetry = await f
+        .post('/mvp/transactions/reserve', mvpKey)
+        .send(mvpTerms)
+        .expect(200);
       expect(mvpReserved.body.intent.status).toBe('committed');
       expect(mvpRetry.body.intent).toMatchObject({
         status: 'committed',
         reservedAt: mvpReserved.body.intent.reservedAt,
         expiresAt: mvpReserved.body.intent.expiresAt,
       });
-      await f.post('/mvp/transactions/receipt', mvpKey).send(mvpTerms).expect(200, {
-        receipt: mvpReceipt.body,
-      });
+      await f
+        .post('/mvp/transactions/receipt', mvpKey)
+        .send(mvpTerms)
+        .expect(200, {
+          receipt: mvpReceipt.body,
+        });
       const afterMvpReplay = await owner.query(
         'SELECT count(*)::int AS count FROM public.transactions WHERE user_id=$1 AND account_id=$2',
         [f.principalId, f.accountId],
@@ -671,75 +908,122 @@ describeWithDatabase(
       expect(afterMvpReplay.rows[0].count).toBe(beforeMvpReplay.rows[0].count);
 
       const legacyKey = randomUUID();
+      const legacyAccountId = randomUUID();
       const legacyTerms = {
-        accountId: f.accountId,
+        accountId: legacyAccountId,
         type: 'expense',
         currency: 'BRL',
         amountMinor: '75',
         occurredAt: '2026-01-01T13:00:00Z',
         clientMutationId: randomUUID(),
       };
-      const legacyMvpTerms = { ...legacyTerms, expectedRevision: '2' };
-      await f.post('/mvp/transactions/reserve', legacyKey).send(legacyMvpTerms).expect(200);
-      const historicalEffect = await f
-        .post('/mvp/transactions', legacyKey)
-        .send(legacyMvpTerms)
-        .expect(201);
+      const movementId = randomUUID();
+      const historicalCreatedAt = '2026-01-01T13:05:00Z';
+      await owner.query(
+        "INSERT INTO public.accounts (id, user_id, name, currency) VALUES ($1, $2, 'Historical account', 'BRL')",
+        [legacyAccountId, f.principalId],
+      );
+      await owner.query(
+        `INSERT INTO public.transactions
+           (id, user_id, account_id, type, amount_minor, currency, occurred_at, created_at)
+         VALUES ($1, $2, $3, 'expense', 75, 'BRL', $4, $5)`,
+        [
+          movementId,
+          f.principalId,
+          legacyAccountId,
+          legacyTerms.occurredAt,
+          historicalCreatedAt,
+        ],
+      );
       const legacyStoredReceipt = {
-        id: historicalEffect.body.id,
+        id: movementId,
         accountId: legacyTerms.accountId,
         categoryId: null,
         type: legacyTerms.type,
         amountMinor: Number(legacyTerms.amountMinor),
         currency: legacyTerms.currency,
         description: null,
-        occurredAt: historicalEffect.body.occurredAt,
-        createdAt: historicalEffect.body.createdAt,
+        occurredAt: legacyTerms.occurredAt,
+        createdAt: historicalCreatedAt,
       };
       const legacyReceipt = {
         ...legacyStoredReceipt,
         amountMinor: legacyTerms.amountMinor,
       };
       const legacyHash = createHash('sha256')
-        .update(JSON.stringify({
-          accountId: legacyTerms.accountId,
-          categoryId: null,
-          type: 'debit',
-          amountMinor: Number(legacyTerms.amountMinor),
-          currency: legacyTerms.currency,
-          description: null,
-          occurredAt: legacyTerms.occurredAt,
-          clientMutationId: legacyTerms.clientMutationId,
-        }))
+        .update(
+          JSON.stringify({
+            accountId: legacyTerms.accountId,
+            categoryId: null,
+            type: 'debit',
+            amountMinor: Number(legacyTerms.amountMinor),
+            currency: legacyTerms.currency,
+            description: null,
+            occurredAt: legacyTerms.occurredAt,
+            clientMutationId: legacyTerms.clientMutationId,
+          }),
+        )
         .digest('hex');
-      await owner.query('DELETE FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2', [
-        f.principalId,
-        legacyKey,
-      ]);
-      await owner.query(
-        'UPDATE public.idempotency_keys SET request_hash=$3, response=$4::pg_catalog.jsonb WHERE user_id=$1 AND idempotency_key=$2',
-        [f.principalId, legacyKey, legacyHash, JSON.stringify(legacyStoredReceipt)],
-      );
+      const historical = await owner.connect();
+      try {
+        await historical.query('BEGIN');
+        // Model a receipt that predates durable intents without creating a J/K record.
+        await historical.query(
+          `ALTER TABLE public.idempotency_keys DISABLE TRIGGER mvp_intent_receipt_reservation;
+           ALTER TABLE public.idempotency_keys DISABLE TRIGGER mvp_intent_commit_with_receipt`,
+        );
+        await historical.query(
+          `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
+           VALUES (gen_random_uuid(), $1, $2, $3, $4::jsonb)`,
+          [
+            f.principalId,
+            legacyKey,
+            legacyHash,
+            JSON.stringify(legacyStoredReceipt),
+          ],
+        );
+        await historical.query(
+          `ALTER TABLE public.idempotency_keys ENABLE TRIGGER mvp_intent_receipt_reservation;
+           ALTER TABLE public.idempotency_keys ENABLE TRIGGER mvp_intent_commit_with_receipt`,
+        );
+        await historical.query('COMMIT');
+      } catch (error) {
+        await historical.query('ROLLBACK');
+        throw error;
+      } finally {
+        historical.release();
+      }
       const beforeLegacyReplay = await owner.query(
         'SELECT count(*)::int AS count FROM public.transactions WHERE user_id=$1 AND account_id=$2',
-        [f.principalId, f.accountId],
+        [f.principalId, legacyAccountId],
       );
-      const legacyReserved = await f.post('/transactions/reserve', legacyKey).send(legacyTerms).expect(200);
-      const legacyRetry = await f.post('/transactions/reserve', legacyKey).send(legacyTerms).expect(200);
+      const legacyReserved = await f
+        .post('/transactions/reserve', legacyKey)
+        .send(legacyTerms)
+        .expect(200);
+      const legacyRetry = await f
+        .post('/transactions/reserve', legacyKey)
+        .send(legacyTerms)
+        .expect(200);
       expect(legacyReserved.body.intent.status).toBe('committed');
       expect(legacyRetry.body.intent).toMatchObject({
         status: 'committed',
         reservedAt: legacyReserved.body.intent.reservedAt,
         expiresAt: legacyReserved.body.intent.expiresAt,
       });
-      await f.post('/transactions/receipt', legacyKey).send(legacyTerms).expect(200, {
-        receipt: legacyReceipt,
-      });
+      await f
+        .post('/transactions/receipt', legacyKey)
+        .send(legacyTerms)
+        .expect(200, {
+          receipt: legacyReceipt,
+        });
       const afterLegacyReplay = await owner.query(
         'SELECT count(*)::int AS count FROM public.transactions WHERE user_id=$1 AND account_id=$2',
-        [f.principalId, f.accountId],
+        [f.principalId, legacyAccountId],
       );
-      expect(afterLegacyReplay.rows[0].count).toBe(beforeLegacyReplay.rows[0].count);
+      expect(afterLegacyReplay.rows[0].count).toBe(
+        beforeLegacyReplay.rows[0].count,
+      );
     });
 
     it('keeps unauthorized and mismatched proofs separate from the eventual base outcomes', async () => {
@@ -770,12 +1054,44 @@ describeWithDatabase(
         baseMinor: '10100',
       });
       expect((await commit(corrected)).revision).toBe('3');
+      const expired = await prepared(f, 'suspend_base');
+      await expireIntent(f.principalId, expired.key);
+      await expired.proof(expired.credential).expect(409, {
+        code: 'INTENT_RESUBMISSION_EXPIRED',
+      });
+      expect(
+        (
+          await owner.query(
+            'SELECT 1 FROM public.mvp_contextual_authorizations WHERE holder=$1 AND intent=$2',
+            [f.principalId, expired.key],
+          )
+        ).rowCount,
+      ).toBe(0);
       await http()
         .post('/auth/logout')
         .send({ refreshToken: f.tokens.refreshToken })
         .expect(204);
       await suspend.recover().expect(401);
     });
+
+    async function expireIntent(holderId: string, key: string) {
+      await owner.query(
+        'ALTER TABLE public.mvp_write_intents DISABLE TRIGGER mvp_write_intent_immutable',
+      );
+      try {
+        await owner.query(
+          `WITH expired AS (SELECT clock_timestamp() - interval '31 days' AS reserved_at)
+           UPDATE public.mvp_write_intents i
+           SET reserved_at = expired.reserved_at, expires_at = expired.reserved_at + interval '720 hours'
+           FROM expired WHERE i.holder = $1 AND i.intent_key = $2`,
+          [holderId, key],
+        );
+      } finally {
+        await owner.query(
+          'ALTER TABLE public.mvp_write_intents ENABLE TRIGGER mvp_write_intent_immutable',
+        );
+      }
+    }
 
     it('recovers durable reservations, fences closed and expired writes, and serializes close against execution', async () => {
       const f = await register();
@@ -791,20 +1107,62 @@ describeWithDatabase(
       };
       const key = randomUUID();
       const reservePath = '/mvp/transactions/reserve';
+      await owner.query(`
+        CREATE FUNCTION public.test_fail_reservation_commit() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'Injected reservation commit failure';
+        END
+        $$;
+        CREATE CONSTRAINT TRIGGER test_fail_reservation_commit
+          AFTER INSERT ON public.mvp_write_intents DEFERRABLE INITIALLY DEFERRED
+          FOR EACH ROW WHEN (NEW.intent_key = '${key}'::uuid)
+          EXECUTE FUNCTION public.test_fail_reservation_commit();
+      `);
+      try {
+        await f.post(reservePath, key).send(terms).expect(503);
+      } finally {
+        await owner.query(`
+          DROP TRIGGER test_fail_reservation_commit ON public.mvp_write_intents;
+          DROP FUNCTION public.test_fail_reservation_commit();
+        `);
+      }
+      expect(
+        (
+          await owner.query(
+            'SELECT 1 FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2',
+            [f.principalId, key],
+          )
+        ).rowCount,
+      ).toBe(0);
+      const reservationEvents = async () =>
+        (await recoveryFixture.readRecords())
+          .filter(
+            (record) =>
+              record.operationRef === `mvp.transactions.register:${key}`,
+          )
+          .map((record) => record.eventType);
+      expect(await reservationEvents()).toEqual(['INTENT_RESERVED']);
       await expect(
         f.post(reservePath, key).set('X-V44-Response-Loss', '1').send(terms),
       ).rejects.toHaveProperty('code', 'ECONNRESET');
       const first = await f.post(reservePath, key).send(terms).expect(200);
       const retried = await f.post(reservePath, key).send(terms).expect(200);
+      expect(await reservationEvents()).toEqual(['INTENT_RESERVED']);
       expect(retried.body.intent).toMatchObject({
         intentKey: key,
         status: 'reserved',
         reservedAt: first.body.intent.reservedAt,
         expiresAt: first.body.intent.expiresAt,
       });
-      expect(new Date(retried.body.intent.expiresAt).getTime() -
-        new Date(retried.body.intent.reservedAt).getTime()).toBe(30 * 24 * 60 * 60 * 1000);
-      const reservationCounts = await owner.query<{ intents: number; receipts: number }>(
+      expect(
+        new Date(retried.body.intent.expiresAt).getTime() -
+          new Date(retried.body.intent.reservedAt).getTime(),
+      ).toBe(30 * 24 * 60 * 60 * 1000);
+      const reservationCounts = await owner.query<{
+        intents: number;
+        receipts: number;
+      }>(
         `SELECT
            (SELECT count(*)::int FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2) AS intents,
            (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id=$1 AND idempotency_key=$2) AS receipts`,
@@ -833,14 +1191,21 @@ describeWithDatabase(
         .post(reservePath, key)
         .send({ ...terms, amountMinor: 126 })
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' }),
+        );
       await f
         .post(reservePath, randomUUID())
         .send(terms)
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'EQUIVALENT_INTENT_PENDING' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'EQUIVALENT_INTENT_PENDING' }),
+        );
 
-      const committed = await f.post('/mvp/transactions', key).send(terms).expect(201);
+      const committed = await f
+        .post('/mvp/transactions', key)
+        .send(terms)
+        .expect(201);
       await f
         .post('/mvp/transactions/receipt', key)
         .send(terms)
@@ -849,40 +1214,93 @@ describeWithDatabase(
       expect(committedIntents.body.intents).toContainEqual(
         expect.objectContaining({ intentKey: key, status: 'committed' }),
       );
-      const committedCount = await owner.query<{ receipts: number; movements: number }>(
+      const committedCount = await owner.query<{
+        receipts: number;
+        movements: number;
+      }>(
         `SELECT (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id=$1 AND idempotency_key=$2) AS receipts,
                 (SELECT count(*)::int FROM public.transactions WHERE user_id=$1 AND account_id=$3) AS movements`,
         [f.principalId, key, f.accountId],
       );
       expect(committedCount.rows[0]).toEqual({ receipts: 1, movements: 1 });
+      recoveryFixture.failNextConfirmationFor(`mvp.intent.acknowledge:${key}`);
+      await f
+        .post('/mvp/intents/acknowledge', key)
+        .send({ confirmed: true })
+        .expect(503);
+      const acknowledgedAt = await owner.query(
+        `SELECT acknowledged_at FROM public.mvp_write_intents
+         WHERE holder=$1 AND intent_key=$2`,
+        [f.principalId, key],
+      );
       await f
         .post('/mvp/intents/acknowledge', key)
         .send({ confirmed: true })
         .expect(200, { acknowledged: true });
+      expect(
+        (
+          await owner.query(
+            `SELECT acknowledged_at FROM public.mvp_write_intents
+             WHERE holder=$1 AND intent_key=$2`,
+            [f.principalId, key],
+          )
+        ).rows,
+      ).toEqual(acknowledgedAt.rows);
+      const acknowledgementEvidence = (
+        await recoveryFixture.readRecords()
+      ).filter(
+        (record) => record.operationRef === `mvp.intent.acknowledge:${key}`,
+      );
+      expect(acknowledgementEvidence.map((record) => record.eventType)).toEqual(
+        ['INTENT_RESERVED', 'EFFECT_COMMITTED'],
+      );
       expect((await pendingFor(f).expect(200)).body.intents).not.toEqual(
         expect.arrayContaining([expect.objectContaining({ intentKey: key })]),
       );
 
       const closedKey = randomUUID();
-      const closedTerms = { ...terms, amountMinor: 130, clientMutationId: randomUUID(), expectedRevision: '2' };
+      const closedTerms = {
+        ...terms,
+        amountMinor: 130,
+        clientMutationId: randomUUID(),
+        expectedRevision: '2',
+      };
       await f.post(reservePath, closedKey).send(closedTerms).expect(200);
+      recoveryFixture.failNextClosureFor(closedKey);
+      await f
+        .post('/mvp/intents/close', closedKey)
+        .send({ confirmed: true })
+        .expect(503);
       await f
         .post('/mvp/intents/close', closedKey)
         .send({ confirmed: true })
         .expect(200)
-        .expect(({ body }) => expect(body).toMatchObject({ status: 'closed_no_effect' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ status: 'closed_no_effect' }),
+        );
       await f
         .post('/mvp/transactions', closedKey)
         .send(closedTerms)
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' }),
+        );
       const equivalentAfterClose = randomUUID();
-      await f.post(reservePath, equivalentAfterClose).send(closedTerms).expect(200);
+      await f
+        .post(reservePath, equivalentAfterClose)
+        .send(closedTerms)
+        .expect(200);
       const closedWriteCount = await owner.query<{ count: number }>(
         'SELECT count(*)::int FROM public.idempotency_keys WHERE user_id=$1 AND idempotency_key=$2',
         [f.principalId, closedKey],
       );
       expect(closedWriteCount.rows[0].count).toBe(0);
+      const closedEvidence = (await recoveryFixture.readRecords()).filter(
+        (record) =>
+          record.eventType === 'INTENT_CLOSED_NO_EFFECT' &&
+          record.operationRef?.endsWith(`:${closedKey}`),
+      );
+      expect(closedEvidence).toHaveLength(1);
       await f
         .post('/mvp/intents/close', closedKey)
         .send({ confirmed: true })
@@ -891,30 +1309,60 @@ describeWithDatabase(
         .post('/mvp/intents/acknowledge', closedKey)
         .send({ confirmed: true })
         .expect(200);
-      await f.post('/mvp/intents/close', equivalentAfterClose).send({ confirmed: true }).expect(200);
-      await f.post('/mvp/intents/acknowledge', equivalentAfterClose).send({ confirmed: true }).expect(200);
+      await f
+        .post('/mvp/intents/close', equivalentAfterClose)
+        .send({ confirmed: true })
+        .expect(200);
+      await f
+        .post('/mvp/intents/acknowledge', equivalentAfterClose)
+        .send({ confirmed: true })
+        .expect(200);
 
       const raceKey = randomUUID();
-      const raceTerms = { ...terms, amountMinor: 131, clientMutationId: randomUUID(), expectedRevision: '2' };
+      const raceTerms = {
+        ...terms,
+        amountMinor: 131,
+        clientMutationId: randomUUID(),
+        expectedRevision: '2',
+      };
       await f.post(reservePath, raceKey).send(raceTerms).expect(200);
       const [writeResult, closeResult] = await Promise.all([
-        f.post('/mvp/transactions', raceKey).send(raceTerms).then((response) => response),
-        f.post('/mvp/intents/close', raceKey).send({ confirmed: true }).expect(200),
+        f
+          .post('/mvp/transactions', raceKey)
+          .send(raceTerms)
+          .then((response) => response),
+        f
+          .post('/mvp/intents/close', raceKey)
+          .send({ confirmed: true })
+          .expect(200),
       ]);
       expect([201, 409]).toContain(writeResult.status);
-      const raceOutcome = closeResult.body as { status: string; receipt: unknown };
+      const raceOutcome = closeResult.body as {
+        status: string;
+        receipt: unknown;
+      };
       if (writeResult.status === 201) {
-        expect(raceOutcome).toMatchObject({ status: 'committed', receipt: writeResult.body });
+        expect(raceOutcome).toMatchObject({
+          status: 'committed',
+          receipt: writeResult.body,
+        });
       } else {
-        expect(writeResult.body).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' });
+        expect(writeResult.body).toMatchObject({
+          code: 'INTENT_CLOSED_NO_EFFECT',
+        });
         expect(raceOutcome.status).toBe('closed_no_effect');
         await f
           .post('/mvp/transactions', raceKey)
           .send(raceTerms)
           .expect(409)
-          .expect(({ body }) => expect(body).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' }));
+          .expect(({ body }) =>
+            expect(body).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' }),
+          );
       }
-      const afterRace = await owner.query<{ receipts: number; movements: number }>(
+      const afterRace = await owner.query<{
+        receipts: number;
+        movements: number;
+      }>(
         `SELECT (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id=$1 AND idempotency_key=$2) AS receipts,
                 (SELECT count(*)::int FROM public.transactions WHERE user_id=$1 AND account_id=$3) AS movements`,
         [f.principalId, raceKey, f.accountId],
@@ -937,53 +1385,59 @@ describeWithDatabase(
         expectedRevision: currentRevision,
       };
       await f.post(reservePath, expiringKey).send(expiringTerms).expect(200);
-      await owner.query('ALTER TABLE public.mvp_write_intents DISABLE TRIGGER mvp_write_intent_immutable');
-      try {
-        await owner.query(
-          `WITH expired AS (SELECT clock_timestamp() - interval '31 days' AS reserved_at)
-           UPDATE public.mvp_write_intents i
-           SET reserved_at = expired.reserved_at, expires_at = expired.reserved_at + interval '720 hours'
-           FROM expired WHERE i.holder = $1 AND i.intent_key = $2`,
-          [f.principalId, expiringKey],
-        );
-      } finally {
-        await owner.query('ALTER TABLE public.mvp_write_intents ENABLE TRIGGER mvp_write_intent_immutable');
-      }
+      await expireIntent(f.principalId, expiringKey);
       await f
         .post('/mvp/transactions', expiringKey)
         .send(expiringTerms)
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'INTENT_RESUBMISSION_EXPIRED' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'INTENT_RESUBMISSION_EXPIRED' }),
+        );
       await f
         .post('/mvp/intents/close', expiringKey)
         .send({ confirmed: true })
         .expect(200)
-        .expect(({ body }) => expect(body).toMatchObject({ status: 'closed_no_effect' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ status: 'closed_no_effect' }),
+        );
       await f
         .post('/mvp/intents/acknowledge', expiringKey)
         .send({ confirmed: true })
         .expect(200);
 
       const orphanReceiptKey = randomUUID();
+      const orphanTerms = { ...expiringTerms, clientMutationId: randomUUID() };
+      await f.post(reservePath, orphanReceiptKey).send(orphanTerms).expect(200);
       await owner.query(
-        `WITH reserved AS (SELECT clock_timestamp() AS reserved_at)
-         INSERT INTO public.mvp_write_intents
-           (holder, environment, intent_key, operation, target_id, request_hash, terms,
-            status, reserved_at, expires_at, terminal_at)
-         SELECT $1, public.lenver_contextual_environment(), $2, 'mvp.transactions.register',
-           $3, $4, $5::pg_catalog.jsonb, 'committed', reserved_at,
-           reserved_at + interval '720 hours', reserved_at FROM reserved`,
-        [f.principalId, orphanReceiptKey, f.accountId, 'a'.repeat(64), JSON.stringify({ anomaly: true })],
+        `UPDATE public.mvp_write_intents SET status='committed', terminal_at=clock_timestamp()
+         WHERE holder=$1 AND intent_key=$2`,
+        [f.principalId, orphanReceiptKey],
       );
+      await f
+        .post(reservePath, orphanReceiptKey)
+        .send(orphanTerms)
+        .expect(503)
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'INTENT_RECEIPT_INCONCLUSIVE' }),
+        );
       await f
         .post('/mvp/intents/acknowledge', orphanReceiptKey)
         .send({ confirmed: true })
         .expect(503)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'INTENT_RECEIPT_INCONCLUSIVE' }));
-      await owner.query('DELETE FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2', [
-        f.principalId,
-        orphanReceiptKey,
-      ]);
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'INTENT_RECEIPT_INCONCLUSIVE' }),
+        );
+      expect(
+        (await recoveryFixture.readRecords()).filter(
+          (record) =>
+            record.operationRef ===
+            `mvp.intent.acknowledge:${orphanReceiptKey}`,
+        ),
+      ).toHaveLength(0);
+      await owner.query(
+        'DELETE FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2',
+        [f.principalId, orphanReceiptKey],
+      );
 
       const staleKey = randomUUID();
       const checkTerms = {
@@ -992,7 +1446,10 @@ describeWithDatabase(
         referenceAt,
         observedMinor: '9000',
       };
-      await f.post('/mvp/checks/reserve', staleKey).send(checkTerms).expect(200);
+      await f
+        .post('/mvp/checks/reserve', staleKey)
+        .send(checkTerms)
+        .expect(200);
       const advancingKey = randomUUID();
       const advancingTerms = {
         ...terms,
@@ -1001,28 +1458,51 @@ describeWithDatabase(
         expectedRevision: currentRevision,
       };
       await f.post(reservePath, advancingKey).send(advancingTerms).expect(200);
-      await f.post('/mvp/transactions', advancingKey).send(advancingTerms).expect(201);
+      await f
+        .post('/mvp/transactions', advancingKey)
+        .send(advancingTerms)
+        .expect(201);
       await f
         .post('/mvp/checks', staleKey)
         .send(checkTerms)
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'STALE_REVISION' }));
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'STALE_REVISION' }),
+        );
       await f
         .post('/mvp/checks/reserve', randomUUID())
         .send(checkTerms)
         .expect(409)
-        .expect(({ body }) => expect(body).toMatchObject({ code: 'EQUIVALENT_INTENT_PENDING' }));
-      await f.post('/mvp/intents/close', staleKey).send({ confirmed: true }).expect(200);
-      await f.post('/mvp/intents/acknowledge', staleKey).send({ confirmed: true }).expect(200);
+        .expect(({ body }) =>
+          expect(body).toMatchObject({ code: 'EQUIVALENT_INTENT_PENDING' }),
+        );
+      await f
+        .post('/mvp/intents/close', staleKey)
+        .send({ confirmed: true })
+        .expect(200);
+      await f
+        .post('/mvp/intents/acknowledge', staleKey)
+        .send({ confirmed: true })
+        .expect(200);
       const revisedCheckKey = randomUUID();
-      await f.post('/mvp/checks/reserve', revisedCheckKey).send(checkTerms).expect(200);
-      await f.post('/mvp/intents/close', revisedCheckKey).send({ confirmed: true }).expect(200);
-      await f.post('/mvp/intents/acknowledge', revisedCheckKey).send({ confirmed: true }).expect(200);
+      await f
+        .post('/mvp/checks/reserve', revisedCheckKey)
+        .send(checkTerms)
+        .expect(200);
+      await f
+        .post('/mvp/intents/close', revisedCheckKey)
+        .send({ confirmed: true })
+        .expect(200);
+      await f
+        .post('/mvp/intents/acknowledge', revisedCheckKey)
+        .send({ confirmed: true })
+        .expect(200);
     });
 
     it('blocks admission while restore reconciliation is required', async () => {
       const f = await register();
       const key = randomUUID();
+      const openingKey = randomUUID();
       const pendingKey = randomUUID();
       const terms = {
         accountId: f.accountId,
@@ -1033,7 +1513,10 @@ describeWithDatabase(
         expectedRevision: '1',
         clientMutationId: randomUUID(),
       };
-      await f.post('/mvp/transactions/reserve', pendingKey).send(terms).expect(200);
+      await f
+        .post('/mvp/transactions/reserve', pendingKey)
+        .send(terms)
+        .expect(200);
       await owner.query(
         'UPDATE public.lenver_environment SET reconciliation_required = true WHERE singleton',
       );
@@ -1043,23 +1526,48 @@ describeWithDatabase(
           .send(terms)
           .expect(503)
           .expect(({ body }) =>
-            expect(body).toMatchObject({ code: 'RESTORE_RECONCILIATION_REQUIRED' }),
+            expect(body).toMatchObject({
+              code: 'RESTORE_RECONCILIATION_REQUIRED',
+            }),
           );
+        await f
+          .post('/mvp/account/reserve', openingKey)
+          .send(openingTerms)
+          .expect(503)
+          .expect(({ body }) =>
+            expect(body).toMatchObject({
+              code: 'RESTORE_RECONCILIATION_REQUIRED',
+            }),
+          );
+        expect(
+          (await recoveryFixture.readRecords()).filter((record) =>
+            [
+              `mvp.transactions.register:${key}`,
+              `mvp.account.open:${openingKey}`,
+            ].includes(record.operationRef ?? ''),
+          ),
+        ).toEqual([]);
         await http()
           .get('/mvp/intents/pending')
           .set('Authorization', `Bearer ${f.tokens.accessToken}`)
           .set('X-Forwarded-For', f.source)
           .expect(503)
           .expect(({ body }) =>
-            expect(body).toMatchObject({ code: 'RESTORE_RECONCILIATION_REQUIRED' }),
+            expect(body).toMatchObject({
+              code: 'RESTORE_RECONCILIATION_REQUIRED',
+            }),
           );
         for (const response of [
           f.post('/mvp/transactions', pendingKey).send(terms),
           f.post('/mvp/intents/close', pendingKey).send({ confirmed: true }),
-          f.post('/mvp/intents/acknowledge', pendingKey).send({ confirmed: true }),
+          f
+            .post('/mvp/intents/acknowledge', pendingKey)
+            .send({ confirmed: true }),
         ]) {
           await response.expect(503).expect(({ body }) =>
-            expect(body).toMatchObject({ code: 'RESTORE_RECONCILIATION_REQUIRED' }),
+            expect(body).toMatchObject({
+              code: 'RESTORE_RECONCILIATION_REQUIRED',
+            }),
           );
         }
         const state = await owner.query(
@@ -1108,6 +1616,12 @@ describeWithDatabase(
           issuer,
           'lenver_proof_issuer',
         ],
+        [
+          'INSERT (id) ON public.mvp_contextual_authorizations',
+          'lenver_proof_issuer',
+          issuer,
+          'lenver_proof_issuer',
+        ],
       ] as const;
       for (const [permission, grantee, connection, authority] of grants) {
         await owner.query(`GRANT ${permission} TO ${grantee}`);
@@ -1133,6 +1647,216 @@ describeWithDatabase(
         })
         .expect(403);
       expect((await commit(suspend)).revision).toBe('2');
+    });
+
+    it('recovers password-change confirmation and replay without reviving revoked sessions', async () => {
+      const f = await signup();
+      const other = await signup();
+      const currentClaims = JSON.parse(
+        Buffer.from(f.tokens.accessToken.split('.')[1], 'base64url').toString(),
+      ) as { sid: string };
+      const otherFamily = (
+        await http()
+          .post('/auth/login')
+          .set('X-Forwarded-For', `192.0.2.${++fixtureNumber}`)
+          .send({ email: f.email, password })
+          .expect(200)
+      ).body as AuthResponse;
+      const otherFamilyClaims = JSON.parse(
+        Buffer.from(
+          otherFamily.accessToken.split('.')[1],
+          'base64url',
+        ).toString(),
+      ) as { sid: string };
+      const operationId = randomUUID();
+      const { body } = await f
+        .post('/auth/password/change/proof')
+        .send({ operationId, password })
+        .expect(200);
+      const change = {
+        operationId,
+        proof: body.proof as string,
+        newPassword: 'synthetic replacement password',
+      };
+      const operationRef = recoveryFixture.evidence.operationReference(
+        'auth.password_change',
+        [f.principalId, currentClaims.sid, operationId],
+      );
+      recoveryFixture.failNextConfirmationFor(operationRef);
+      await f.post('/auth/password/change').send(change).expect(503);
+
+      const retries = await Promise.all([
+        f.post('/auth/password/change').send(change),
+        f.post('/auth/password/change').send(change),
+      ]);
+      expect(retries.map(({ status }) => status)).toEqual([400, 400]);
+      await http()
+        .get(`/auth/password/change/${operationId}`)
+        .set('Authorization', `Bearer ${f.tokens.accessToken}`)
+        .set('X-Forwarded-For', f.source)
+        .expect(200, { status: 'committed' });
+      await f
+        .post('/auth/password/change')
+        .send({ ...change, newPassword: 'different synthetic password' })
+        .expect(409);
+
+      await http()
+        .post('/auth/login')
+        .set('X-Forwarded-For', `192.0.2.${++fixtureNumber}`)
+        .send({ email: f.email, password: change.newPassword })
+        .expect(200);
+      const holderSessions = await owner.query<{
+        user_id: string;
+        family_id: string;
+        revoked: boolean;
+      }>(
+        `SELECT user_id, family_id, revoked_at IS NOT NULL AS revoked
+         FROM public.refresh_sessions WHERE user_id IN ($1, $2)
+         ORDER BY user_id, family_id`,
+        [f.principalId, other.principalId],
+      );
+      expect(
+        holderSessions.rows.find((row) => row.family_id === currentClaims.sid)
+          ?.revoked,
+      ).toBe(false);
+      const otherClaims = JSON.parse(
+        Buffer.from(
+          other.tokens.accessToken.split('.')[1],
+          'base64url',
+        ).toString(),
+      ) as { sid: string };
+      expect(
+        holderSessions.rows.find((row) => row.family_id === otherClaims.sid)
+          ?.revoked,
+      ).toBe(false);
+      expect(
+        holderSessions.rows.find(
+          (row) => row.family_id === otherFamilyClaims.sid,
+        )?.revoked,
+      ).toBe(true);
+
+      const records = (await recoveryFixture.readRecords()).filter(
+        (record) => record.operationRef === operationRef,
+      );
+      expect(records.map((record) => record.eventType)).toEqual([
+        'INTENT_RESERVED',
+        'EFFECT_COMMITTED',
+      ]);
+      const evidenceText = JSON.stringify(records);
+      expect(evidenceText).not.toContain(change.proof);
+      expect(evidenceText).not.toContain(change.newPassword);
+      expect(evidenceText).not.toContain(f.email);
+    });
+
+    it('does not claim a pre-existing password receipt without J/K intent', async () => {
+      const f = await signup();
+      const familyId = (
+        JSON.parse(
+          Buffer.from(
+            f.tokens.accessToken.split('.')[1],
+            'base64url',
+          ).toString(),
+        ) as { sid: string }
+      ).sid;
+      const operationId = randomUUID();
+      const { body } = await f
+        .post('/auth/password/change/proof')
+        .send({ operationId, password })
+        .expect(200);
+      const before = await owner.query<{ password_hash: string }>(
+        'SELECT password_hash FROM public.users WHERE id = $1',
+        [f.principalId],
+      );
+      await owner.query(
+        `UPDATE public.identity_password_changes SET committed_at = clock_timestamp()
+         WHERE user_id = $1 AND family_id = $2 AND operation_id = $3`,
+        [f.principalId, familyId, operationId],
+      );
+      const operationRef = recoveryFixture.evidence.operationReference(
+        'auth.password_change',
+        [f.principalId, familyId, operationId],
+      );
+
+      await f
+        .post('/auth/password/change')
+        .send({
+          operationId,
+          proof: body.proof as string,
+          newPassword: 'synthetic replacement password',
+        })
+        .expect(503);
+      const after = await owner.query<{ password_hash: string }>(
+        'SELECT password_hash FROM public.users WHERE id = $1',
+        [f.principalId],
+      );
+      expect(after.rows[0].password_hash).toBe(before.rows[0].password_hash);
+      expect(
+        (await recoveryFixture.readRecords()).filter(
+          (record) => record.operationRef === operationRef,
+        ),
+      ).toHaveLength(0);
+    });
+
+    it('serializes concurrent logout retries and keeps revocation monotonic per holder', async () => {
+      const f = await signup();
+      const other = await signup();
+      const claims = JSON.parse(
+        Buffer.from(f.tokens.accessToken.split('.')[1], 'base64url').toString(),
+      ) as { sid: string };
+      const tokenHash = createHash('sha256')
+        .update(f.tokens.refreshToken)
+        .digest('hex');
+      const operationRef = recoveryFixture.evidence.operationReference(
+        'auth.logout_family',
+        [f.principalId, claims.sid, tokenHash],
+      );
+      const lostResponse = http()
+        .post('/auth/logout')
+        .set('X-V44-Response-Loss', '1')
+        .send({ refreshToken: f.tokens.refreshToken });
+      await expect(lostResponse).rejects.toHaveProperty('code', 'ECONNRESET');
+
+      const retries = await Promise.all([
+        http()
+          .post('/auth/logout')
+          .send({ refreshToken: f.tokens.refreshToken }),
+        http()
+          .post('/auth/logout')
+          .send({ refreshToken: f.tokens.refreshToken }),
+      ]);
+      expect(retries.map(({ status }) => status)).toEqual([204, 204]);
+      const sessions = await owner.query<{
+        family_id: string;
+        revoked: boolean;
+      }>(
+        `SELECT family_id, revoked_at IS NOT NULL AS revoked
+         FROM public.refresh_sessions WHERE user_id = $1 OR user_id = $2`,
+        [f.principalId, other.principalId],
+      );
+      expect(
+        sessions.rows.find((row) => row.family_id === claims.sid)?.revoked,
+      ).toBe(true);
+      const otherClaims = JSON.parse(
+        Buffer.from(
+          other.tokens.accessToken.split('.')[1],
+          'base64url',
+        ).toString(),
+      ) as { sid: string };
+      expect(
+        sessions.rows.find((row) => row.family_id === otherClaims.sid)?.revoked,
+      ).toBe(false);
+
+      const records = (await recoveryFixture.readRecords()).filter(
+        (record) => record.operationRef === operationRef,
+      );
+      expect(records.map((record) => record.eventType)).toEqual([
+        'INTENT_RESERVED',
+        'EFFECT_COMMITTED',
+      ]);
+      const evidenceText = JSON.stringify(records);
+      expect(evidenceText).not.toContain(f.tokens.refreshToken);
+      expect(evidenceText).not.toContain(tokenHash);
+      expect(evidenceText).not.toContain(f.email);
     });
   },
 );

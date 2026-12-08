@@ -1,10 +1,15 @@
+import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
 import { createHmac } from 'crypto';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import {
+  DatabaseService,
+  IdentityDatabaseService,
+} from '../src/common/database/database.service';
 
 describe('Accounts API (e2e)', () => {
   const userId = '10000000-0000-4000-8000-000000000010';
@@ -17,17 +22,23 @@ describe('Accounts API (e2e)', () => {
   };
 
   let app: INestApplication<App>;
+  const identityQuery = jest.fn().mockResolvedValue({ rows: [] });
   const query = jest.fn((text: string, parameters?: unknown[]) => {
     if (text.includes('FROM public.lenver_session_authority'))
       return Promise.resolve({ rows: [{ financialAccess: true }] });
-    if (text.includes('INSERT INTO public.accounts')) {
+    if (text.includes('SELECT public.apply_attested_finance_command')) {
+      const [id, name, currency] = JSON.parse(
+        String(parameters?.[4]),
+      ) as string[];
       return Promise.resolve({
         rows: [
           {
-            ...account,
-            id: parameters?.[0],
-            name: parameters?.[2],
-            currency: parameters?.[3],
+            value: {
+              id,
+              name,
+              currency,
+              createdAt: account.created_at.toISOString(),
+            },
           },
         ],
       });
@@ -41,9 +52,15 @@ describe('Accounts API (e2e)', () => {
     process.env.JWT_ISSUER = 'fintech-api-test';
     process.env.JWT_AUDIENCE = 'fintech-clients-test';
 
+    const writerEvidence = Object.assign(
+      new RecoveryWriterEvidenceService(),
+      recoveryWriterEvidenceStub(),
+    );
     const module = await Test.createTestingModule({
       imports: [AppModule],
     })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(writerEvidence)
       .overrideProvider(DatabaseService)
       .useValue({
         query,
@@ -51,8 +68,10 @@ describe('Accounts API (e2e)', () => {
       })
       .overrideProvider(IdentityDatabaseService)
       .useValue({
-        query,
-        getClient: jest.fn().mockResolvedValue({ query, release: jest.fn() }),
+        query: identityQuery,
+        getClient: jest
+          .fn()
+          .mockResolvedValue({ query: identityQuery, release: jest.fn() }),
       })
       .compile();
 
@@ -115,6 +134,7 @@ describe('Accounts API (e2e)', () => {
     const response = await request(app.getHttpServer())
       .post('/accounts')
       .set('Authorization', `Bearer ${accessToken}`)
+      .set('Idempotency-Key', account.id)
       .send({ name: 'Main', currency: 'BRL' })
       .expect(201);
 
@@ -133,11 +153,16 @@ describe('Accounts API (e2e)', () => {
     expect(body.name).toBe('Main');
     expect(body.currency).toBe('BRL');
     expect(body.createdAt).toBe(account.created_at.toISOString());
-    expect(
-      query.mock.calls.find(([sql]) =>
-        sql.includes('INSERT INTO public.accounts'),
-      )?.[1],
-    ).toEqual([expect.any(String), userId, 'Main', 'BRL']);
+    const command = query.mock.calls.find(([sql]) =>
+      sql.includes('SELECT public.apply_attested_finance_command'),
+    )?.[1];
+    expect(command?.slice(0, 5)).toEqual([
+      `accounts.create.v2:${account.id}`,
+      userId,
+      expect.any(String),
+      'account',
+      JSON.stringify([body.id, 'Main', 'BRL']),
+    ]);
   });
 
   it.each([
@@ -150,6 +175,7 @@ describe('Accounts API (e2e)', () => {
     await request(app.getHttpServer())
       .post('/accounts')
       .set('Authorization', `Bearer ${accessToken}`)
+      .set('Idempotency-Key', account.id)
       .send(body)
       .expect(400);
   });

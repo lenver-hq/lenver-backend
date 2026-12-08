@@ -1,3 +1,5 @@
+import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { createHmac } from 'crypto';
@@ -7,7 +9,10 @@ import { AppModule } from '../src/app.module';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AuthService } from '../src/modules/auth/auth.service';
-import { DatabaseService, IdentityDatabaseService } from '../src/common/database/database.service';
+import {
+  DatabaseService,
+  IdentityDatabaseService,
+} from '../src/common/database/database.service';
 
 const secret = '01234567890123456789012345678901';
 const nonce = 'n'.repeat(43);
@@ -37,6 +42,8 @@ describe('Apple linking API (e2e)', () => {
     ).toString('base64url');
 
     const module = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(recoveryWriterEvidenceStub())
       .overrideProvider(DatabaseService)
       .useValue({ query, getClient: jest.fn().mockResolvedValue(client) })
       .overrideProvider(IdentityDatabaseService)

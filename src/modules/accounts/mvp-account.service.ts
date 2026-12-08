@@ -23,6 +23,7 @@ import {
   MvpWriteIntentService,
   type MvpIntentReservation,
 } from './mvp-write-intent.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 export interface MvpAccountSummary {
   principalId: string;
@@ -42,13 +43,28 @@ export interface MvpAccountSummary {
   asOf: string;
 }
 
-const legacyAdoptionEnabled = () => process.env.LENVER_LEGACY_ADOPTION_ENABLED === '1';
-const legacyWriterFenceSql = `((
-  SELECT count(*) FROM pg_catalog.pg_trigger
-  WHERE tgrelid = 'public.transactions'::pg_catalog.regclass
-    AND tgname IN ('a_mvp_acquire_transaction_holder', 'mvp_transaction_writes_disabled')
-    AND tgenabled IN ('O', 'A')
-) = 2)`;
+const legacyAdoptionEnabled = () =>
+  process.env.LENVER_LEGACY_ADOPTION_ENABLED === '1';
+const legacyWriterFenceSql = `(
+  (
+    SELECT count(*) FROM pg_catalog.pg_trigger
+    WHERE tgrelid = 'public.transactions'::pg_catalog.regclass
+      AND (tgname, tgtype::pg_catalog.int4) IN (
+        ('a_mvp_acquire_transaction_holder', 7),
+        ('mvp_transaction_writes_disabled', 31)
+      )
+      AND tgenabled IN ('O', 'A')
+      AND NOT tgisinternal
+  ) = 2
+  AND EXISTS (
+    SELECT 1 FROM pg_catalog.pg_trigger
+    WHERE tgrelid = 'public.accounts'::pg_catalog.regclass
+      AND tgname = 'a_lenver_acquire_holder'
+      AND tgtype::pg_catalog.int4 = 31
+      AND tgenabled IN ('O', 'A')
+      AND NOT tgisinternal
+  )
+)`;
 
 export const summarySql = (cut = 'statement_timestamp()') => `
   WITH params AS (
@@ -234,8 +250,10 @@ const historySql = `
 export class MvpAccountService {
   constructor(
     private readonly db: DatabaseService,
-    private readonly writeIntents: MvpWriteIntentService =
-      new MvpWriteIntentService(db),
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {}
 
   async read(userId: string, accountId?: string): Promise<MvpAccountSummary> {
@@ -389,7 +407,9 @@ export class MvpAccountService {
           'Existing account adoption is disabled',
         );
       }
-      const { rows: [candidate] } = await this.db.query<{
+      const {
+        rows: [candidate],
+      } = await this.db.query<{
         currency: string;
         ineligible: boolean;
       }>(legacyCandidateSql, [userId, terms.accountId]);
@@ -449,7 +469,15 @@ export class MvpAccountService {
         [hash],
       );
     }
+    const operationRef = `mvp.account.open:${key}`;
+    const evidenceCovered = await this.reserveOpeningEvidence(
+      operationRef,
+      userId,
+      key,
+      hash,
+    );
     const client = await this.db.getClient();
+    let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -463,9 +491,25 @@ export class MvpAccountService {
         request_hash: string;
         response: MvpAccountSummary;
       }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [userId, key],
       );
+      const commitAndConfirm = async (response: MvpAccountSummary) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          userId,
+          hash,
+          {
+            account: response.account,
+            base: response.base,
+            revision: response.revision,
+          },
+          response,
+        );
+        return response;
+      };
       if (receipt) {
         if (receipt.request_hash !== hash) {
           this.conflict(
@@ -473,8 +517,12 @@ export class MvpAccountService {
             'Idempotency key already used for another request',
           );
         }
-        await commitFinancialWrite(client, principal);
-        return receipt.response;
+        if (!evidenceCovered) {
+          await commitFinancialWrite(client, principal);
+          committed = true;
+          return receipt.response;
+        }
+        return await commitAndConfirm(receipt.response);
       }
 
       const completed = await this.writeIntents.claim<MvpAccountSummary>(
@@ -489,8 +537,7 @@ export class MvpAccountService {
         },
       );
       if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
+        return await commitAndConfirm(completed);
       }
 
       if (terms.accountId) {
@@ -508,11 +555,13 @@ export class MvpAccountService {
           );
         }
         const { rowCount } = await client.query(
-          'SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2 FOR UPDATE',
+          'SELECT 1 FROM public.accounts WHERE user_id = $1 AND id = $2',
           [userId, terms.accountId],
         );
         if (!rowCount) throw new NotFoundException('Account not found');
-        const { rows: [candidate] } = await client.query<{
+        const {
+          rows: [candidate],
+        } = await client.query<{
           currency: string;
           ineligible: boolean;
         }>(legacyCandidateSql, [userId, terms.accountId]);
@@ -532,21 +581,24 @@ export class MvpAccountService {
 
       const accountId = terms.accountId ?? randomUUID();
       if (!terms.accountId) {
-        await client.query(
-          "INSERT INTO public.accounts (id, user_id, name, currency) VALUES ($1, $2, 'Conta pessoal', 'BRL')",
-          [accountId, userId],
+        await this.recoveryEvidence.applyFinanceCommand(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          'personal_account',
+          [accountId],
         );
       }
-      const opened = await client.query(
-        `INSERT INTO public.mvp_accounts (user_id, account_id, base_minor, coverage_start, reference_zone)
-         SELECT $1, $2, $3, $4, $5 WHERE $4::pg_catalog.timestamptz <= statement_timestamp()`,
-        [
-          userId,
-          accountId,
-          terms.baseMinor,
-          terms.coverageStart,
-          terms.referenceZone,
-        ],
+      const opened = await this.recoveryEvidence.applyFinanceCommand(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'opening',
+        [accountId, terms.baseMinor, terms.coverageStart, terms.referenceZone],
       );
       if (!opened.rowCount) {
         throw new BadRequestException(
@@ -557,15 +609,18 @@ export class MvpAccountService {
       const {
         rows: [summary],
       } = await client.query<MvpAccountSummary>(summarySql(), [userId, null]);
-      await client.query(
-        `INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response)
-         VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)`,
-        [randomUUID(), userId, key, hash, JSON.stringify(summary)],
+      await this.recoveryEvidence.applyFinanceCommand(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'receipt',
+        [randomUUID(), summary],
       );
-      await commitFinancialWrite(client, principal);
-      return summary;
+      return await commitAndConfirm(summary);
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!committed) await client.query('ROLLBACK');
       if (error instanceof HttpException) throw error;
       if ((error as { code?: string }).code === '55P03') {
         throw new ServiceUnavailableException(
@@ -612,12 +667,49 @@ export class MvpAccountService {
     if (!isUUID(key))
       throw new BadRequestException('Idempotency-Key must be a UUID');
     const terms = this.normalize(dto);
-    return this.writeIntents.reserve(principal, key.toLowerCase(), {
-      operation: 'mvp.account.open',
-      targetId: null,
-      requestHash: this.openingHash(userId, terms),
-      terms,
-    });
+    const normalizedKey = key.toLowerCase();
+    const hash = this.openingHash(userId, terms);
+    const operationRef = `mvp.account.open:${normalizedKey}`;
+    return this.writeIntents.reserve(
+      principal,
+      normalizedKey,
+      {
+        operation: 'mvp.account.open',
+        targetId: null,
+        requestHash: hash,
+        terms,
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          hash,
+          existingReceipt,
+          client,
+        ),
+    );
+  }
+
+  private async reserveOpeningEvidence(
+    operationRef: string,
+    userId: string,
+    key: string,
+    requestHash: string,
+  ): Promise<boolean> {
+    const existing = await this.db.query<{ request_hash: string }>(
+      `SELECT request_hash FROM public.idempotency_keys
+       WHERE user_id = $1 AND idempotency_key = $2`,
+      [userId, key],
+    );
+    if (existing.rows[0] && existing.rows[0].request_hash !== requestHash) {
+      throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
+    }
+    return this.recoveryEvidence.reserve(
+      operationRef,
+      userId,
+      requestHash,
+      Boolean(existing.rowCount),
+    );
   }
 
   private openingHash(userId: string, terms: MvpOpeningDto) {

@@ -3,6 +3,7 @@ import type { DatabaseService } from '../../common/database/database.service';
 import type { AuthConfig } from '../auth/auth.config';
 import type { MvpAuditInput } from './mvp-audit.dto';
 import { MvpAuditService } from './mvp-audit.service';
+import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 
 describe('I5 base audit', () => {
   const holder = randomUUID();
@@ -21,6 +22,8 @@ describe('I5 base audit', () => {
     { jwtSecret: 'fictional-i5-secret' } as AuthConfig,
     {} as never,
     {} as never,
+    undefined,
+    recoveryWriterEvidenceStub(),
   );
 
   beforeEach(() => jest.resetAllMocks());

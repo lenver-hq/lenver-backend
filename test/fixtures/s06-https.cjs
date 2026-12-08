@@ -68,7 +68,7 @@ async function main() {
     await post('/auth/register', { email, password }, 201);
     await owner.query('UPDATE users SET email_verified_at = now() WHERE email = $1', [email]);
     const { accessToken } = await post('/auth/login', { email, password }, 200);
-    const account = await post('/accounts', { name: 'Conta legada S06', currency: 'BRL' }, 201, accessToken);
+    const account = await post('/accounts', { name: 'Conta legada S06', currency: 'BRL' }, 201, accessToken, randomUUID());
     for (const [amountMinor, occurredAt, description] of [
       [5500, '2026-11-14T12:00:00Z', 'Despesa anterior à cobertura'],
       [1800, '2026-11-18T12:00:00Z', 'Café depois do início'],

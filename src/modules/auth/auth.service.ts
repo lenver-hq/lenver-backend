@@ -3,6 +3,7 @@ import {
   ConflictException,
   ForbiddenException,
   HttpException,
+  Inject,
   InternalServerErrorException,
   Injectable,
   ServiceUnavailableException,
@@ -20,7 +21,10 @@ import { promisify } from 'util';
 import type { PoolClient } from 'pg';
 import { isUUID } from 'class-validator';
 import { IdentityDatabaseService } from '../../common/database/database.service';
-import { IdentityMethodReceipt } from './identity-method-receipt';
+import {
+  IdentityMethodReceipt,
+  type IdentityMethodAction,
+} from './identity-method-receipt';
 import { lockHolder, sessionAuthority } from './session-authority';
 import { AuthConfig } from './auth.config';
 import { AuthMethod, AuthPrincipal, AuthResponse } from './auth.types';
@@ -32,6 +36,15 @@ import {
 } from './apple-token.service';
 import { AppleAuthenticationDto } from './dto/apple-authentication.dto';
 import { CredentialsDto } from './dto/credentials.dto';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
+import { IdentityRecoveryWitness } from './identity-recovery-witness';
+import {
+  assertAppleAuthenticationAllowed,
+  assertSyntheticIdentityEmail,
+  isAuthorizedSyntheticEmail,
+  syntheticStagingRequested,
+} from '../../common/synthetic-staging';
+import { identitySqlWriter, type IdentityWrite } from './identity-sql-writer';
 
 const scrypt = promisify(nodeScrypt);
 
@@ -70,6 +83,7 @@ interface JwtPayload {
 }
 
 interface AuthIdentityRow {
+  revoked_at: Date | null;
   unlinked_at: Date | null;
   id: string;
   user_id: string;
@@ -85,43 +99,60 @@ export class AuthService {
     private readonly config: AuthConfig,
     private readonly appleTokens: AppleTokenService,
     private readonly appleRefreshTokens: AppleRefreshTokenCipherService,
+    @Inject(RecoveryWriterEvidenceService)
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {}
 
   async register(dto: CredentialsDto): Promise<AuthResponse> {
-    const userId = randomUUID();
+    assertSyntheticIdentityEmail(dto.email);
+    const witness = this.identityWitness('auth.register', dto.email, [
+      dto.email, dto.password,
+    ]);
+    const userId = holderIdForRegistration(witness.operationRef);
     const familyId = randomUUID();
     const passwordHash = await this.hashPassword(dto.password);
     const refresh = this.newRefreshToken();
-    const client = await this.db.getClient();
 
     try {
-      await client.query('BEGIN');
-      await client.query(
-        `INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, $3)`,
-        [userId, dto.email, passwordHash],
-      );
-      await this.insertRefreshSession(
-        client,
-        userId,
-        familyId,
-        refresh.hash,
-        null,
-      );
-      await client.query('COMMIT');
+      const result = await this.holderTransaction(userId, async (client) => {
+        await client.query(
+          'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+          [witness.operationRef],
+        );
+        await this.recoveryEvidence.assertIdentityNotSuppressed(client, [
+          { method: 'password', value: dto.email },
+        ]);
+        const prior = await witness.read(client, userId);
+        if (prior) {
+          await witness.reserve(client, userId, prior);
+          return { row: prior, replay: true };
+        }
+        const existing = await client.query(
+          'SELECT 1 FROM public.users WHERE email = $1', [dto.email],
+        );
+        if (existing.rowCount) throw new ConflictException('Email already registered');
+        const write = await witness.reserve(client, userId);
+        await write(['create_password_user', dto.email, passwordHash]);
+        await write(['issue_session', randomUUID(), familyId, refresh.hash, null, null]);
+        return {
+          row: await witness.record(client, userId, ['registered', familyId, refresh.hash]),
+          replay: false,
+        };
+      });
+      await witness.confirm(result.row);
+      if (result.replay) throw new ConflictException('Email already registered');
     } catch (error) {
-      await client.query('ROLLBACK');
-      if ((error as { code?: string }).code === '23505') {
+      if (isUsersEmailConflict(error)) {
         throw new ConflictException('Email already registered');
       }
       throw error;
-    } finally {
-      client.release();
     }
 
     return this.authResponse(userId, refresh.token, 'password', familyId);
   }
 
-  async login(dto: CredentialsDto): Promise<AuthResponse> {
+  async login(dto: CredentialsDto, operationId: string = randomUUID()): Promise<AuthResponse> {
+    assertSyntheticIdentityEmail(dto.email);
     const result = await this.db.query<UserRow>(
       `SELECT id, password_hash FROM public.users WHERE email = $1`,
       [dto.email],
@@ -135,7 +166,13 @@ export class AuthService {
       throw new UnauthorizedException('Invalid email or password');
     }
 
-    return this.holderTransaction(user.id, async (client) => {
+    const witness = this.identityWitness('auth.login', [
+      user.id, operationId.toLowerCase(),
+    ], [dto.email, user.password_hash]);
+    const resultWithReceipt = await this.holderTransaction(user.id, async (client) => {
+      await this.recoveryEvidence.assertIdentityNotSuppressed(client, [
+        { method: 'password', value: dto.email },
+      ]);
       const current = await client.query<UserRow>(
         'SELECT id, password_hash FROM public.users WHERE id = $1 AND email = $2',
         [user.id, dto.email],
@@ -143,28 +180,47 @@ export class AuthService {
       if (current.rows[0]?.password_hash !== user.password_hash) {
         throw new UnauthorizedException('Invalid email or password');
       }
+      const prior = await witness.read(client, user.id);
+      const write = await witness.reserve(client, user.id, prior);
+      if (prior) return { row: prior };
       const refresh = this.newRefreshToken();
       const familyId = randomUUID();
-      await this.insertRefreshSession(
-        client,
-        user.id,
-        familyId,
-        refresh.hash,
-        null,
-      );
-      return this.authResponse(user.id, refresh.token, 'password', familyId);
+      await write(['issue_session', randomUUID(), familyId, refresh.hash, null, null]);
+      return {
+        row: await witness.record(client, user.id, ['password-session-issued', familyId, refresh.hash]),
+        response: this.authResponse(user.id, refresh.token, 'password', familyId),
+      };
     });
+    await witness.confirm(resultWithReceipt.row);
+    if (!resultWithReceipt.response)
+      throw new ConflictException({ code: 'FRESH_AUTHENTICATION_REQUIRED' });
+    return resultWithReceipt.response;
   }
 
   async apple(dto: AppleAuthenticationDto): Promise<AuthResponse> {
+    assertAppleAuthenticationAllowed();
     try {
       this.appleRefreshTokens.assertConfigured();
+      const witness = this.identityWitness('auth.apple', dto.authorizationCode, [
+        dto.identityToken, dto.authorizationCode, dto.nonce,
+      ]);
+      const prior = await witness.read(this.db);
+      if (prior) {
+        const row = await this.holderTransaction(prior.user_id, async (client) => {
+          const current = await witness.read(client, prior.user_id);
+          if (!current) throw new ServiceUnavailableException();
+          await witness.reserve(client, prior.user_id, current);
+          return current;
+        });
+        await witness.confirm(row);
+        throw new UnauthorizedException('Invalid Apple authentication');
+      }
       const authorization = await this.appleTokens.exchangeAuthorizationCode(
         dto.identityToken,
         dto.authorizationCode,
         dto.nonce,
       );
-      return await this.createAppleSession(authorization);
+      return await this.createAppleSession(authorization, witness);
     } catch (error) {
       if (error instanceof AppleAuthError) this.throwPublicAppleError(error);
       throw error;
@@ -177,13 +233,17 @@ export class AuthService {
     password?: string,
     operationId?: string,
   ): Promise<void> {
+    assertAppleAuthenticationAllowed();
     if (principal.authMethod !== 'password') {
       throw new ForbiddenException('Password authentication required');
     }
 
-    const receipt = operationId
-      ? new IdentityMethodReceipt(principal, operationId, 'apple_link')
-      : undefined;
+    const receipt = this.methodReceipt(
+      principal,
+      operationId,
+      'apple_link',
+      [dto.identityToken, dto.authorizationCode, dto.nonce, password ?? null],
+    );
     if (await this.replayIdentityMethod(principal, receipt)) return;
 
     const passwordHash = await this.provePassword(principal.userId, password);
@@ -216,9 +276,13 @@ export class AuthService {
       receipt,
     );
     if (!authorization) return;
-    return this.holderTransaction(principal.userId, async (client) => {
+    const response = await this.holderTransaction(principal.userId, async (client) => {
       await sessionAuthority(client, principal);
-      if (await receipt?.exists(client)) return;
+      await this.assertHolderNotSuppressed(client, principal);
+      if (receipt && await receipt.exists(client)) {
+        await this.reserveMethodEvidence(client, receipt);
+        return;
+      }
       const result = await client.query(
         `SELECT 1 FROM public.refresh_sessions s
          JOIN public.auth_identities i ON i.id = s.auth_identity_id
@@ -228,8 +292,13 @@ export class AuthService {
       );
       if (!result.rowCount)
         throw new ForbiddenException('Invalid method proof');
-      return work(client);
+      if (receipt) await this.reserveMethodEvidence(client, receipt);
+      const response = await work(client);
+      if (receipt) await receipt.record(this.methodWriter(client, receipt));
+      return response;
     });
+    if (receipt) await this.confirmMethodEvidence(receipt);
+    return response;
   }
 
   async contextualProofWork<T>(
@@ -256,6 +325,7 @@ export class AuthService {
       principal.userId,
       async (client) => {
         await sessionAuthority(client, principal, true);
+        await this.assertHolderNotSuppressed(client, principal);
         if (hash) {
           await this.assertPasswordUnchanged(client, principal.userId, hash);
         } else {
@@ -297,12 +367,90 @@ export class AuthService {
   ): Promise<boolean> {
     if (!receipt) return false;
     await sessionAuthority(this.db, principal, true);
-    return receipt.exists(this.db);
+    if (!(await receipt.exists(this.db))) return false;
+    const existing = await this.holderTransaction(principal.userId, async (client) => {
+      await sessionAuthority(client, principal, true);
+      await this.assertHolderNotSuppressed(client, principal);
+      if (!(await receipt.exists(client))) return false;
+      return this.reserveMethodEvidence(client, receipt);
+    });
+    if (existing) await this.confirmMethodEvidence(receipt);
+    return existing;
+  }
+
+  methodReceipt(
+    principal: AuthPrincipal,
+    operationId: string | undefined,
+    action: IdentityMethodAction,
+    terms: unknown,
+  ): IdentityMethodReceipt {
+    const clientKey = operationId !== undefined;
+    const resolvedOperationId = operationId?.toLowerCase() ?? holderIdForRegistration(
+      this.recoveryOperationReference('auth.method_operation', [
+        principal.userId,
+        principal.familyId,
+        action,
+        terms,
+      ]),
+    );
+    return new IdentityMethodReceipt(
+      principal,
+      resolvedOperationId,
+      action,
+      this.recoveryOperationReference(
+        'auth.method_request',
+        clientKey ? terms : [principal.userId, principal.familyId, action, terms],
+      ),
+    );
+  }
+
+  async reserveMethodEvidence(
+    client: PoolClient,
+    receipt: IdentityMethodReceipt,
+  ): Promise<boolean> {
+    const existing = await receipt.exists(client);
+    const covered = await this.recoveryEvidence.reserve(
+      this.methodOperationRef(receipt),
+      receipt.principal.userId,
+      receipt.requestRef,
+      existing,
+      client,
+    );
+    if (!covered) throw new ServiceUnavailableException({
+      code: 'RECOVERY_EVIDENCE_INCONCLUSIVE',
+    });
+    return existing;
+  }
+
+  methodWriter(client: PoolClient, receipt: IdentityMethodReceipt): IdentityWrite {
+    return identitySqlWriter(
+      this.recoveryEvidence, client, this.methodOperationRef(receipt),
+      receipt.principal.userId, receipt.requestRef, receipt.principal,
+    );
+  }
+
+  async confirmMethodEvidence(receipt: IdentityMethodReceipt): Promise<void> {
+    await this.recoveryEvidence.confirm(
+      this.methodOperationRef(receipt),
+      receipt.principal.userId,
+      receipt.requestRef,
+      { action: receipt.action },
+      { familyId: receipt.principal.familyId, operationId: receipt.operationId },
+    );
+  }
+
+  private methodOperationRef(receipt: IdentityMethodReceipt): string {
+    return this.recoveryOperationReference(`auth.${receipt.action}`, [
+      receipt.principal.userId,
+      receipt.principal.familyId,
+      receipt.operationId,
+    ]);
   }
 
   private async exchangeApple(
     dto: AppleAuthenticationDto,
   ): Promise<AppleAuthorizationExchange> {
+    assertAppleAuthenticationAllowed();
     try {
       this.appleRefreshTokens.assertConfigured();
       return await this.appleTokens.exchangeAuthorizationCode(
@@ -320,6 +468,25 @@ export class AuthService {
     const hash = this.hashToken(refreshToken);
     const initial = await this.findRefresh(this.db, hash);
     if (!initial?.family_expires_at) throw new UnauthorizedException();
+    if (syntheticStagingRequested()) {
+      if (initial.auth_identity_id) assertAppleAuthenticationAllowed();
+      const { rows: [identity] } = await this.db.query<{
+        email: string | null;
+        hasApple: boolean;
+      }>(
+        `SELECT u.email,
+                EXISTS (SELECT 1 FROM public.auth_identities i
+                  WHERE i.user_id = u.id AND i.provider = 'apple'
+                    AND i.revoked_at IS NULL AND i.unlinked_at IS NULL) AS "hasApple"
+         FROM public.users u WHERE u.id = $1`,
+        [initial.user_id],
+      );
+      if (!isAuthorizedSyntheticEmail(identity?.email) || identity?.hasApple)
+        throw new UnauthorizedException();
+    }
+    const scope = [initial.user_id, initial.family_id, hash];
+    const rotation = this.identityWitness('auth.refresh_rotate', scope, scope);
+    const revocation = this.identityWitness('auth.refresh_revoke', scope, scope);
 
     let providerResult:
       { ciphertext: string | null; accepted: boolean } | undefined;
@@ -340,11 +507,22 @@ export class AuthService {
       }
     }
 
-    const response = await this.holderTransaction(
+    const outcome = await this.holderTransaction(
       initial.user_id,
       async (client) => {
         const session = await this.findRefresh(client, hash);
         if (!session?.family_expires_at) return;
+        if (session.user_id !== initial.user_id || session.family_id !== initial.family_id)
+          throw new ServiceUnavailableException();
+        const priorRotation = await rotation.read(client, session.user_id);
+        const priorRevocation = await revocation.read(client, session.user_id);
+        if (priorRotation) await rotation.reserve(client, session.user_id, priorRotation);
+        if (priorRevocation) {
+          await revocation.reserve(client, session.user_id, priorRevocation);
+          return { rotationRow: priorRotation, revocationRow: priorRevocation };
+        }
+        if (priorRotation && !session.revoked_at)
+          throw new ServiceUnavailableException();
         const identity = session.auth_identity_id
           ? await this.findAppleRefresh(client, session.auth_identity_id)
           : undefined;
@@ -360,34 +538,43 @@ export class AuthService {
           !identity.revoked_at &&
           !identity.unlinked_at
         ) {
-          await client.query(
-            'UPDATE public.auth_identities SET revoked_at = clock_timestamp() WHERE id = $1',
-            [identity.id],
-          );
-          await this.revokeAppleSessions(client, identity.id);
-          return;
+          const write = await revocation.reserve(client, session.user_id);
+          await write(['revoke_apple_identity', identity.id]);
+          return {
+            rotationRow: priorRotation,
+            revocationRow: await revocation.record(client, session.user_id, [
+              'apple-provider-rejected', identity.id, identity.provider_refresh_token_ciphertext,
+            ]),
+          };
         }
-        if (session.revoked_at || session.expired) {
-          await this.revokeFamily(client, session.user_id, session.family_id);
-          return;
+        if (
+          session.revoked_at ||
+          session.expired ||
+          (session.auth_identity_id && (!identity || identity.revoked_at || identity.unlinked_at))
+        ) {
+          if (!(await this.hasUnrevokedFamily(client, session.user_id, session.family_id)))
+            return { rotationRow: priorRotation };
+          const write = await revocation.reserve(client, session.user_id);
+          await write(['revoke_family', session.family_id]);
+          return {
+            rotationRow: priorRotation,
+            revocationRow: await revocation.record(client, session.user_id, [
+              'refresh-family-revoked', session.family_id,
+            ]),
+          };
         }
 
-        if (session.auth_identity_id) {
-          if (!identity || identity.revoked_at || identity.unlinked_at) {
-            await this.revokeFamily(client, session.user_id, session.family_id);
-            return;
-          }
-          if (identity.validation_due) {
-            if (!matchingProviderResult?.accepted) {
-              throw new ServiceUnavailableException(
-                'Apple authentication is temporarily unavailable',
-              );
-            }
-            await client.query(
-              'UPDATE public.auth_identities SET last_provider_validation_at = clock_timestamp() WHERE id = $1',
-              [identity.id],
+        await this.assertHolderNotSuppressed(client, {
+          userId: session.user_id,
+          familyId: session.family_id,
+          authMethod: session.auth_identity_id ? 'apple' : 'password',
+        });
+
+        if (identity) {
+          if (identity.validation_due && !matchingProviderResult?.accepted)
+            throw new ServiceUnavailableException(
+              'Apple authentication is temporarily unavailable',
             );
-          }
         } else {
           const password = await client.query(
             'SELECT 1 FROM public.users WHERE id = $1 AND password_hash IS NOT NULL',
@@ -396,25 +583,27 @@ export class AuthService {
           if (!password.rowCount) return;
         }
 
-        await client.query(
-          'UPDATE public.refresh_sessions SET revoked_at = clock_timestamp() WHERE token_hash = $1',
-          [hash],
-        );
+        const write = await rotation.reserve(client, session.user_id);
+        const usable = await this.findRefresh(client, hash);
+        if (usable?.expired || usable?.revoked_at || !usable?.family_expires_at)
+          return;
+        if (identity?.validation_due) await write(['confirm_apple_validation', identity.id]);
+        await write(['revoke_session', hash]);
         const next = this.newRefreshToken();
-        await this.insertRefreshSession(
-          client,
-          session.user_id,
-          session.family_id,
-          next.hash,
-          session.auth_identity_id,
-          session.family_expires_at,
-        );
-        return this.authResponse(
-          session.user_id,
-          next.token,
-          session.auth_identity_id ? 'apple' : 'password',
-          session.family_id,
-        );
+        await write(['issue_session', randomUUID(), session.family_id, next.hash,
+          session.auth_identity_id, session.family_expires_at]);
+        return {
+          rotationRow: await rotation.record(client, session.user_id, [
+            'refresh-rotated', session.family_id, next.hash, identity?.id ?? null,
+            Boolean(identity?.validation_due),
+          ]),
+          response: this.authResponse(
+            session.user_id,
+            next.token,
+            session.auth_identity_id ? 'apple' : 'password',
+            session.family_id,
+          ),
+        };
       },
     ).catch((error: unknown) => {
       if (initial.auth_identity_id && !(error instanceof HttpException)) {
@@ -422,8 +611,10 @@ export class AuthService {
       }
       throw error;
     });
-    if (!response) throw new UnauthorizedException('Invalid refresh token');
-    return response;
+    await rotation.confirm(outcome?.rotationRow);
+    await revocation.confirm(outcome?.revocationRow);
+    if (!outcome?.response) throw new UnauthorizedException('Invalid refresh token');
+    return outcome.response;
   }
 
   private async findRefresh(
@@ -512,38 +703,135 @@ export class AuthService {
     }
   }
 
-  private async revokeAppleSessions(
-    client: PoolClient,
-    identityId: string,
-  ): Promise<void> {
-    await client.query(
-      `UPDATE public.refresh_sessions SET revoked_at = COALESCE(revoked_at, now())
-       WHERE auth_identity_id = $1`,
-      [identityId],
-    );
-  }
-
   async logout(refreshToken: string): Promise<void> {
-    const session = await this.findRefresh(
-      this.db,
-      this.hashToken(refreshToken),
+    const tokenHash = this.hashToken(refreshToken);
+    const session = await this.findRefresh(this.db, tokenHash);
+    if (!session) return;
+    const witness = this.identityWitness(
+      'auth.logout_family',
+      [session.user_id, session.family_id, tokenHash],
+      tokenHash,
     );
-    if (session)
-      await this.holderTransaction(session.user_id, (client) =>
-        this.revokeFamily(client, session.user_id, session.family_id),
-      );
+    const row = await this.holderTransaction(
+      session.user_id,
+      async (client) => {
+        const current = await this.findRefresh(client, tokenHash);
+        if (
+          !current ||
+          current.user_id !== session.user_id ||
+          current.family_id !== session.family_id
+        )
+          return;
+        const prior = await witness.read(client, session.user_id);
+        const active = await this.hasUnrevokedFamily(client, session.user_id, session.family_id);
+        if (prior) {
+          if (active) throw new ServiceUnavailableException();
+          await witness.reserve(client, session.user_id, prior);
+          return prior;
+        }
+        if (!active) return;
+        const write = await witness.reserve(client, session.user_id);
+        await write(['revoke_family', session.family_id]);
+        return witness.record(client, session.user_id, ['session-family-revoked', session.family_id]);
+      },
+    );
+    await witness.confirm(row);
   }
 
-  private async revokeFamily(
+  async holderEvidenceTransaction<T>(
+    userId: string,
+    operationRef: string,
+    requestHash: string,
+    effect: unknown,
+    receipt: unknown,
+    work: (
+      client: PoolClient,
+      reserve: (existingReceipt?: boolean) => Promise<boolean>,
+      write: IdentityWrite,
+    ) => Promise<T>,
+    principal: AuthPrincipal,
+  ): Promise<T> {
+    const { result, reserved } = await this.holderTransaction(
+      userId,
+      async (client) => {
+        let reserved = false;
+        const result = await work(client, async (existingReceipt = false) => {
+          const covered = await this.recoveryEvidence.reserve(
+            operationRef,
+            userId,
+            requestHash,
+            existingReceipt,
+            client,
+          );
+          reserved ||= covered;
+          return covered;
+        }, identitySqlWriter(this.recoveryEvidence, client, operationRef, userId, requestHash, principal));
+        return { result, reserved };
+      },
+    );
+    if (reserved)
+      await this.recoveryEvidence.confirm(
+        operationRef,
+        userId,
+        requestHash,
+        effect,
+        receipt,
+      );
+    return result;
+  }
+
+  recoveryOperationReference(operation: string, value: unknown): string {
+    return this.recoveryEvidence.operationReference(operation, value);
+  }
+
+  identityWitness(operation: string, key: unknown, terms: unknown, principal?: AuthPrincipal) {
+    return new IdentityRecoveryWitness(
+      this.recoveryEvidence,
+      operation,
+      key,
+      terms,
+      principal,
+    );
+  }
+
+  async assertNotSuppressed(principal: AuthPrincipal): Promise<void> {
+    await this.holderTransaction(principal.userId, (client) =>
+      this.assertHolderNotSuppressed(client, principal),
+    );
+  }
+
+  async assertHolderNotSuppressed(
+    client: PoolClient,
+    principal: AuthPrincipal,
+  ): Promise<void> {
+    if (!principal.familyId || !principal.authMethod)
+      throw new UnauthorizedException();
+    await this.recoveryEvidence.assertHolderNotSuppressed(
+      client,
+      principal.userId,
+      principal.familyId,
+      principal.authMethod,
+    );
+  }
+
+  async assertIdentitiesNotSuppressed(
+    client: PoolClient,
+    identities: readonly { method: 'password' | 'apple'; value: string }[],
+  ): Promise<void> {
+    await this.recoveryEvidence.assertIdentityNotSuppressed(client, identities);
+  }
+
+  private async hasUnrevokedFamily(
     client: PoolClient,
     userId: string,
     familyId: string,
-  ): Promise<void> {
-    await client.query(
-      `UPDATE public.refresh_sessions SET revoked_at = clock_timestamp()
-       WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL`,
+  ): Promise<boolean> {
+    const result = await client.query(
+      `SELECT 1 FROM public.refresh_sessions
+       WHERE user_id = $1 AND family_id = $2 AND revoked_at IS NULL LIMIT 1`,
       [userId, familyId],
     );
+    return Boolean(result.rowCount);
   }
 
   async holderTransaction<T>(
@@ -551,21 +839,37 @@ export class AuthService {
     work: (client: PoolClient) => Promise<T>,
     db: Pick<IdentityDatabaseService, 'getClient'> = this.db,
   ): Promise<T> {
-    const client = await db.getClient();
-    let discard = false;
-    try {
-      await client.query('BEGIN');
-      await lockHolder(client, userId);
-      const result = await work(client);
-      await client.query('COMMIT');
-      return result;
-    } catch (error) {
-      await client.query('ROLLBACK').catch(() => {
-        discard = true;
-      });
-      throw error;
-    } finally {
-      client.release(discard || undefined);
+    for (let attempt = 0; ; attempt += 1) {
+      const client = await db.getClient();
+      let discard = false;
+      let retryDeadlock = false;
+      try {
+        await client.query('BEGIN');
+        await lockHolder(client, userId);
+        const result = await work(client);
+        await client.query('COMMIT');
+        return result;
+      } catch (error) {
+        await client.query('ROLLBACK').catch(() => {
+          discard = true;
+        });
+        if (
+          typeof error === 'object' &&
+          error !== null &&
+          'constraint' in error &&
+          error.constraint === 'account_deletion_fence'
+        ) throw new ForbiddenException('Identity unavailable');
+        retryDeadlock =
+          attempt < 2 &&
+          typeof error === 'object' &&
+          error !== null &&
+          'code' in error &&
+          error.code === '40P01';
+        if (!retryDeadlock) throw error;
+      } finally {
+        client.release(discard || undefined);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
     }
   }
 
@@ -634,6 +938,7 @@ export class AuthService {
 
   private async createAppleSession(
     authorization: AppleAuthorizationExchange,
+    witness: IdentityRecoveryWitness,
   ): Promise<AuthResponse> {
     const client = await this.db.getClient();
     const refresh = this.newRefreshToken();
@@ -647,10 +952,16 @@ export class AuthService {
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
         [`apple:${authorization.subject}`],
       );
+      await this.assertIdentitiesNotSuppressed(client, [
+        { method: 'apple', value: authorization.subject },
+        ...(authorization.email
+          ? [{ method: 'password' as const, value: authorization.email }]
+          : []),
+      ]);
 
       const existing = await client.query<AuthIdentityRow>(
         `
-          SELECT id, user_id, unlinked_at
+          SELECT id, user_id, unlinked_at, revoked_at
           FROM public.auth_identities
           WHERE provider = 'apple' AND provider_subject = $1
         `,
@@ -658,35 +969,27 @@ export class AuthService {
       );
       let identityId = existing.rows[0]?.id;
       let userId = existing.rows[0]?.user_id;
+      const prior = await witness.read(client);
+      if (prior) {
+        if (!userId || prior.user_id !== userId) throw new ServiceUnavailableException();
+        await lockHolder(client, userId);
+        await witness.reserve(client, userId, prior);
+        await client.query('COMMIT');
+        transactionOpen = false;
+        await witness.confirm(prior);
+        throw new UnauthorizedException('Invalid Apple authentication');
+      }
 
+      let write: IdentityWrite;
       if (identityId && userId) {
         await lockHolder(client, userId);
         const current = await this.findAppleRefresh(client, identityId);
         if (!current || current.unlinked_at) throw accountLinkRequired();
-        const ciphertext = this.appleRefreshTokens.encrypt(
-          authorization.refreshToken,
-          identityId,
-        );
-        await client.query(
-          `
-            UPDATE public.auth_identities
-            SET provider_email = COALESCE($1, provider_email),
-                is_private_email = CASE
-                  WHEN $1 IS NULL THEN is_private_email
-                  ELSE $2
-                END,
-                provider_refresh_token_ciphertext = $3,
-                last_provider_validation_at = now(),
-                revoked_at = NULL
-            WHERE id = $4
-          `,
-          [
-            authorization.email ?? null,
-            authorization.isPrivateEmail,
-            ciphertext,
-            identityId,
-          ],
-        );
+        assertNewAppleAuthority(authorization, current.revoked_at);
+        write = await witness.reserve(client, userId);
+        const ciphertext = this.appleRefreshTokens.encrypt(authorization.refreshToken, identityId);
+        await write(['renew_apple_identity', identityId,
+          authorization.email ?? null, authorization.isPrivateEmail, ciphertext]);
       } else {
         if (authorization.email) {
           const collision = await client.query(
@@ -696,44 +999,25 @@ export class AuthService {
           if (collision.rowCount) throw accountLinkRequired();
         }
 
-        userId = randomUUID();
+        userId = holderIdForRegistration(
+          this.recoveryOperationReference('auth.apple_holder', authorization.subject),
+        );
         identityId = randomUUID();
-        const ciphertext = this.appleRefreshTokens.encrypt(
-          authorization.refreshToken,
-          identityId,
-        );
-        await client.query(
-          'INSERT INTO public.users (id, email, password_hash) VALUES ($1, $2, NULL)',
-          [userId, authorization.email ?? null],
-        );
-        await client.query(
-          `
-            INSERT INTO public.auth_identities (
-              id, user_id, provider, provider_subject, provider_email,
-              is_private_email, provider_refresh_token_ciphertext,
-              last_provider_validation_at
-            ) VALUES ($1, $2, 'apple', $3, $4, $5, $6, now())
-          `,
-          [
-            identityId,
-            userId,
-            authorization.subject,
-            authorization.email ?? null,
-            authorization.isPrivateEmail,
-            ciphertext,
-          ],
-        );
+        await lockHolder(client, userId);
+        write = await witness.reserve(client, userId);
+        const ciphertext = this.appleRefreshTokens.encrypt(authorization.refreshToken, identityId);
+        await write(['create_apple_user', authorization.email ?? null]);
+        await write(['create_apple_identity', identityId, authorization.subject,
+          authorization.email ?? null, authorization.isPrivateEmail, ciphertext]);
       }
 
-      await this.insertRefreshSession(
-        client,
-        userId,
-        familyId,
-        refresh.hash,
-        identityId,
-      );
+      await write(['issue_session', randomUUID(), familyId, refresh.hash, identityId, null]);
+      const row = await witness.record(client, userId, [
+        'apple-session-issued', identityId, familyId, refresh.hash, authorization.issuedAt,
+      ]);
       await client.query('COMMIT');
       transactionOpen = false;
+      await witness.confirm(row);
       return this.authResponse(userId, refresh.token, 'apple', familyId);
     } catch (error) {
       if (transactionOpen) await client.query('ROLLBACK');
@@ -748,7 +1032,7 @@ export class AuthService {
     principal: AuthPrincipal,
     authorization: AppleAuthorizationExchange,
     passwordHash: string,
-    receipt?: IdentityMethodReceipt,
+    receipt: IdentityMethodReceipt,
   ): Promise<void> {
     const { userId } = principal;
     const client = await this.db.getClient();
@@ -763,16 +1047,25 @@ export class AuthService {
       );
       await lockHolder(client, userId);
       await sessionAuthority(client, principal, true);
-      if (await receipt?.exists(client)) {
+      await this.assertHolderNotSuppressed(client, principal);
+      await this.assertIdentitiesNotSuppressed(client, [
+        { method: 'apple', value: authorization.subject },
+        ...(authorization.email
+          ? [{ method: 'password' as const, value: authorization.email }]
+          : []),
+      ]);
+      if (receipt && await receipt.exists(client)) {
+        await this.reserveMethodEvidence(client, receipt);
         await client.query('COMMIT');
         transactionOpen = false;
+        await this.confirmMethodEvidence(receipt);
         return;
       }
       await this.assertPasswordUnchanged(client, userId, passwordHash);
 
       const existing = await client.query<AuthIdentityRow>(
         `
-          SELECT id, user_id, unlinked_at
+          SELECT id, user_id, unlinked_at, revoked_at
           FROM public.auth_identities
           WHERE provider = 'apple' AND provider_subject = $1
         `,
@@ -783,59 +1076,24 @@ export class AuthService {
       if (identity && identity.user_id !== userId) {
         throw appleIdentityLinkConflict();
       }
+      if (identity) assertNewAppleAuthority(authorization, identity.revoked_at, identity.unlinked_at);
 
       const identityId = identity?.id ?? randomUUID();
-      const ciphertext = this.appleRefreshTokens.encrypt(
-        authorization.refreshToken,
-        identityId,
-      );
-
+      await this.reserveMethodEvidence(client, receipt);
+      const write = this.methodWriter(client, receipt);
+      const ciphertext = this.appleRefreshTokens.encrypt(authorization.refreshToken, identityId);
       if (identity) {
-        await client.query(
-          `
-            UPDATE public.auth_identities
-            SET provider_email = COALESCE($1, provider_email),
-                is_private_email = CASE
-                  WHEN $1 IS NULL THEN is_private_email
-                  ELSE $2
-                END,
-                provider_refresh_token_ciphertext = $3,
-                last_provider_validation_at = now(),
-                revoked_at = NULL,
-                unlinked_at = NULL
-            WHERE id = $4 AND user_id = $5
-          `,
-          [
-            authorization.email ?? null,
-            authorization.isPrivateEmail,
-            ciphertext,
-            identityId,
-            userId,
-          ],
-        );
+        await write(['relink_apple_identity', identityId, authorization.email ?? null,
+          authorization.isPrivateEmail, ciphertext]);
       } else {
-        await client.query(
-          `
-            INSERT INTO public.auth_identities (
-              id, user_id, provider, provider_subject, provider_email,
-              is_private_email, provider_refresh_token_ciphertext,
-              last_provider_validation_at
-            ) VALUES ($1, $2, 'apple', $3, $4, $5, $6, now())
-          `,
-          [
-            identityId,
-            userId,
-            authorization.subject,
-            authorization.email ?? null,
-            authorization.isPrivateEmail,
-            ciphertext,
-          ],
-        );
+        await write(['create_apple_identity', identityId, authorization.subject, authorization.email ?? null,
+          authorization.isPrivateEmail, ciphertext]);
       }
 
-      await receipt?.record(client);
+      await receipt.record(write);
       await client.query('COMMIT');
       transactionOpen = false;
+      if (receipt) await this.confirmMethodEvidence(receipt);
     } catch (error) {
       if (transactionOpen) await client.query('ROLLBACK');
       if (isAppleIdentityConflict(error)) throw appleIdentityLinkConflict();
@@ -934,32 +1192,43 @@ export class AuthService {
     password: string,
     operationId?: string,
   ): Promise<void> {
-    if (operationId && principal.authMethod !== 'password') {
+    assertAppleAuthenticationAllowed();
+    if (principal.authMethod !== 'password') {
       throw new ForbiddenException(
         'Password session required for a reconcilable Apple unlink',
       );
     }
-    const receipt = operationId
-      ? new IdentityMethodReceipt(principal, operationId, 'apple_unlink')
-      : undefined;
+    const terms: unknown[] = [password];
+    if (!operationId) {
+      const state = await this.db.query<{
+        id: string;
+        unlinked_at: Date | null;
+        provider_refresh_token_ciphertext: string | null;
+      }>(
+        `SELECT id, unlinked_at, provider_refresh_token_ciphertext
+         FROM public.auth_identities WHERE user_id = $1 AND provider = 'apple'`,
+        [principal.userId],
+      );
+      terms.push(state.rows);
+    }
+    const receipt = this.methodReceipt(
+      principal,
+      operationId,
+      'apple_unlink',
+      terms,
+    );
     if (await this.replayIdentityMethod(principal, receipt)) return;
     const hash = await this.provePassword(principal.userId, password);
     await this.holderTransaction(principal.userId, async (client) => {
       await sessionAuthority(client, principal);
-      if (await receipt?.exists(client)) return;
+      await this.assertHolderNotSuppressed(client, principal);
       await this.assertPasswordUnchanged(client, principal.userId, hash);
-      const result = await client.query<{ id: string }>(
-        `UPDATE public.auth_identities SET unlinked_at = clock_timestamp(),
-                revoked_at = COALESCE(revoked_at, clock_timestamp()),
-                provider_refresh_token_ciphertext = NULL
-         WHERE user_id = $1 AND provider = 'apple' AND unlinked_at IS NULL
-         RETURNING id`,
-        [principal.userId],
-      );
-      if (result.rows[0])
-        await this.revokeAppleSessions(client, result.rows[0].id);
-      await receipt?.record(client);
+      if (receipt && await this.reserveMethodEvidence(client, receipt)) return;
+      const write = this.methodWriter(client, receipt);
+      await write(['unlink_apple_identity']);
+      await receipt.record(write);
     });
+    if (receipt) await this.confirmMethodEvidence(receipt);
   }
 
   async hashPassword(password: string): Promise<string> {
@@ -993,32 +1262,6 @@ export class AuthService {
     return false;
   }
 
-  private async insertRefreshSession(
-    client: { query: (text: string, values?: unknown[]) => Promise<unknown> },
-    userId: string,
-    familyId: string,
-    tokenHash: string,
-    authIdentityId: string | null,
-    familyExpiresAt?: Date,
-  ): Promise<void> {
-    await client.query(
-      `
-        INSERT INTO public.refresh_sessions (
-          id, user_id, auth_identity_id, family_id, token_hash, expires_at, family_expires_at
-        ) VALUES ($1, $2, $3, $4, $5, clock_timestamp() + interval '720 hours',
-                  COALESCE($6, clock_timestamp() + interval '2160 hours'))
-      `,
-      [
-        randomUUID(),
-        userId,
-        authIdentityId,
-        familyId,
-        tokenHash,
-        familyExpiresAt,
-      ],
-    );
-  }
-
   private throwPublicAppleError(error: AppleAuthError): never {
     if (
       error.code === 'INVALID_IDENTITY_TOKEN' ||
@@ -1032,6 +1275,22 @@ export class AuthService {
     throw new ServiceUnavailableException(
       'Apple authentication is temporarily unavailable',
     );
+  }
+}
+
+function holderIdForRegistration(operationRef: string): string {
+  const hex = operationRef.split(':')[1];
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function assertNewAppleAuthority(
+  authorization: AppleAuthorizationExchange,
+  ...fences: (Date | null | undefined)[]
+): void {
+  if (fences.some((fence) => fence &&
+    (!Number.isSafeInteger(authorization.issuedAt) ||
+      authorization.issuedAt * 1000 <= fence.getTime()))) {
+    throw new UnauthorizedException('Invalid Apple authentication');
   }
 }
 

@@ -93,6 +93,7 @@ else
   IOS_BUILD_STATUS="failed"
 fi
 
+# Simulator unit tests exercise protected storage, so keep the host app signed locally.
 CURRENT_STEP="iOS StagingRelease unit and UI test target compilation"
 if run_step "$CURRENT_STEP" xcodebuild \
     -project "${IOS_ROOT}/Lenver.xcodeproj" \
@@ -102,7 +103,7 @@ if run_step "$CURRENT_STEP" xcodebuild \
     -derivedDataPath "${TEMP_ROOT}/ios-test-derived-data" \
     LENVER_STAGING_API_BASE_URL=https://staging.example.test \
     ENABLE_TESTABILITY=YES \
-    CODE_SIGNING_ALLOWED=NO build-for-testing; then
+    build-for-testing; then
   IOS_TEST_BUILD_STATUS="passed"
 else
   IOS_TEST_BUILD_STATUS="failed"
@@ -118,7 +119,6 @@ if [[ -n "${IOS_SIMULATOR_UDID:-}" ]]; then
       -derivedDataPath "${TEMP_ROOT}/ios-test-derived-data" \
       LENVER_STAGING_API_BASE_URL=https://staging.example.test \
       ENABLE_TESTABILITY=YES \
-      CODE_SIGNING_ALLOWED=NO \
       -only-testing:LenverTests test; then
     IOS_UNIT_TEST_STATUS="passed"
   else
@@ -152,7 +152,7 @@ if [[ "${VALIDATE_NODE24_DOCKER:-0}" == "1" ]]; then
 fi
 
 SCHEMA_VERSION="$(node -p "require('./dist/common/database/schema-compatibility').COMPATIBILITY_SCHEMA_VERSION")"
-[[ "$SCHEMA_VERSION" == "20261203_v44b_durable_intents" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
+[[ "$SCHEMA_VERSION" == "20261205_v6a_coordinated_deletion" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
 
 CURRENT_STEP="starting isolated PostgreSQL"
 PGPORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
@@ -252,12 +252,34 @@ psql_db lenver_bootstrap_test -f migrations/20261202_er03_p04.sql >/dev/null
 psql_db lenver_bootstrap_test -f migrations/20261202_er03_p05.sql >/dev/null
 psql_db lenver_bootstrap_test -f migrations/20261203_v44b_durable_intents.sql >/dev/null
 psql_db lenver_bootstrap_test -f migrations/20261205_v5_legacy_writer_fence.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261205_v6a_coordinated_deletion.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261206_v6b_recovery_provenance.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261206_v6b_identity_suppression_read.sql >/dev/null
+psql_db lenver_bootstrap_test -f migrations/20261206_v6b_replay_account_creation.sql >/dev/null
 psql_db lenver_upgrade_test -f test/fixtures/compatibility/restricted-runtime.sql >/dev/null
 PGOPTIONS="-c lenver_p04.legacy_runtime=lenver_v1_test_runtime" \
   psql_db lenver_upgrade_test -f migrations/20261202_er03_p04.sql >/dev/null
 psql_db lenver_upgrade_test -f migrations/20261202_er03_p05.sql >/dev/null
 psql_db lenver_upgrade_test -f migrations/20261203_v44b_durable_intents.sql >/dev/null
 psql_db lenver_upgrade_test -f migrations/20261205_v5_legacy_writer_fence.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261205_v6a_coordinated_deletion.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261206_v6b_recovery_provenance.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261206_v6b_identity_suppression_read.sql >/dev/null
+psql_db lenver_upgrade_test -f migrations/20261206_v6b_replay_account_creation.sql >/dev/null
+
+for migration in \
+  migrations/20261206_v6b_identity_method_witness.sql \
+  migrations/20261206_v6b_deletion_proof_witness.sql \
+  migrations/20261206_v6b_deletion_acceptance_witness.sql \
+  migrations/20261207_v6b_deletion_worker_recovery.sql \
+  migrations/20261207_v6b_financial_writer_barrier.sql \
+  migrations/20261207_v6b_contextual_writer_barrier.sql \
+  migrations/20261207_v6b_local_writer_hardening.sql \
+  migrations/20261207_v6b_finance_sql_boundary.sql \
+  migrations/20261207_v6b_identity_sql_boundary.sql; do
+  psql_db lenver_bootstrap_test -f "$migration" >/dev/null
+  psql_db lenver_upgrade_test -f "$migration" >/dev/null
+done
 
 CURRENT_STEP="clean and upgraded schema structural comparison"
 run_step "clean schema catalog dump" pg_dump \
@@ -356,6 +378,19 @@ const migrationNames = [
   'migrations/20261202_er03_p05.sql',
   'migrations/20261203_v44b_durable_intents.sql',
   'migrations/20261205_v5_legacy_writer_fence.sql',
+  'migrations/20261205_v6a_coordinated_deletion.sql',
+  'migrations/20261206_v6b_recovery_provenance.sql',
+  'migrations/20261206_v6b_identity_suppression_read.sql',
+  'migrations/20261206_v6b_replay_account_creation.sql',
+  'migrations/20261206_v6b_identity_method_witness.sql',
+  'migrations/20261206_v6b_deletion_proof_witness.sql',
+  'migrations/20261206_v6b_deletion_acceptance_witness.sql',
+  'migrations/20261207_v6b_deletion_worker_recovery.sql',
+  'migrations/20261207_v6b_financial_writer_barrier.sql',
+  'migrations/20261207_v6b_contextual_writer_barrier.sql',
+  'migrations/20261207_v6b_local_writer_hardening.sql',
+  'migrations/20261207_v6b_finance_sql_boundary.sql',
+  'migrations/20261207_v6b_identity_sql_boundary.sql',
 ];
 const manifest = {
   formatVersion: 1,
@@ -408,7 +443,16 @@ const manifest = {
   },
   fileSha256: {
     backend: hashFiles(backend, ['Dockerfile', 'package-lock.json', 'db.sql', 'openapi.yaml', 'scripts/verify-compatibility.sh', 'src/app.controller.ts', 'src/app.controller.spec.ts', 'src/common/database/database.service.ts', 'src/common/database/schema-compatibility.ts', 'test/app.e2e-spec.ts', 'test/compatibility-upgrade.spec.ts', 'test/jest-upgrade.json', 'test/fixtures/compatibility/legacy-data.sql', 'test/fixtures/compatibility/bootstrap-invariants.sql', 'test/fixtures/compatibility/missing-schema-marker.sql', 'test/fixtures/compatibility/upgrade-account.sql', 'test/fixtures/compatibility/upgrade-assertions.sql', 'test/fixtures/compatibility/restricted-runtime.sql']),
-    ios: hashFiles(ios || '', ['Lenver.xcodeproj/project.pbxproj', 'StagingRelease-Info.plist', 'Lenver/AppEnvironment.swift', 'Lenver/LenverApp.swift', 'LenverTests/AppEnvironmentTests.swift', 'LenverTests/Authentication/AuthenticationTests.swift']),
+    recovery: hashFiles(backend, [
+      'src/modules/recovery/recovery-admission.ts',
+      'src/modules/recovery/recovery-evidence.ts',
+      'src/modules/recovery/recovery-postgres-observer.ts',
+      'src/modules/recovery/recovery-reconciliation.ts',
+      'src/modules/recovery/recovery-writer-evidence.ts',
+      'src/modules/recovery/recovery-writers.ts',
+      'src/modules/deletions/deletions.service.ts',
+    ]),
+    ios: hashFiles(ios || '', ['Lenver.xcodeproj/project.pbxproj', 'StagingRelease-Info.plist', 'Lenver/AppEnvironment.swift', 'Lenver/LenverApp.swift', 'LenverTests/AppEnvironmentTests.swift', 'LenverTests/Accounts/MvpRecoveryTests.swift', 'LenverTests/Authentication/AuthenticationTests.swift']),
     docs: hashFiles(docs || '', ['README.md', 'architecture/eng01/README.md', 'architecture/eng01/architecture.md', 'architecture/eng01/data-and-contracts.md', 'architecture/eng01/delivery-and-verification.md', 'architecture/eng01/security-and-privacy.md', 'architecture/eng01/v0.1-compatibility-closure.pt-BR.md']),
   },
   checks: {

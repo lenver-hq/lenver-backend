@@ -22,6 +22,7 @@ import { RefreshTokenDto } from './dto/refresh-token.dto';
 
 import { IdentityService } from './identity.service';
 import { assertSyntheticDeviceDevelopmentEmail } from './identity-email-delivery';
+import { assertAppleAuthenticationAllowed } from '../../common/synthetic-staging';
 import {
   AppleLinkDto,
   ChangePendingEmailDto,
@@ -49,13 +50,18 @@ export class AuthController {
 
   @Post('login')
   @HttpCode(HttpStatus.OK)
-  login(@Body() dto: CredentialsDto): Promise<AuthResponse> {
-    return this.authService.login(dto);
+  login(
+    @Body() dto: CredentialsDto,
+    @Req() request: AuthenticatedRequest,
+  ): Promise<AuthResponse> {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
+    return this.authService.login(dto, this.methodOperationId(request));
   }
 
   @Post('apple')
   @HttpCode(HttpStatus.OK)
   apple(@Body() dto: AppleAuthenticationDto): Promise<AuthResponse> {
+    assertAppleAuthenticationAllowed();
     return this.authService.apple(dto);
   }
 
@@ -66,6 +72,7 @@ export class AuthController {
     @Body() dto: AppleLinkDto,
     @Req() request: AuthenticatedRequest,
   ): Promise<void> {
+    assertAppleAuthenticationAllowed();
     if (!dto.consent) throw new BadRequestException('Consent required');
     return this.authService.linkApple(
       request.principal,
@@ -120,6 +127,7 @@ export class AuthController {
   @Post('recovery/confirm')
   @HttpCode(HttpStatus.NO_CONTENT)
   confirmRecovery(@Body() dto: ResetPasswordDto) {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.identity.resetPassword(dto.email, dto.code, dto.newPassword);
   }
 
@@ -130,6 +138,7 @@ export class AuthController {
     @Req() request: AuthenticatedRequest,
     @Body() dto: PasswordProofDto,
   ) {
+    assertAppleAuthenticationAllowed();
     return this.authService.unlinkApple(
       request.principal,
       dto.password,
@@ -171,6 +180,7 @@ export class AuthController {
     @Req() request: AuthenticatedRequest,
     @Body() dto: ResetPasswordDto,
   ) {
+    assertSyntheticDeviceDevelopmentEmail(dto.email);
     return this.identity.linkPassword(
       request.principal,
       dto.email,

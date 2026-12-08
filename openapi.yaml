@@ -15,6 +15,92 @@ servers:
     description: Local development
 security: []
 paths:
+  /v1/deletions/reauthentication:
+    post:
+      summary: Reauthenticate for account deletion
+      description: Creates a five-minute, one-use proof scoped to the supplied request UUID. The client must already have durably protected its original-request lookup proof before sending.
+      operationId: reauthenticateForAccountDeletion
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeletionReauthentication' }
+      responses:
+        '201':
+          description: Contextual proof issued for this request only.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [proofId, expiresIn]
+                properties:
+                  proofId: { type: string, format: uuid }
+                  expiresIn: { type: integer, const: 300 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/deletions:
+    post:
+      summary: Atomically accept account deletion
+      description: Local synthetic execution only until V6-B reconciliation and earlier promotion gates pass. Acceptance commits the holder fence, original request, tombstone and session revocation atomically. A lost response is recovered through the status endpoint; do not create another request UUID.
+      operationId: acceptAccountDeletion
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, format: uuid }
+        - name: X-Lenver-Deletion-Proof
+          in: header
+          required: true
+          description: Random 256-bit request-only status credential protected on the original device before transmission.
+          schema: { type: string, minLength: 43, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeletionConfirmation' }
+      responses:
+        '202':
+          description: Durable request accepted; status starts as accepted or may already have advanced.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeletionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
+  /v1/deletions/{requestId}:
+    get:
+      summary: Read only the original deletion request status
+      description: No bearer session is required after revocation. A valid request-only proof returns no holder, identity, account or financial data. Unknown request IDs and invalid proofs share the same response.
+      operationId: getAccountDeletionStatus
+      security: []
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: X-Lenver-Deletion-Proof
+          in: header
+          required: true
+          schema: { type: string, minLength: 43, maxLength: 43, pattern: '^[A-Za-z0-9_-]{43}$' }
+      responses:
+        '200':
+          description: Restricted status for the original request, available through 30 days after a definitive result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeletionStatus' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/ServiceUnavailable' }
   /mvp/intents/pending:
     get:
       summary: Recover unresolved or unacknowledged write intents
@@ -1558,10 +1644,18 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
     post:
-      summary: Create an account for the authenticated user
+      summary: Create or replay an account for the authenticated user
       operationId: createAccount
+      description: >
+        Generate and persist one UUID with the original terms before the first request.
+        Reuse it after a timeout, lost response, or unavailable confirmation. Keys are
+        scoped to this operation and holder. The name is trimmed before comparison.
+        Use a different key for each deliberate creation, even with identical terms.
+        This operation does not appear in the MVP pending-intents queue.
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
       requestBody:
         required: true
         content:
@@ -1570,19 +1664,58 @@ paths:
               $ref: '#/components/schemas/CreateAccountRequest'
       responses:
         '201':
-          description: Account created.
+          description: Account created, or the original creation response replayed.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/AccountResponse'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: Invalid request body or missing or invalid Idempotency-Key.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - type: object
+                    required: [code, message]
+                    properties:
+                      code: { const: IDEMPOTENCY_KEY_REQUIRED }
+                      message: { type: string }
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: The session does not have financial access until email verification.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code: { const: EMAIL_VERIFICATION_REQUIRED }
+        '409':
+          description: This holder already used the key for different account terms.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code]
+                properties:
+                  code: { const: IDEMPOTENCY_CONFLICT }
+                  message: { type: string }
         '500':
           $ref: '#/components/responses/InternalServerError'
+        '503':
+          description: Recovery admission, confirmation, or session authority is unavailable. If retrying, use the same key and terms.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - type: object
+                    required: [status]
+                    properties:
+                      status: { enum: [recovery_fenced, recovery_evidence_inconclusive] }
+                      code: { const: RECOVERY_EVIDENCE_INCONCLUSIVE }
   /transactions:
     post:
       summary: Create or replay a transaction
@@ -1766,6 +1899,41 @@ components:
         type: string
         format: uuid
   schemas:
+    DeletionReauthentication:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [requestId, password]
+          properties:
+            requestId: { type: string, format: uuid }
+            password: { type: string, minLength: 12, maxLength: 128 }
+        - type: object
+          additionalProperties: false
+          required: [requestId, apple]
+          properties:
+            requestId: { type: string, format: uuid }
+            apple: { $ref: '#/components/schemas/AppleAuthenticationRequest' }
+    DeletionConfirmation:
+      type: object
+      additionalProperties: false
+      required: [requestId, proofId, confirmed]
+      properties:
+        requestId: { type: string, format: uuid }
+        proofId: { type: string, format: uuid }
+        confirmed: { type: boolean, const: true }
+    DeletionStatus:
+      type: object
+      additionalProperties: false
+      required: [requestId, status, dataStatus, providerStatus, acceptedAt, updatedAt, completedAt, errorCode]
+      properties:
+        requestId: { type: string, format: uuid }
+        status: { type: string, enum: [accepted, processing, partial, completed] }
+        dataStatus: { type: string, enum: [pending, complete] }
+        providerStatus: { type: string, enum: [pending, simulated, not_applicable] }
+        acceptedAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+        errorCode: { type: [string, 'null'], enum: [database_retry_exhausted, processing_unavailable, null] }
     MvpOpening:
       type: object
       additionalProperties: false

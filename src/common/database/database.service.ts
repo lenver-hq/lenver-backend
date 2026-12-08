@@ -1,17 +1,41 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { COMPATIBILITY_SCHEMA_VERSION } from './schema-compatibility';
 import { Pool, QueryResult, QueryResultRow } from 'pg';
+import {
+  assertSyntheticStagingDatabaseConnection,
+  syntheticStagingRequested,
+} from '../synthetic-staging';
 
 @Injectable()
 export class DatabaseService implements OnModuleDestroy {
-  private pool: Pool;
+  private pool?: Pool;
 
   constructor() {
-    this.pool = this.createPool(this.connectionUrl());
+    const connectionUrl = this.connectionUrl();
+    if (
+      syntheticStagingRequested() &&
+      !connectionUrl &&
+      this.optionalWhenSyntheticStaging()
+    )
+      return;
+    assertSyntheticStagingDatabaseConnection(
+      this.constructor.name,
+      connectionUrl,
+    );
+    this.pool = this.createPool(connectionUrl);
   }
 
   protected connectionUrl(): string | undefined {
     return process.env.DATABASE_URL;
+  }
+
+  protected optionalWhenSyntheticStaging(): boolean {
+    return false;
+  }
+
+  private requirePool(): Pool {
+    if (!this.pool) throw new Error('Database connection is not configured');
+    return this.pool;
   }
 
   private createPool(connectionString?: string): Pool {
@@ -25,7 +49,7 @@ export class DatabaseService implements OnModuleDestroy {
     text: string,
     params?: unknown[],
   ): Promise<QueryResult<T>> {
-    return this.pool.query(text, params);
+    return this.requirePool().query(text, params);
   }
 
   async queryWithTimeout<T extends QueryResultRow = QueryResultRow>(
@@ -42,7 +66,7 @@ export class DatabaseService implements OnModuleDestroy {
       );
     }
 
-    const client = await this.pool.connect();
+    const client = await this.requirePool().connect();
     try {
       await client.query('BEGIN');
       await client.query("SELECT set_config('statement_timeout', $1, true)", [
@@ -60,11 +84,15 @@ export class DatabaseService implements OnModuleDestroy {
   }
 
   async getClient() {
-    return this.pool.connect();
+    return this.requirePool().connect();
   }
 
   async authority(
-    role: 'lenver_finance' | 'lenver_identity' | 'lenver_proof_issuer',
+    role:
+      | 'lenver_finance'
+      | 'lenver_identity'
+      | 'lenver_proof_issuer'
+      | 'lenver_deletion_worker',
   ) {
     const result = await this.queryWithTimeout<{
       environment: string;
@@ -80,7 +108,7 @@ export class DatabaseService implements OnModuleDestroy {
            AND (SELECT count(*) FROM pg_auth_members WHERE member = r.oid) = 1
            AND NOT EXISTS (
              SELECT 1 FROM pg_roles authority
-             WHERE authority.rolname IN ('lenver_finance', 'lenver_identity', 'lenver_proof_issuer', 'lenver_protected_effect')
+             WHERE authority.rolname IN ('lenver_finance', 'lenver_identity', 'lenver_proof_issuer', 'lenver_deletion_worker', 'lenver_protected_effect')
                AND (authority.rolcanlogin OR authority.rolsuper OR authority.rolcreatedb OR authority.rolcreaterole
                  OR authority.rolreplication OR authority.rolbypassrls
                  OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = authority.oid)
@@ -91,16 +119,16 @@ export class DatabaseService implements OnModuleDestroy {
                      AND refclassid = 'pg_authid'::regclass AND deptype = 'o')))
            )
            AND NOT has_schema_privilege(r.oid, 'public', 'CREATE')
-           AND ('${role}' = 'lenver_identity' OR (
-             NOT has_any_column_privilege(r.oid, 'public.users', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.auth_identities', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.refresh_sessions', 'INSERT,UPDATE')
-             AND NOT has_table_privilege(r.oid, 'public.users', 'DELETE,TRUNCATE')
-             AND NOT has_table_privilege(r.oid, 'public.auth_identities', 'DELETE,TRUNCATE')
-             AND NOT has_table_privilege(r.oid, 'public.refresh_sessions', 'DELETE,TRUNCATE')
-           ))
-           AND ('${role}' = 'lenver_proof_issuer'
-             OR NOT has_any_column_privilege(r.oid, 'public.mvp_contextual_authorizations', 'INSERT'))
+           AND NOT EXISTS (
+             SELECT 1 FROM pg_class c
+             WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r','p','v','m','f')
+               AND (has_any_column_privilege(r.oid, c.oid, 'INSERT,UPDATE,REFERENCES')
+                 OR has_table_privilege(r.oid, c.oid, 'DELETE,TRUNCATE,TRIGGER'))
+           )
+           AND NOT has_any_column_privilege(r.oid, 'public.financial_writer_evidence_key', 'SELECT')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.issue_attested_contextual_proof(text,uuid,uuid,uuid,text,uuid,bigint,text,jsonb,bigint,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_proof_issuer')
            AND NOT has_any_column_privilege(r.oid, 'public.mvp_contextual_authorizations', 'UPDATE')
            AND NOT has_table_privilege(r.oid, 'public.mvp_contextual_authorizations', 'SELECT,DELETE,TRUNCATE')
            AND NOT has_table_privilege(r.oid, 'public.mvp_write_intents', 'SELECT,INSERT,UPDATE,DELETE,TRUNCATE')
@@ -109,30 +137,51 @@ export class DatabaseService implements OnModuleDestroy {
            AND NOT has_column_privilege(r.oid, 'public.mvp_contextual_authorizations', 'issued_at', 'INSERT')
            AND NOT has_any_column_privilege(r.oid, 'public.mvp_protected_receipt_anchors', 'INSERT,UPDATE')
            AND NOT has_table_privilege(r.oid, 'public.mvp_protected_receipt_anchors', 'SELECT,DELETE,TRUNCATE')
-           AND ('${role}' = 'lenver_finance' OR (
-             NOT has_any_column_privilege(r.oid, 'public.mvp_accounts', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.mvp_balance_checks', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.mvp_movement_versions', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.mvp_check_replacements', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.mvp_base_versions', 'INSERT,UPDATE')
-             AND NOT has_any_column_privilege(r.oid, 'public.idempotency_keys', 'INSERT,UPDATE')
-             AND NOT has_function_privilege(r.oid,
-               'public.apply_mvp_contextual_authorization(uuid,uuid,uuid,text,uuid,bigint,text,jsonb)', 'EXECUTE')
-           ))
+           AND NOT has_function_privilege(r.oid,
+             'public.apply_mvp_contextual_authorization(uuid,uuid,uuid,text,uuid,bigint,text,jsonb)', 'EXECUTE')
+           AND NOT has_function_privilege(r.oid,
+             'public.accept_account_deletion(uuid,uuid,text,uuid,uuid,text,text)', 'EXECUTE')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.apply_mvp_contextual_authorization(uuid,uuid,uuid,text,uuid,bigint,text,jsonb,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_finance')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.accept_account_deletion(uuid,uuid,text,uuid,uuid,text,text,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_identity')
+           AND NOT COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.insert_authorized_transaction_row(text,uuid,text,jsonb,uuid,text,text,bigint,bytea)'
+           ), 'EXECUTE'), false)
            AND NOT pg_has_role(r.oid, 'lenver_protected_effect', 'MEMBER')
-           AND ('${role}' <> 'lenver_finance' OR (
-             has_function_privilege(r.oid, 'public.reserve_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
-             AND has_function_privilege(r.oid, 'public.claim_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
-             AND has_function_privilege(r.oid, 'public.close_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
-             AND has_function_privilege(r.oid, 'public.list_mvp_write_intents(uuid,uuid,text)', 'EXECUTE')
-             AND has_function_privilege(r.oid, 'public.acknowledge_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
-           ))
-           AND ('${role}' = 'lenver_finance' OR (
-             NOT has_function_privilege(r.oid, 'public.reserve_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
-             AND NOT has_function_privilege(r.oid, 'public.claim_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
-             AND NOT has_function_privilege(r.oid, 'public.close_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
-             AND NOT has_function_privilege(r.oid, 'public.list_mvp_write_intents(uuid,uuid,text)', 'EXECUTE')
-             AND NOT has_function_privilege(r.oid, 'public.acknowledge_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
+           AND NOT has_function_privilege(r.oid, 'public.reserve_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
+           AND NOT has_function_privilege(r.oid, 'public.close_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
+           AND NOT has_function_privilege(r.oid, 'public.acknowledge_mvp_write_intent(uuid,uuid,text,uuid)', 'EXECUTE')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.apply_attested_finance_command(text,uuid,text,text,jsonb,uuid,text,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_finance')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.reserve_attested_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb,text,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_finance')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.apply_attested_mvp_intent_terminal(uuid,uuid,text,uuid,text,text,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_finance')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.apply_attested_identity_command(text,uuid,text,jsonb,text,bigint,bytea)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_identity')
+           AND has_function_privilege(r.oid, 'public.claim_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
+             = ('${role}' = 'lenver_finance')
+           AND has_function_privilege(r.oid, 'public.list_mvp_write_intents(uuid,uuid,text)', 'EXECUTE')
+             = ('${role}' = 'lenver_finance')
+           AND ('${role}' <> 'lenver_deletion_worker' OR (
+             has_function_privilege(r.oid,
+               'public.apply_account_deletion_worker_step(uuid,uuid,text,bigint,bigint,text,bytea)', 'EXECUTE')
+             AND has_function_privilege(r.oid, 'public.lenver_contextual_environment()', 'EXECUTE')
+             AND (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
+               AND p.prosecdef AND has_function_privilege(r.oid, p.oid, 'EXECUTE')) = 2
+             AND NOT has_any_column_privilege(r.oid, 'public.deletion_worker_evidence_key', 'SELECT,INSERT,UPDATE')
+             AND NOT has_table_privilege(r.oid, 'public.deletion_worker_evidence_key', 'DELETE,TRUNCATE')
+             AND NOT has_any_column_privilege(r.oid, 'public.account_deletion_requests', 'SELECT,INSERT,UPDATE')
+             AND NOT has_table_privilege(r.oid, 'public.account_deletion_requests', 'DELETE,TRUNCATE')
+             AND NOT has_any_column_privilege(r.oid, 'public.account_deletion_tombstones', 'SELECT,INSERT,UPDATE')
+             AND NOT has_table_privilege(r.oid, 'public.account_deletion_tombstones', 'DELETE,TRUNCATE')
            ))
            AND NOT pg_has_role(r.oid, d.datdba, 'MEMBER')
            AND NOT EXISTS (SELECT 1 FROM pg_shdepend s WHERE s.refobjid = r.oid
@@ -149,7 +198,7 @@ export class DatabaseService implements OnModuleDestroy {
   }
 
   async onModuleDestroy() {
-    await this.pool.end();
+    await this.pool?.end();
   }
 }
 
@@ -164,5 +213,28 @@ export class IdentityDatabaseService extends DatabaseService {
 export class ProofIssuerDatabaseService extends DatabaseService {
   protected override connectionUrl() {
     return process.env.PROOF_ISSUER_DATABASE_URL;
+  }
+}
+
+@Injectable()
+export class DeletionWorkerDatabaseService
+  extends DatabaseService
+  implements OnModuleInit
+{
+  protected override optionalWhenSyntheticStaging() {
+    return true;
+  }
+
+  protected override connectionUrl() {
+    return process.env.DELETION_WORKER_DATABASE_URL;
+  }
+
+  async onModuleInit() {
+    if (syntheticStagingRequested()) return;
+    if (
+      process.env.NODE_ENV !== 'production' &&
+      process.env.DELETION_WORKER_DATABASE_URL
+    )
+      await this.authority('lenver_deletion_worker');
   }
 }

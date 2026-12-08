@@ -464,11 +464,11 @@ describe('Apple authentication infrastructure', () => {
       jest.spyOn(Date, 'now').mockReturnValue(NOW_SECONDS * 1_000),
     );
 
-    it('verifies a valid RS256 token and returns only its subject', async () => {
+    it('verifies a valid RS256 token and returns the signed subject and issuance time', async () => {
       const { verifier, getVerificationKey } = identityVerifier();
       await expect(
         verifier.verify(identityToken(), 'expected-nonce'),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS });
       expect(getVerificationKey).toHaveBeenCalledWith('apple-key');
     });
 
@@ -485,6 +485,7 @@ describe('Apple authentication infrastructure', () => {
         ),
       ).resolves.toEqual({
         subject: 'apple-subject',
+        issuedAt: NOW_SECONDS,
         email: 'relay@privaterelay.appleid.com',
         isPrivateEmail: true,
       });
@@ -496,7 +497,7 @@ describe('Apple authentication infrastructure', () => {
           }),
           'expected-nonce',
         ),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS });
     });
 
     it.each(['none', 'HS256', 'ES256'])(
@@ -561,7 +562,7 @@ describe('Apple authentication infrastructure', () => {
           }),
           'expected-nonce',
         ),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS + 60 });
 
       await expect(
         verifier.verify(
@@ -571,7 +572,7 @@ describe('Apple authentication infrastructure', () => {
           }),
           'expected-nonce',
         ),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS - 120 });
     });
 
     it.each([
@@ -605,13 +606,13 @@ describe('Apple authentication infrastructure', () => {
       const { verifier } = identityVerifier();
       await expect(
         verifier.verifyTokenResponse(identityToken(), 'expected-nonce'),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS });
       await expect(
         verifier.verifyTokenResponse(
           identityToken({ nonce: undefined }),
           'expected-nonce',
         ),
-      ).resolves.toEqual({ subject: 'apple-subject' });
+      ).resolves.toEqual({ subject: 'apple-subject', issuedAt: NOW_SECONDS });
       await expect(
         verifier.verifyTokenResponse(
           identityToken({ nonce: 'different' }),
@@ -727,6 +728,7 @@ describe('Apple authentication infrastructure', () => {
     it('validates both identities and returns subject, refresh token, and verified metadata', async () => {
       const verify = jest.fn().mockResolvedValue({
         subject: 'apple-subject',
+        issuedAt: NOW_SECONDS,
         email: 'relay@privaterelay.appleid.com',
         isPrivateEmail: true,
       });
@@ -753,6 +755,7 @@ describe('Apple authentication infrastructure', () => {
         ),
       ).resolves.toEqual({
         subject: 'apple-subject',
+        issuedAt: NOW_SECONDS,
         refreshToken: 'apple-refresh-token',
         email: 'relay@privaterelay.appleid.com',
         isPrivateEmail: true,
@@ -981,7 +984,7 @@ function appleTokenService(
     {
       verify:
         overrides.verify ??
-        jest.fn().mockResolvedValue({ subject: 'apple-subject' }),
+        jest.fn().mockResolvedValue({ subject: 'apple-subject', issuedAt: NOW_SECONDS }),
       verifyTokenResponse:
         overrides.verifyTokenResponse ??
         jest.fn().mockResolvedValue({ subject: 'apple-subject' }),

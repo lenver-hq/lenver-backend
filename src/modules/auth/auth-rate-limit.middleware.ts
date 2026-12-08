@@ -13,6 +13,8 @@ interface Counter {
 
 const WINDOW_MS = 15 * 60 * 1000;
 const LIMITS: Record<string, number> = {
+  '/deletions/reauthentication': 5,
+  '/deletions': 5,
   '/auth/register': 5,
   '/mvp/audit-authorizations': 5,
   '/auth/login': 5,
@@ -43,7 +45,7 @@ export class AuthRateLimitMiddleware implements NestMiddleware {
     const bucketPath =
       request.path
         .toLowerCase()
-        .replace(/^\/v1(?=\/auth\/)/, '')
+        .replace(/^\/v1(?=\/(?:auth|deletions)(?:\/|$))/, '')
         .replace(/\/+$/, '') || '/';
     const limit = LIMITS[bucketPath];
     if (!limit) {

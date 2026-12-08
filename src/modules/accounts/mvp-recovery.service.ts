@@ -30,6 +30,7 @@ import {
   MvpWriteIntentService,
   type MvpIntentReservation,
 } from './mvp-write-intent.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 type DateStatus =
   'eligible' | 'time_required' | 'outside_coverage' | 'after_check';
@@ -70,12 +71,6 @@ export interface RecoveryReceipt {
   revision: string;
   createdAt: string;
 }
-
-const receiptFields = `
-  id, account_id AS "accountId", check_id AS "checkId", user_id AS "authorId",
-  action, transaction_id AS "transactionId", mvp_revision::pg_catalog.text AS revision,
-  to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "createdAt"
-`;
 
 const previewSql = `
   SELECT c.id AS "checkId", m.account_id AS "accountId", m.revision::pg_catalog.text,
@@ -185,8 +180,10 @@ export class MvpRecoveryService {
   constructor(
     private readonly db: DatabaseService,
     config: AuthConfig,
-    private readonly writeIntents: MvpWriteIntentService =
-      new MvpWriteIntentService(db),
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {
     this.previewKey = createHmac('sha256', config.jwtSecret)
       .update('mvp.recovery.preview.v1')
@@ -339,6 +336,7 @@ export class MvpRecoveryService {
     const hash = createHash('sha256')
       .update(JSON.stringify(hashTerms))
       .digest('hex');
+    const operationRef = `mvp.recovery.confirm:${key}`;
     const intentTerms = {
       ...input,
       action,
@@ -357,6 +355,7 @@ export class MvpRecoveryService {
       );
     }
     const client = await this.db.getClient();
+    let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -370,7 +369,7 @@ export class MvpRecoveryService {
         request_hash: string;
         response: RecoveryReceipt;
       }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [userId, key],
       );
       if (receipt) {
@@ -379,9 +378,41 @@ export class MvpRecoveryService {
             'IDEMPOTENCY_CONFLICT',
             'Idempotency key already used for another request',
           );
-        await commitFinancialWrite(client, principal);
-        return receipt.response;
       }
+      const evidenceCovered = await this.recoveryEvidence.reserve(
+        operationRef,
+        userId,
+        receipt?.request_hash ?? hash,
+        Boolean(receipt),
+        client,
+      );
+      const commitAndConfirm = async (response: RecoveryReceipt) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        if (!evidenceCovered) return response;
+        const previousRevision =
+          BigInt(response.revision) === BigInt(dto.expectedRevision) + 1n
+            ? dto.expectedRevision
+            : response.revision;
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          userId,
+          receipt?.request_hash ?? hash,
+          {
+            id: response.id,
+            accountId: response.accountId,
+            checkId: response.checkId,
+            transactionId: response.transactionId,
+            action: response.action,
+            previousRevision,
+            revision: response.revision,
+          },
+          response,
+          { previousRevision, revision: response.revision },
+        );
+        return response;
+      };
+      if (receipt) return await commitAndConfirm(receipt.response);
 
       const completed = await this.writeIntents.claim<RecoveryReceipt>(
         client,
@@ -395,8 +426,7 @@ export class MvpRecoveryService {
         },
       );
       if (completed) {
-        await commitFinancialWrite(client, principal);
-        return completed;
+        return await commitAndConfirm(completed);
       }
       if (!confirmation) {
         this.conflict(
@@ -427,7 +457,7 @@ export class MvpRecoveryService {
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
         [userId, input.accountId],
       );
       if (!active)
@@ -448,9 +478,15 @@ export class MvpRecoveryService {
         existing.checkId !== input.checkId;
       if (existing && !independentLink) {
         await this.requireCompatibleReference(client, existing, input, target);
-        await this.saveReceipt(client, userId, key, hash, existing);
-        await commitFinancialWrite(client, principal);
-        return existing;
+        await this.saveReceipt(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          existing,
+        );
+        return await commitAndConfirm(existing);
       }
       const id = randomUUID();
       if (target) {
@@ -488,60 +524,92 @@ export class MvpRecoveryService {
             'Expense is outside the recovery coverage or cut',
           );
         }
-        await client.query(
-          `INSERT INTO public.transactions
-            (id, user_id, account_id, type, amount_minor, currency, description, occurred_at,
-             occurrence_day, occurrence_zone, latest_occurrence_at, mvp_revision, mvp_write_key, mvp_recovery_id)
-           VALUES ($1, $2, $3, 'expense', $4, 'BRL', $5,
-             COALESCE($6::pg_catalog.timestamptz, public.mvp_civil_day_start($7::pg_catalog.date, $8)),
-             CASE WHEN $6 IS NULL THEN $7::pg_catalog.date END,
-             CASE WHEN $6 IS NULL THEN $8 END,
-             CASE WHEN $6 IS NULL THEN LEAST(statement_timestamp(),
-               public.mvp_civil_day_start($7::pg_catalog.date + 1, $8) - interval '1 microsecond') END,
-             $9::pg_catalog.int8 + 1, $10, $1)`,
-          [
-            id,
+        const occurrence = input.occurredAt
+          ? { occurred_at: input.occurredAt }
+          : (
+              await client.query<{ occurred_at: string }>(
+                `SELECT to_char(public.mvp_civil_day_start($1::pg_catalog.date, $2)
+                    AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS occurred_at`,
+                [input.day, preview.referenceZone],
+              )
+            ).rows[0];
+        const movement = {
+          id,
+          user_id: userId,
+          account_id: input.accountId,
+          category_id: null,
+          type: 'expense',
+          amount_minor: input.amountMinor,
+          currency: 'BRL',
+          description: input.description,
+          occurred_at: occurrence.occurred_at,
+          occurrence_day: input.occurredAt ? null : input.day,
+          occurrence_zone: input.occurredAt ? null : preview.referenceZone,
+          latest_occurrence_at: null,
+          mvp_write_key: key,
+          mvp_revision: (BigInt(active.revision) + 1n).toString(),
+          mvp_recovery_id: id,
+        };
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
             userId,
-            input.accountId,
-            input.amountMinor,
-            input.description,
-            input.occurredAt,
-            input.day,
-            preview.referenceZone,
-            active.revision,
-            key,
+            hash,
+            movement,
+            principal?.familyId,
+            principal?.authMethod,
+          );
+        await client.query(
+          `SELECT public.insert_authorized_transaction(
+            $1,$2,$3,$4::pg_catalog.jsonb,$5,$6,$7,$8,$9)`,
+          [
+            operationRef,
+            userId,
+            hash,
+            JSON.stringify(movement),
+            principal?.familyId ?? null,
+            principal?.authMethod ?? null,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
           ],
         );
       }
 
       const {
         rows: [created],
-      } = await client.query<RecoveryReceipt>(
-        `INSERT INTO public.mvp_expense_recoveries
-          (id, user_id, account_id, check_id, transaction_id, action, declaration, evidence,
-           external_source, external_reference, mvp_revision, mvp_write_key)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::pg_catalog.jsonb, $8, $9, $10, $11::pg_catalog.int8 + 1, $12)
-         RETURNING ${receiptFields}`,
+      } = await this.recoveryEvidence.applyFinanceCommand<RecoveryReceipt>(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'recovery',
         [
           id,
-          userId,
           input.accountId,
           input.checkId,
           target ?? id,
           action,
-          JSON.stringify(input),
+          input,
           evidence,
           independentLink ? null : input.externalSource,
           independentLink ? null : input.externalReference,
           active.revision,
-          key,
         ],
       );
-      await this.saveReceipt(client, userId, key, hash, created);
-      await commitFinancialWrite(client, principal);
-      return created;
+      await this.saveReceipt(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        created,
+      );
+      return await commitAndConfirm(created);
     } catch (error) {
-      await client.query('ROLLBACK');
+      if (!committed) await client.query('ROLLBACK');
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -595,14 +663,23 @@ export class MvpRecoveryService {
     const action = dto.action;
     const target = dto.transactionId?.toLowerCase() ?? null;
     if ((action === 'link') !== Boolean(target))
-      throw new BadRequestException('Link requires a movement; create requires a distinct expense');
+      throw new BadRequestException(
+        'Link requires a movement; create requires a distinct expense',
+      );
     const evidence = dto.evidence.trim();
     if (!evidence || evidence.includes('\u0000'))
-      throw new BadRequestException('Describe the evidence supporting the recovery');
-    const confirmation = dto.confirmed === true && dto.previewToken
-      ? { confirmed: dto.confirmed, previewToken: dto.previewToken }
-      : null;
-    if (dto.confirmed !== true || !confirmation || !/^[0-9a-f]{64}$/.test(confirmation.previewToken))
+      throw new BadRequestException(
+        'Describe the evidence supporting the recovery',
+      );
+    const confirmation =
+      dto.confirmed === true && dto.previewToken
+        ? { confirmed: dto.confirmed, previewToken: dto.previewToken }
+        : null;
+    if (
+      dto.confirmed !== true ||
+      !confirmation ||
+      !/^[0-9a-f]{64}$/.test(confirmation.previewToken)
+    )
       throw new BadRequestException('Confirm the reviewed recovery explicitly');
     const intentTerms = {
       ...input,
@@ -613,18 +690,40 @@ export class MvpRecoveryService {
       ...confirmation,
     };
     const hashTerms: unknown[] = [
-      'mvp.recovery.confirm', 1, userId, input, action, target, evidence, dto.expectedRevision,
-      confirmation.previewToken, confirmation.confirmed,
+      'mvp.recovery.confirm',
+      1,
+      userId,
+      input,
+      action,
+      target,
+      evidence,
+      dto.expectedRevision,
+      confirmation.previewToken,
+      confirmation.confirmed,
     ];
     const requestHash = createHash('sha256')
       .update(JSON.stringify(hashTerms))
       .digest('hex');
-    return this.writeIntents.reserve(principal, key.toLowerCase(), {
-      operation: 'mvp.recovery.confirm',
-      targetId: input.checkId,
-      requestHash,
-      terms: intentTerms,
-    });
+    key = key.toLowerCase();
+    const operationRef = `mvp.recovery.confirm:${key}`;
+    return this.writeIntents.reserve(
+      principal,
+      key.toLowerCase(),
+      {
+        operation: 'mvp.recovery.confirm',
+        targetId: input.checkId,
+        requestHash,
+        terms: intentTerms,
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          requestHash,
+          existingReceipt,
+          client,
+        ),
+    );
   }
 
   private async readPreview(
@@ -716,14 +815,20 @@ export class MvpRecoveryService {
 
   private async saveReceipt(
     client: PoolClient,
+    principal: AuthPrincipal | undefined,
+    operationRef: string,
     owner: string,
-    key: string,
     hash: string,
     receipt: RecoveryReceipt,
   ) {
-    await client.query(
-      'INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1, $2, $3, $4, $5::pg_catalog.jsonb)',
-      [randomUUID(), owner, key, hash, JSON.stringify(receipt)],
+    await this.recoveryEvidence.applyFinanceCommand(
+      client,
+      principal,
+      operationRef,
+      owner,
+      hash,
+      'receipt',
+      [randomUUID(), receipt],
     );
   }
 

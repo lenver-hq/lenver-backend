@@ -5,9 +5,10 @@ import { TransactionsService } from './transactions.service';
 import { AuthModule } from '../auth/auth.module';
 import { MvpTransactionsController } from './mvp-transactions.controller';
 import { MvpWriteIntentService } from '../accounts/mvp-write-intent.service';
+import { RecoveryModule } from '../recovery/recovery.module';
 
 @Module({
-  imports: [DatabaseModule, AuthModule],
+  imports: [DatabaseModule, AuthModule, RecoveryModule],
   controllers: [TransactionsController, MvpTransactionsController],
   providers: [TransactionsService, MvpWriteIntentService],
 })

@@ -49,10 +49,12 @@ describe('AccountsController', () => {
     const dto: CreateAccountDto = { name: 'Main', currency: 'BRL' };
 
     await expect(
-      controller.createAccount(dto, {
+      controller.createAccount(dto, response.id, {
         principal: { userId },
       } as AuthenticatedRequest),
     ).resolves.toEqual(response);
-    expect(createAccount).toHaveBeenCalledWith(dto, userId, { userId });
+    expect(createAccount).toHaveBeenCalledWith(dto, response.id, userId, {
+      userId,
+    });
   });
 });

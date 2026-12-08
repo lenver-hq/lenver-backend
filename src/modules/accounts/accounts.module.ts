@@ -7,6 +7,7 @@ import {
 import { DatabaseModule } from '../../common/database/database.module';
 import { AuthRateLimitMiddleware } from '../auth/auth-rate-limit.middleware';
 import { AuthModule } from '../auth/auth.module';
+import { RecoveryModule } from '../recovery/recovery.module';
 import { AccountsController } from './accounts.controller';
 import { AccountsService } from './accounts.service';
 import { MvpAccountController } from './mvp-account.controller';
@@ -19,8 +20,12 @@ import { MvpWriteIntentService } from './mvp-write-intent.service';
 import { MvpWriteIntentController } from './mvp-write-intent.controller';
 
 @Module({
-  imports: [DatabaseModule, AuthModule],
-  controllers: [AccountsController, MvpAccountController, MvpWriteIntentController],
+  imports: [DatabaseModule, AuthModule, RecoveryModule],
+  controllers: [
+    AccountsController,
+    MvpAccountController,
+    MvpWriteIntentController,
+  ],
   providers: [
     AccountsService,
     MvpAccountService,

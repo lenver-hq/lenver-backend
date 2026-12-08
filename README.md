@@ -57,7 +57,7 @@ The API provides:
 - Docker-based local environment
 - [OpenAPI 3.1 contract](./openapi.yaml) for the current public API
 
-The published source includes the I1–I5 MVP account endpoints for a BRL opening balance, revisioned history, dated balance checks, retroactive expense recovery, and audited corrections. See the [OpenAPI contract](./openapi.yaml) for the endpoints in your checkout. Deployment, legacy-data adoption, and operation against a live database require separate verification.
+The published source includes the I1–I5 MVP account endpoints for a BRL opening balance, revisioned history, dated balance checks, retroactive expense recovery, and audited corrections. V6-A adds coordinated account deletion for synthetic local use; deletion routes and the simulated provider step remain disabled in production until the V6-B restore reconciliation and earlier promotion gates pass. See the [OpenAPI contract](./openapi.yaml) for the endpoints in your checkout. Deployment, legacy-data adoption, and operation against a live database require separate verification.
 
 ### Sign-in method operation receipts
 
@@ -125,6 +125,7 @@ The public response never includes `userId`.
 
 ```http
 POST /accounts
+Idempotency-Key: 10000000-0000-4000-8000-000000000001
 ```
 
 ```json
@@ -139,6 +140,19 @@ the request. Leading and trailing whitespace in `name` is removed before the
 account is persisted. The current MVP accepts only `BRL`; the operation creates
 only an account and does not create categories or transactions. A successful
 request returns `201` with `id`, `name`, `currency`, and `createdAt`.
+
+Persist one UUID and the creation terms before sending the request. Reuse both
+after a timeout, lost response, or `503`. The same key and normalized terms
+return the original `201` response. Reusing the key with different terms
+returns `409 IDEMPOTENCY_CONFLICT`. A deliberate second creation requires a
+new key, even when the terms match. Missing or invalid keys return
+`400 IDEMPOTENCY_KEY_REQUIRED` before any account write.
+
+Apply `20261206_v6b_replay_account_creation.sql` after the recovery provenance
+migration, then deploy the API and move account-creation clients to the keyed
+contract while admission stays closed. Keep any unresolved pre-cutover writes
+out of the retry queue until reconciled. Existing account reads and the payload
+of `GET /mvp/intents/pending` retain their contracts.
 
 ### Create a transaction
 

@@ -17,6 +17,8 @@ describeWithDatabase(
 
     beforeAll(async () => {
       process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
       process.env.JWT_ACCESS_SECRET =
         'integration-test-secret-with-at-least-32-bytes';
       process.env.JWT_ISSUER = 'fintech-api-integration';
@@ -32,6 +34,11 @@ describeWithDatabase(
 
       await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
       await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'));
 
       const module = await Test.createTestingModule({
         imports: [AppModule],

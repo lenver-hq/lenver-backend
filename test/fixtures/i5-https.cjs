@@ -6,6 +6,7 @@ const { randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { ValidationPipe } = require('@nestjs/common');
 const { NestFactory } = require('@nestjs/core');
+const { Pool } = require('pg');
 const { AppModule } = require('../../dist/app.module');
 
 const upstream = 'http://127.0.0.1:55464';
@@ -22,13 +23,37 @@ async function post(path, data, token) {
     },
     body: JSON.stringify(data),
   });
+  const responseBody = await response.text();
   if (response.status !== 201)
-    throw new Error(`Fixture setup failed at ${path} (${response.status})`);
-  return response.json();
+    throw new Error(`Fixture setup failed at ${path} (${response.status}): ${responseBody}`);
+  return JSON.parse(responseBody);
 }
 
-async function seed(email) {
+async function confirmRecovery(data, token) {
+  const preview = await fetch(upstream + '/mvp/recovery-previews', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+    body: JSON.stringify(data),
+  });
+  if (preview.status !== 200)
+    throw new Error(`Fixture recovery preview failed (${preview.status})`);
+  const { revision, previewToken } = await preview.json();
+  return post(
+    '/mvp/recoveries',
+    { ...data, expectedRevision: revision, previewToken, confirmed: true },
+    token,
+  );
+}
+
+async function seed(email, pool, dayOnlyMovement = false) {
   const { accessToken } = await post('/auth/register', { email, password });
+  await pool.query(
+    'UPDATE users SET email_verified_at = now() WHERE email = $1',
+    [email],
+  );
   const { account } = await post(
     '/mvp/account',
     {
@@ -39,7 +64,7 @@ async function seed(email) {
     accessToken,
   );
   const accountId = account.id;
-  const referenceAt = '2026-11-18T11:00:00Z';
+  const referenceAt = dayOnlyMovement ? '2026-11-19T11:00:00Z' : '2026-11-18T11:00:00Z';
   async function expense(
     amountMinor,
     occurredAt,
@@ -67,15 +92,30 @@ async function seed(email) {
     { accountId, observedMinor: '80000', referenceAt, expectedRevision: '2' },
     accessToken,
   );
-  await expense(1800, '2026-11-18T12:10:00Z', 'Café depois do corte', '3');
+  if (dayOnlyMovement) {
+    await confirmRecovery(
+      {
+        accountId,
+        checkId: check.id,
+        action: 'create',
+        amountMinor: '1800',
+        day: '2026-11-18',
+        description: 'Café depois do corte',
+        evidence: 'Comprovante fictício I5',
+      },
+      accessToken,
+    );
+  } else {
+    await expense(1800, '2026-11-18T12:10:00Z', 'Café depois do corte', '3');
+  }
 }
 
 async function main() {
-  const db = new URL(process.env.DATABASE_URL);
+  const db = new URL(process.env.I5_FIXTURE_DATABASE_URL);
   const tls = process.env.I5_TLS_DIR;
   if (
     db.protocol !== 'postgresql:' ||
-    db.hostname !== '127.0.0.1' ||
+    !['127.0.0.1', 'localhost'].includes(db.hostname) ||
     !db.pathname.endsWith('_test') ||
     !tls
   ) {
@@ -95,10 +135,15 @@ async function main() {
   app.enableShutdownHooks();
   await app.listen(55464, '127.0.0.1');
   if (process.env.I5_SEED === '1') {
-    await seed('i5-a@example.test');
-    await post('/auth/register', { email: 'i5-b@example.test', password });
-    await seed('i5-c@example.test');
-    await post('/auth/register', { email: 'i5-d@example.test', password });
+    const pool = new Pool({ connectionString: process.env.I5_FIXTURE_DATABASE_URL });
+    try {
+      await seed('i5-a@example.test', pool);
+      await post('/auth/register', { email: 'i5-b@example.test', password });
+      await seed('i5-c@example.test', pool, true);
+      await post('/auth/register', { email: 'i5-d@example.test', password });
+    } finally {
+      await pool.end();
+    }
   }
 
   let interrupted;
@@ -164,23 +209,20 @@ async function main() {
               if (intercepted && reply.statusCode === 201) {
                 const key = incoming.headers['idempotency-key'];
                 const receipt = JSON.parse(response);
-                if (!interrupted) {
-                  interrupted = { key, body, receipt };
-                  console.log(
-                    'I5 correction committed; HTTPS response intentionally dropped',
-                  );
-                } else if (
-                  key !== interrupted.key ||
-                  !interrupted.body.equals(body) ||
-                  !isDeepStrictEqual(interrupted.receipt, receipt)
-                ) {
+                if (interrupted) return outgoing.writeHead(500).end();
+                interrupted = { key, body, receipt };
+                console.log('I5 correction committed; HTTPS response intentionally dropped');
+                return incoming.socket.destroy();
+              }
+              if (interrupted && incoming.method === 'POST' &&
+                  incoming.url === '/mvp/audited-changes/receipt' && reply.statusCode === 200) {
+                if (!release || incoming.headers['idempotency-key'] !== interrupted.key ||
+                    !interrupted.body.equals(body) ||
+                    !isDeepStrictEqual(interrupted.receipt, JSON.parse(response).receipt)) {
                   return outgoing.writeHead(500).end();
                 }
-                if (!release) return incoming.socket.destroy();
                 replayed = true;
-                console.log(
-                  'I5 replay verified: same key, frozen bytes, and receipt',
-                );
+                console.log('I5 original receipt recovered with the same key and frozen terms');
               }
               outgoing.writeHead(reply.statusCode, reply.headers).end(response);
             });

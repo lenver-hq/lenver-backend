@@ -1,10 +1,16 @@
+import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from './../src/app.module';
-import { DatabaseService } from './../src/common/database/database.service';
+import {
+  DatabaseService,
+  IdentityDatabaseService,
+} from './../src/common/database/database.service';
 import { AuthGuard } from './../src/modules/auth/auth.guard';
+import { RecoveryAdmissionService } from './../src/modules/recovery/recovery-admission';
 
 interface StoredIdempotencyResult {
   requestHash: string;
@@ -20,7 +26,7 @@ describe('Application contract (e2e)', () => {
     amountMinor: 15000,
     currency: 'BRL',
     description: 'Salary',
-    occurredAt: '2026-07-30T18:00:00.000Z',
+    occurredAt: '2026-07-30T18:00:00.000000Z',
     clientMutationId: '00000000-0000-4000-8000-000000000003',
   };
   const idempotencyKey = '00000000-0000-4000-8000-000000000004';
@@ -45,7 +51,7 @@ describe('Application contract (e2e)', () => {
         });
       }
 
-      if (sql.includes('FROM public.refresh_sessions s')) {
+      if (sql.includes('FROM public.lenver_session_authority')) {
         return Promise.resolve({ rows: [{ financialAccess: true }] });
       }
 
@@ -59,38 +65,23 @@ describe('Application contract (e2e)', () => {
 
       if (sql.startsWith('SELECT version FROM public.lenver_schema_version')) {
         return Promise.resolve({
-          rows: [{ version: '20261128_v1_qualified_relations' }],
+          rows: [{ version: '20261205_v6a_coordinated_deletion' }],
         });
       }
 
-      if (sql.startsWith('INSERT INTO public.transactions')) {
-        return Promise.resolve({
-          rows: [
-            {
-              id: parameters?.[0],
-              account_id: parameters?.[2],
-              category_id: parameters?.[3],
-              type: parameters?.[4],
-              amount_minor: parameters?.[5],
-              currency: parameters?.[6],
-              description: parameters?.[7],
-              occurred_at: new Date(parameters?.[8] as string),
-              created_at: new Date('2026-07-30T18:00:01.000Z'),
-            },
-          ],
+      if (sql.includes('FROM public.insert_authorized_transaction(')) {
+        const response = {
+          ...(JSON.parse(String(parameters?.[3])) as Record<string, unknown>),
+          occurred_at: '2026-07-30T18:00:00.000000Z',
+          created_at: '2026-07-30T18:00:01.123456Z',
+        };
+        const operationRef = String(parameters?.[0]);
+        const key = operationRef.slice('transactions.create:'.length);
+        idempotencyResults.set(`${String(parameters?.[1])}:${key}`, {
+          requestHash: String(parameters?.[2]),
+          response,
         });
-      }
-
-      if (sql.startsWith('INSERT INTO public.idempotency_keys')) {
-        const responseJSON = parameters?.[4] as string;
-        const response: unknown = JSON.parse(responseJSON);
-        idempotencyResults.set(
-          `${String(parameters?.[1])}:${String(parameters?.[2])}`,
-          {
-            requestHash: parameters?.[3] as string,
-            response,
-          },
-        );
+        return Promise.resolve({ rows: [response] });
       }
 
       return Promise.resolve({ rows: [] });
@@ -113,8 +104,14 @@ describe('Application contract (e2e)', () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(recoveryWriterEvidenceStub())
       .overrideProvider(DatabaseService)
       .useValue({ getClient, query, queryWithTimeout })
+      .overrideProvider(IdentityDatabaseService)
+      .useValue({ getClient, query, queryWithTimeout })
+      .overrideProvider(RecoveryAdmissionService)
+      .useValue({ isOpen: jest.fn().mockResolvedValue(true) })
       .overrideGuard(AuthGuard)
       .useValue({
         canActivate: (context: {
@@ -208,11 +205,11 @@ describe('Application contract (e2e)', () => {
       accountId: requestBody.accountId,
       categoryId: requestBody.categoryId,
       type: requestBody.type,
-      amountMinor: requestBody.amountMinor,
+      amountMinor: String(requestBody.amountMinor),
       currency: requestBody.currency,
       description: requestBody.description,
       occurredAt: requestBody.occurredAt,
-      createdAt: '2026-07-30T18:00:01.000Z',
+      createdAt: '2026-07-30T18:00:01.123456Z',
     });
     expect(replayBody).toEqual(firstBody);
     expect(JSON.stringify(firstBody)).not.toMatch(
@@ -220,7 +217,7 @@ describe('Application contract (e2e)', () => {
     );
     expect(
       query.mock.calls.filter(([sql]) =>
-        String(sql).includes('INSERT INTO public.transactions'),
+        sql.includes('FROM public.insert_authorized_transaction('),
       ),
     ).toHaveLength(1);
   });

@@ -1,11 +1,18 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  INestApplication,
+  ServiceUnavailableException,
+  ValidationPipe,
+} from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHash, createHmac, randomUUID } from 'crypto';
+import { createHash, createHmac, randomBytes, randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import type { NextFunction, Request, Response } from 'express';
 import { Pool } from 'pg';
 import request from 'supertest';
 import type { App } from 'supertest/types';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { RecoveryAdmissionService } from '../src/modules/recovery/recovery-admission';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 import { AppModule } from '../src/app.module';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
@@ -20,13 +27,17 @@ const originalPassword = 'synthetic original password';
 const newPassword = 'synthetic replacement password';
 const appleBody = (subject: string) => ({
   identityToken: subject,
-  authorizationCode: 'synthetic-code',
+  authorizationCode: `synthetic-code-${subject}`,
   nonce: 'A'.repeat(43),
 });
+jest.setTimeout(30_000);
 
 describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
   let app: INestApplication<App>;
   let pool: Pool;
+  let identityPool: Pool;
+  let identityLogin: string | undefined;
+  let writerFixture: ReturnType<typeof createRecoveryWriterFixture>;
   const inbox = new Map<string, string>();
   let ip = 0;
   const deliver = jest.fn(
@@ -38,11 +49,14 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     subject,
     refreshToken: 'synthetic-apple-refresh',
     isPrivateEmail: false,
+    issuedAt: Math.floor(Date.now() / 1000),
   }));
   const validate = jest.fn();
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
     process.env.JWT_ACCESS_SECRET = secret;
     process.env.JWT_ISSUER = 'identity-v1-test';
     process.env.JWT_AUDIENCE = 'identity-v1-test';
@@ -58,7 +72,51 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       throw new Error('Expected disposable _test database');
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
     await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(
+      readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'),
+    );
+    await pool.query(
+      readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'),
+    );
+    for (const migration of [
+      '20261206_v6b_recovery_provenance.sql',
+      '20261206_v6b_identity_suppression_read.sql',
+      '20261206_v6b_replay_account_creation.sql',
+      '20261206_v6b_identity_method_witness.sql',
+      '20261206_v6b_deletion_proof_witness.sql',
+      '20261206_v6b_deletion_acceptance_witness.sql',
+      '20261207_v6b_financial_writer_barrier.sql',
+      '20261207_v6b_contextual_writer_barrier.sql',
+      '20261207_v6b_local_writer_hardening.sql',
+      '20261207_v6b_finance_sql_boundary.sql',
+      '20261207_v6b_identity_sql_boundary.sql',
+    ]) {
+      await pool.query(readFileSync(`migrations/${migration}`, 'utf8'));
+    }
+    const financialWriterKey = randomBytes(32);
+    await pool.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [financialWriterKey],
+    );
+    const login = `fixture_identity_${randomBytes(8).toString('hex')}`;
+    const password = randomBytes(24).toString('hex');
+    await pool.query(`CREATE ROLE ${login} LOGIN PASSWORD '${password}'`);
+    identityLogin = login;
+    await pool.query(`GRANT lenver_identity TO ${login}`);
+    const identityUrl = new URL(databaseUrl!);
+    identityUrl.username = login;
+    identityUrl.password = password;
+    process.env.IDENTITY_DATABASE_URL = identityUrl.toString();
+    identityPool = new Pool({ connectionString: process.env.IDENTITY_DATABASE_URL });
+    writerFixture = createRecoveryWriterFixture(undefined, financialWriterKey);
     const module = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(writerFixture.evidence)
       .overrideProvider(IdentityEmailDelivery)
       .useValue({ assertAvailable: () => undefined, deliver })
       .overrideProvider(AppleTokenService)
@@ -77,7 +135,8 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       if (req.get('X-Lenver-Test-Discard-Response') === '1') {
         const send = res.send.bind(res) as typeof res.send;
         res.send = (body?: unknown) => {
-          if (res.statusCode === 204) return res.destroy();
+          if (res.statusCode === 204 || res.statusCode === 202)
+            return res.destroy();
           return send(body);
         };
       }
@@ -90,11 +149,18 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
         forbidNonWhitelisted: true,
       }),
     );
-    await app.init();
+    await app.listen(0, '127.0.0.1');
+  });
+
+  afterEach(async () => {
+    await writerFixture?.resetEvidence();
   });
 
   afterAll(async () => {
     await app?.close();
+    await writerFixture?.close();
+    await identityPool?.end();
+    if (identityLogin) await pool.query(`DROP ROLE ${identityLogin}`);
     await pool?.end();
   });
 
@@ -110,6 +176,33 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     return request(app.getHttpServer())
       .get(path)
       .set('Authorization', `Bearer ${access}`);
+  }
+
+  async function withConfirmedWriterEvidence<T>(work: () => Promise<T>) {
+    const reserve = jest.spyOn(writerFixture.evidence, 'reserve');
+    const confirm = jest.spyOn(writerFixture.evidence, 'confirm');
+    try {
+      const result = await work();
+      const operationRefs = [
+        ...new Set(reserve.mock.calls.map(([ref]) => ref)),
+      ];
+      expect(operationRefs.length).toBeGreaterThan(0);
+      expect(confirm.mock.calls.map(([ref]) => ref)).toEqual(
+        expect.arrayContaining(operationRefs),
+      );
+      const records = await writerFixture.readRecords();
+      for (const operationRef of operationRefs) {
+        expect(
+          records
+            .filter((record) => record.operationRef === operationRef)
+            .map((record) => record.eventType),
+        ).toEqual(['INTENT_RESERVED', 'EFFECT_COMMITTED']);
+      }
+      return result;
+    } finally {
+      reserve.mockRestore();
+      confirm.mockRestore();
+    }
   }
 
   function claims(token: string) {
@@ -156,7 +249,30 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       '/accounts',
       { name: 'Synthetic account', currency: 'BRL' },
       access,
-    );
+    ).set('Idempotency-Key', randomUUID());
+  }
+
+  async function deletionProof(
+    accessToken: string,
+    requestId: string = randomUUID(),
+  ) {
+    const lookupProof = randomBytes(32).toString('base64url');
+    const proof = await post(
+      '/v1/deletions/reauthentication',
+      { requestId, password: originalPassword },
+      accessToken,
+    ).expect(201);
+    return {
+      requestId,
+      lookupProof,
+      proofId: (proof.body as { proofId: string }).proofId,
+      lookupHash: createHash('sha256')
+        .update(Buffer.from(lookupProof, 'base64url'))
+        .digest('hex'),
+      proofHash: createHash('sha256')
+        .update(JSON.stringify({ action: 'delete_account', requestId }))
+        .digest('hex'),
+    };
   }
 
   async function accounts(userId: string) {
@@ -234,16 +350,17 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
   }
 
   async function createMvpAccount(accessToken: string) {
-    const response = await post(
-      '/mvp/account',
-      {
-        baseMinor: '90000',
-        coverageStart: '2026-11-14T12:00:00Z',
-        referenceZone: 'America/Sao_Paulo',
-      },
-      accessToken,
-    )
-      .set('Idempotency-Key', randomUUID())
+    const key = randomUUID();
+    const opening = {
+      baseMinor: '90000',
+      coverageStart: '2026-11-14T12:00:00Z',
+      referenceZone: 'America/Sao_Paulo',
+    };
+    await post('/mvp/account/reserve', opening, accessToken)
+      .set('Idempotency-Key', key)
+      .expect(200);
+    const response = await post('/mvp/account', opening, accessToken)
+      .set('Idempotency-Key', key)
       .expect(201);
     return (response.body as { account: { id: string } }).account.id;
   }
@@ -255,20 +372,21 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     amountMinor: number,
     occurredAt: string,
   ) {
-    const response = await post(
-      '/mvp/transactions',
-      {
-        accountId,
-        type: 'expense',
-        amountMinor,
-        currency: 'BRL',
-        occurredAt,
-        clientMutationId: randomUUID(),
-        expectedRevision,
-      },
-      accessToken,
-    )
-      .set('Idempotency-Key', randomUUID())
+    const key = randomUUID();
+    const body = {
+      accountId,
+      type: 'expense',
+      amountMinor,
+      currency: 'BRL',
+      occurredAt,
+      clientMutationId: randomUUID(),
+      expectedRevision,
+    };
+    await post('/mvp/transactions/reserve', body, accessToken)
+      .set('Idempotency-Key', key)
+      .expect(200);
+    const response = await post('/mvp/transactions', body, accessToken)
+      .set('Idempotency-Key', key)
       .expect(201);
     return response.body as { id: string };
   }
@@ -280,12 +398,13 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     observedMinor: string,
     referenceAt: string,
   ) {
-    const response = await post(
-      '/mvp/checks',
-      { accountId, expectedRevision, observedMinor, referenceAt },
-      accessToken,
-    )
-      .set('Idempotency-Key', randomUUID())
+    const key = randomUUID();
+    const body = { accountId, expectedRevision, observedMinor, referenceAt };
+    await post('/mvp/checks/reserve', body, accessToken)
+      .set('Idempotency-Key', key)
+      .expect(200);
+    const response = await post('/mvp/checks', body, accessToken)
+      .set('Idempotency-Key', key)
       .expect(201);
     return response.body as { id: string };
   }
@@ -351,22 +470,22 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
           (await account(accessToken).expect(201)).body as { id: string }
         ).id;
         const key = randomUUID();
+        const body = {
+          accountId,
+          type: 'expense',
+          amountMinor: 20,
+          currency: 'BRL',
+          occurredAt: '2026-11-26T10:00:00Z',
+          clientMutationId: randomUUID(),
+        };
+        await post('/transactions/reserve', body, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
         return {
           barrierTable: 'transactions',
           effects: ['transactions', 'idempotencyKeys'],
           run: () =>
-            post(
-              '/transactions',
-              {
-                accountId,
-                type: 'expense',
-                amountMinor: 20,
-                currency: 'BRL',
-                occurredAt: '2026-11-26T10:00:00Z',
-                clientMutationId: randomUUID(),
-              },
-              accessToken,
-            )
+            post('/transactions', body, accessToken)
               .set('Idempotency-Key', key)
               .then(({ status }) => status),
         };
@@ -374,9 +493,17 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     ],
     [
       'MVP account opening',
-      (accessToken) => {
+      async (accessToken) => {
         const key = randomUUID();
-        return Promise.resolve({
+        const body = {
+          baseMinor: '90000',
+          coverageStart: '2026-11-14T12:00:00Z',
+          referenceZone: 'America/Sao_Paulo',
+        };
+        await post('/mvp/account/reserve', body, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
+        return {
           barrierTable: 'accounts',
           effects: [
             'accounts',
@@ -384,19 +511,14 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
             'idempotencyKeys',
             'baseVersions',
           ],
-          run: () =>
-            post(
-              '/mvp/account',
-              {
-                baseMinor: '90000',
-                coverageStart: '2026-11-14T12:00:00Z',
-                referenceZone: 'America/Sao_Paulo',
-              },
-              accessToken,
-            )
-              .set('Idempotency-Key', key)
-              .then(({ status }) => status),
-        });
+          run: async () => {
+            const response = await post('/mvp/account', body, accessToken).set(
+              'Idempotency-Key',
+              key,
+            );
+            return response.status;
+          },
+        };
       },
     ],
     [
@@ -404,23 +526,23 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       async (accessToken) => {
         const accountId = await createMvpAccount(accessToken);
         const key = randomUUID();
+        const body = {
+          accountId,
+          type: 'expense',
+          amountMinor: 20,
+          currency: 'BRL',
+          occurredAt: '2026-11-15T10:00:00Z',
+          clientMutationId: randomUUID(),
+          expectedRevision: '1',
+        };
+        await post('/mvp/transactions/reserve', body, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
         return {
           barrierTable: 'transactions',
           effects: ['transactions', 'idempotencyKeys'],
           run: () =>
-            post(
-              '/mvp/transactions',
-              {
-                accountId,
-                type: 'expense',
-                amountMinor: 20,
-                currency: 'BRL',
-                occurredAt: '2026-11-15T10:00:00Z',
-                clientMutationId: randomUUID(),
-                expectedRevision: '1',
-              },
-              accessToken,
-            )
+            post('/mvp/transactions', body, accessToken)
               .set('Idempotency-Key', key)
               .then(({ status }) => status),
         };
@@ -431,20 +553,20 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       async (accessToken) => {
         const accountId = await createMvpAccount(accessToken);
         const key = randomUUID();
+        const body = {
+          accountId,
+          observedMinor: '90000',
+          referenceAt: '2026-11-14T13:00:00Z',
+          expectedRevision: '1',
+        };
+        await post('/mvp/checks/reserve', body, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
         return {
           barrierTable: 'mvp_balance_checks',
           effects: ['balanceChecks', 'idempotencyKeys'],
           run: () =>
-            post(
-              '/mvp/checks',
-              {
-                accountId,
-                observedMinor: '90000',
-                referenceAt: '2026-11-14T13:00:00Z',
-                expectedRevision: '1',
-              },
-              accessToken,
-            )
+            post('/mvp/checks', body, accessToken)
               .set('Idempotency-Key', key)
               .then(({ status }) => status),
         };
@@ -454,26 +576,34 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       'forgotten expense recovery',
       async (accessToken) => {
         const { accountId, checkId } = await recoveryFixture(accessToken);
+        const input = {
+          accountId,
+          checkId,
+          amountMinor: '2500',
+          day: '2026-11-15',
+          occurredAt: '2026-11-15T15:00:00Z',
+          description: 'Synthetic forgotten expense',
+          action: 'create',
+          evidence: 'Synthetic evidence',
+        };
+        const review = (
+          await post('/mvp/recovery-previews', input, accessToken).expect(200)
+        ).body as { revision: string; previewToken: string };
         const key = randomUUID();
+        const confirmation = {
+          ...input,
+          expectedRevision: review.revision,
+          previewToken: review.previewToken,
+          confirmed: true,
+        };
+        await post('/mvp/recoveries/reserve', confirmation, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
         return {
           barrierTable: 'mvp_expense_recoveries',
           effects: ['transactions', 'recoveries', 'idempotencyKeys'],
           run: () =>
-            post(
-              '/mvp/recoveries',
-              {
-                accountId,
-                checkId,
-                amountMinor: '2500',
-                day: '2026-11-15',
-                occurredAt: '2026-11-15T15:00:00Z',
-                description: 'Synthetic forgotten expense',
-                expectedRevision: '4',
-                action: 'create',
-                evidence: 'Synthetic evidence',
-              },
-              accessToken,
-            )
+            post('/mvp/recoveries', confirmation, accessToken)
               .set('Idempotency-Key', key)
               .then(({ status }) => status),
         };
@@ -498,12 +628,28 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
           amountMinor: '5400',
         });
         const key = randomUUID();
+        const authorization = await post(
+          '/mvp/audit-authorizations',
+          {
+            ...input,
+            password: originalPassword,
+          },
+          accessToken,
+        )
+          .set('Idempotency-Key', key)
+          .expect(200);
+        const { proofId } = authorization.body as { proofId: string };
+        await post('/mvp/audited-changes/reserve', input, accessToken)
+          .set('Idempotency-Key', key)
+          .expect(200);
+
         return {
           barrierTable: 'mvp_movement_versions',
           effects: ['movementVersions', 'idempotencyKeys'],
           run: () =>
             post('/mvp/audited-changes', input, accessToken)
               .set('Idempotency-Key', key)
+              .set('Contextual-Proof', proofId)
               .then(({ status }) => status),
         };
       },
@@ -516,7 +662,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const result = await pool.query<{ waiting: string }>(
         `SELECT count(*)::text AS waiting FROM pg_stat_activity
          WHERE datname = current_database() AND wait_event_type = 'Lock'
-           AND query LIKE 'SELECT id FROM public.users WHERE id = %FOR UPDATE'`,
+           AND query LIKE 'SELECT public.lenver_lock_holder(%'`,
       );
       if (Number(result.rows[0].waiting) >= expected) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
@@ -528,14 +674,25 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     const deadline = Date.now() + 5000;
     while (Date.now() < deadline) {
       const result = await pool.query<{ waiting: boolean }>(
-        `SELECT EXISTS(SELECT FROM pg_stat_activity WHERE datname = current_database()
-           AND wait_event = 'advisory' AND query ILIKE $1) AS waiting`,
-        [`%INSERT INTO public.${table}%`],
+        `SELECT EXISTS(
+           SELECT FROM pg_locks
+           WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+             AND classid = 0 AND objid = 10101 AND objsubid = 1 AND NOT granted
+         ) AS waiting`,
       );
       if (result.rows[0].waiting) return;
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
-    throw new Error(`Financial writer did not reach the ${table} barrier`);
+    const active = await pool.query<{
+      wait_event: string | null;
+      query: string;
+    }>(
+      `SELECT wait_event, query FROM pg_stat_activity
+       WHERE datname = current_database() AND state = 'active'`,
+    );
+    throw new Error(
+      `Financial writer did not reach the ${table} barrier: ${JSON.stringify(active.rows)}`,
+    );
   }
 
   async function installFinancialBarrier(table: FinancialTable) {
@@ -553,6 +710,322 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       DROP FUNCTION IF EXISTS identity_fixture_pause_financial_write()
     `);
   }
+
+  it('binds an identity mutation to its command, holder, transaction and isolation', async () => {
+    const holder = randomUUID();
+    const email = 'scope-fixture@example.test';
+    const proof = writerFixture.evidence;
+    const operation = proof.operationReference('auth.register', email);
+    const requestRef = proof.operationReference('auth.authority_request', [email]);
+    const command = [['create_password_user', email, 'synthetic-hash'], null, null];
+    const sql = 'SELECT public.apply_attested_identity_command($1,$2,$3,$4,$5,$6,$7) AS applied';
+    const writer = await identityPool.connect();
+    const observer = await identityPool.connect();
+    try {
+      await writer.query('BEGIN');
+      await expect(writer.query(
+        `SELECT current_user = session_user AND current_user = $1
+          AND pg_has_role(current_user, 'lenver_identity', 'USAGE')
+          AND NOT pg_has_role(current_user, 'lenver_protected_effect', 'MEMBER') AS restricted`,
+        [identityLogin],
+      )).resolves.toMatchObject({ rows: [{ restricted: true }] });
+      await proof.reserve(operation, holder, requestRef, false, writer);
+      const authorization = await proof.authorizeIdentityMutation(writer, operation, holder, requestRef, command);
+      const params = [operation, holder, requestRef, JSON.stringify(command),
+        authorization.termsDigest, authorization.expires, authorization.mac];
+
+      for (const bad of [
+        [operation, randomUUID(), ...params.slice(2)],
+        [...params.slice(0, 3), JSON.stringify([['create_password_user', 'different@example.test', 'synthetic-hash'], null, null]), ...params.slice(4)],
+        [...params.slice(0, 6), Buffer.alloc(32)],
+      ]) {
+        await writer.query('SAVEPOINT identity_scope');
+        await expect(writer.query(sql, bad)).rejects.toMatchObject({ code: '42501' });
+        await writer.query('ROLLBACK TO SAVEPOINT identity_scope');
+      }
+
+      await observer.query('BEGIN');
+      await expect(observer.query(sql, params)).rejects.toMatchObject({ code: '42501' });
+      await observer.query('ROLLBACK');
+
+      await observer.query('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      const wrongIsolation = await proof.authorizeIdentityMutation(observer, operation, holder, requestRef, command);
+      await expect(observer.query(sql, [...params.slice(0, 4), wrongIsolation.termsDigest,
+        wrongIsolation.expires, wrongIsolation.mac])).rejects.toMatchObject({ code: '25000' });
+      await observer.query('ROLLBACK');
+
+      await expect(writer.query(sql, params)).resolves.toMatchObject({ rows: [{ applied: true }] });
+      const createWitness = [['record_witness', proof.operationReference('auth.authority_effect', ['registered'])], null, null];
+      const witness = await proof.authorizeIdentityMutation(writer, operation, holder, requestRef, createWitness);
+      await writer.query(sql, [operation, holder, requestRef, JSON.stringify(createWitness),
+        witness.termsDigest, witness.expires, witness.mac]);
+      const visible = `SELECT
+        (SELECT count(*)::int FROM public.users WHERE id = $1) AS users,
+        (SELECT count(*)::int FROM public.identity_recovery_receipts WHERE user_id = $1) AS receipts`;
+      await expect(writer.query(visible, [holder])).resolves.toMatchObject({ rows: [{ users: 1, receipts: 1 }] });
+      await expect(observer.query(visible, [holder])).resolves.toMatchObject({ rows: [{ users: 0, receipts: 0 }] });
+      await writer.query('ROLLBACK');
+      await expect(observer.query(visible, [holder])).resolves.toMatchObject({ rows: [{ users: 0, receipts: 0 }] });
+    } finally {
+      await writer.query('ROLLBACK');
+      await observer.query('ROLLBACK');
+      writer.release();
+      observer.release();
+    }
+  });
+
+  it('records identity proof and session writers through the shared J/K witness', async () => {
+    const email = `${randomUUID()}@example.test`;
+    const pendingEmail = `${randomUUID()}@example.test`;
+    const registered = (
+      await withConfirmedWriterEvidence(() =>
+        post('/v1/auth/register', { email, password: originalPassword }).expect(
+          201,
+        ),
+      )
+    ).body as AuthResponse;
+
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/verification/email',
+        { email: pendingEmail, password: originalPassword },
+        registered.accessToken,
+      ).expect(204),
+    );
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/verification', {}, registered.accessToken).expect(202),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/verification/confirm',
+        { code: code(pendingEmail, 'verify') },
+        registered.accessToken,
+      ).expect(204),
+    );
+
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/login', {
+        email: pendingEmail,
+        password: originalPassword,
+      }).expect(200),
+    );
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/recovery', { email: pendingEmail }).expect(202),
+    );
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/recovery/confirm', {
+        email: pendingEmail,
+        code: code(pendingEmail, 'recover'),
+        newPassword,
+      }).expect(204),
+    );
+
+    const loggedIn = (
+      await withConfirmedWriterEvidence(() =>
+        post('/v1/auth/login', {
+          email: pendingEmail,
+          password: newPassword,
+        }).expect(200),
+      )
+    ).body as AuthResponse;
+    const operationId = randomUUID();
+    const { proof } = (
+      await withConfirmedWriterEvidence(() =>
+        post(
+          '/v1/auth/password/change/proof',
+          { password: newPassword, operationId },
+          loggedIn.accessToken,
+        ).expect(200),
+      )
+    ).body as { proof: string };
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/password/change',
+        { proof, operationId, newPassword: 'synthetic final password' },
+        loggedIn.accessToken,
+      ).expect(204),
+    );
+
+    const rotated = (
+      await withConfirmedWriterEvidence(() =>
+        post('/v1/auth/refresh', {
+          refreshToken: loggedIn.refreshToken,
+        }).expect(200),
+      )
+    ).body as AuthResponse;
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/logout', { refreshToken: rotated.refreshToken }).expect(
+        204,
+      ),
+    );
+
+    const subject = randomUUID();
+    await withConfirmedWriterEvidence(() =>
+      post('/v1/auth/apple', appleBody(subject)).expect(200),
+    );
+  });
+
+  it('records identity-method writers through the shared receipt mechanism', async () => {
+    const holder = await register(true);
+    const appleSubject = randomUUID();
+    const linkId = randomUUID();
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/apple/link',
+        {
+          ...appleBody(appleSubject),
+          password: originalPassword,
+          consent: true,
+        },
+        holder.accessToken,
+      )
+        .set('Idempotency-Key', linkId)
+        .expect(204),
+    );
+    await withConfirmedWriterEvidence(() =>
+      get(`/v1/auth/method-operations/${linkId}`, holder.accessToken).expect(
+        200,
+        {
+          status: 'committed',
+          action: 'apple_link',
+        },
+      ),
+    );
+
+    const unlinkAppleId = randomUUID();
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/apple/unlink',
+        { password: originalPassword },
+        holder.accessToken,
+      )
+        .set('Idempotency-Key', unlinkAppleId)
+        .expect(204),
+    );
+    await withConfirmedWriterEvidence(() =>
+      get(
+        `/v1/auth/method-operations/${unlinkAppleId}`,
+        holder.accessToken,
+      ).expect(200, {
+        status: 'committed',
+        action: 'apple_unlink',
+      }),
+    );
+
+    const passwordSubject = randomUUID();
+    const apple = (
+      await post('/v1/auth/apple', appleBody(passwordSubject)).expect(200)
+    ).body as AuthResponse;
+    const passwordEmail = `${randomUUID()}@example.test`;
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/password/link',
+        { ...appleBody(passwordSubject), email: passwordEmail, consent: true },
+        apple.accessToken,
+      ).expect(202),
+    );
+    const passwordLinkId = randomUUID();
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/password/link/confirm',
+        {
+          email: passwordEmail,
+          code: code(passwordEmail, 'add_password'),
+          newPassword,
+        },
+        apple.accessToken,
+      )
+        .set('Idempotency-Key', passwordLinkId)
+        .expect(204),
+    );
+    await withConfirmedWriterEvidence(() =>
+      get(
+        `/v1/auth/method-operations/${passwordLinkId}`,
+        apple.accessToken,
+      ).expect(200, {
+        status: 'committed',
+        action: 'password_link',
+      }),
+    );
+
+    const passwordUnlinkId = randomUUID();
+    await withConfirmedWriterEvidence(() =>
+      post(
+        '/v1/auth/password/unlink',
+        appleBody(passwordSubject),
+        apple.accessToken,
+      )
+        .set('Idempotency-Key', passwordUnlinkId)
+        .expect(204),
+    );
+    await withConfirmedWriterEvidence(() =>
+      get(
+        `/v1/auth/method-operations/${passwordUnlinkId}`,
+        apple.accessToken,
+      ).expect(200, {
+        status: 'committed',
+        action: 'password_unlink',
+      }),
+    );
+  });
+
+  it('recovers a committed identity-method receipt after J/K confirmation fails', async () => {
+    const holder = await register(true);
+    const operationId = randomUUID();
+    const subject = randomUUID();
+    const exchangeCount = exchange.mock.calls.length;
+    const confirm = jest
+      .spyOn(writerFixture.evidence, 'confirm')
+      .mockRejectedValueOnce(new ServiceUnavailableException());
+    try {
+      await post(
+        '/v1/auth/apple/link',
+        { ...appleBody(subject), password: originalPassword, consent: true },
+        holder.accessToken,
+      )
+        .set('Idempotency-Key', operationId)
+        .expect(503);
+    } finally {
+      confirm.mockRestore();
+    }
+
+    expect(
+      await pool.query(
+        `SELECT 1 FROM identity_method_receipts
+         WHERE user_id = $1 AND family_id = $2 AND operation_id = $3`,
+        [holder.sub, holder.sid, operationId],
+      ),
+    ).toMatchObject({ rowCount: 1 });
+    expect(
+      await pool.query(
+        `SELECT 1 FROM auth_identities
+         WHERE user_id = $1 AND provider = 'apple' AND provider_subject = $2`,
+        [holder.sub, subject],
+      ),
+    ).toMatchObject({ rowCount: 1 });
+
+    await post(
+      '/v1/auth/apple/link',
+      { ...appleBody(subject), password: originalPassword, consent: true },
+      holder.accessToken,
+    )
+      .set('Idempotency-Key', operationId)
+      .expect(204);
+    expect(exchange).toHaveBeenCalledTimes(exchangeCount + 1);
+    const operationRef = writerFixture.evidence.operationReference(
+      'auth.apple_link',
+      [holder.sub, holder.sid, operationId],
+    );
+    const records = (await writerFixture.readRecords()).filter(
+      (record) => record.operationRef === operationRef,
+    );
+    expect(records.map((record) => record.eventType)).toEqual([
+      'INTENT_RESERVED',
+      'EFFECT_COMMITTED',
+    ]);
+  });
 
   it('restricts both financial API generations, verifies once, and preserves owner isolation', async () => {
     const a = await register();
@@ -618,6 +1091,40 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     await verify(a.email, a.accessToken);
   });
 
+  it('recovers committed email verification after J/K confirmation fails', async () => {
+    const a = await register();
+    await post('/v1/auth/verification', {}, a.accessToken).expect(202);
+    const value = code(a.email, 'verify');
+    const confirm = jest
+      .spyOn(writerFixture.evidence, 'confirm')
+      .mockRejectedValueOnce(new ServiceUnavailableException());
+    await post(
+      '/v1/auth/verification/confirm',
+      { code: value },
+      a.accessToken,
+    ).expect(503);
+    confirm.mockRestore();
+    await post(
+      '/v1/auth/verification/confirm',
+      { code: value },
+      a.accessToken,
+    ).expect(204);
+    const receipt = await pool.query<{ operation_ref: string }>(
+      `SELECT operation_ref FROM identity_recovery_receipts
+       WHERE user_id = $1 AND operation_ref LIKE 'auth.email_verify:%'`,
+      [a.sub],
+    );
+    const records = (await writerFixture.readRecords()).filter(
+      (entry) => entry.operationRef === receipt.rows[0].operation_ref,
+    );
+    expect(records.map((entry) => entry.eventType)).toEqual([
+      'INTENT_RESERVED',
+      'EFFECT_COMMITTED',
+    ]);
+    expect(await accounts(a.sub)).toEqual([]);
+    await get('/accounts', a.accessToken).expect(200, []);
+  });
+
   it('invalidates an issued proof when the pending address changes', async () => {
     const a = await register();
     await post('/v1/auth/verification', {}, a.accessToken).expect(202);
@@ -669,6 +1176,65 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       }).expect(200)
     ).body as AuthResponse;
     expect(claims(login.accessToken).sub).toBe(a.sub);
+
+    const expired = await register(true);
+    await post('/v1/auth/recovery', { email: expired.email }).expect(202);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const expiredCode = code(expired.email, 'recover');
+    await pool.query(
+      `UPDATE identity_email_proofs SET expires_at = clock_timestamp() - interval '1 second'
+       WHERE user_id = $1 AND purpose = 'recover'`,
+      [expired.sub],
+    );
+    await post('/v1/auth/recovery/confirm', {
+      email: expired.email,
+      code: expiredCode,
+      newPassword,
+    }).expect(400);
+    await post('/v1/auth/login', {
+      email: expired.email,
+      password: originalPassword,
+    }).expect(200);
+    const expiredMutation = await pool.query(
+      `SELECT 1 FROM identity_recovery_receipts
+       WHERE user_id = $1 AND operation_ref LIKE 'auth.recovery_confirm:%'`,
+      [expired.sub],
+    );
+    expect(expiredMutation.rowCount).toBe(0);
+  });
+
+  it('does not accept recovery before J/K confirmation and retries delivery asynchronously', async () => {
+    const a = await register(true);
+    deliver.mockClear();
+    const confirm = jest
+      .spyOn(writerFixture.evidence, 'confirm')
+      .mockRejectedValueOnce(new ServiceUnavailableException());
+    await post('/v1/auth/recovery', { email: a.email }).expect(503);
+    confirm.mockRestore();
+    expect(deliver).not.toHaveBeenCalled();
+    const before = await pool.query<{ recovery_epoch: string }>(
+      "SELECT recovery_epoch FROM identity_email_proofs WHERE user_id = $1 AND purpose = 'recover'",
+      [a.sub],
+    );
+    await post('/v1/auth/recovery', { email: a.email }).expect(202).expect('');
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(deliver).toHaveBeenCalledTimes(1);
+    const after = await pool.query<{ recovery_epoch: string }>(
+      "SELECT recovery_epoch FROM identity_email_proofs WHERE user_id = $1 AND purpose = 'recover'",
+      [a.sub],
+    );
+    expect(after.rows[0].recovery_epoch).toBe(before.rows[0].recovery_epoch);
+    const operationRef = writerFixture.evidence.operationReference(
+      'auth.email_issue',
+      [a.sub, 'recover', a.email, null, before.rows[0].recovery_epoch],
+    );
+    const records = (await writerFixture.readRecords()).filter(
+      (entry) => entry.operationRef === operationRef,
+    );
+    expect(records.map((entry) => entry.eventType)).toEqual([
+      'INTENT_RESERVED',
+      'EFFECT_COMMITTED',
+    ]);
   });
 
   it('binds password change proof and pure outcome to act and family', async () => {
@@ -725,6 +1291,43 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     ).expect(400);
     await get(outcome, otherFamily.accessToken).expect(401);
     await get('/accounts', a.accessToken).expect(200);
+  });
+
+  it('rejects a password proof that expires before the attested mutation', async () => {
+    const holder = await register(true);
+    const operationId = randomUUID();
+    const { proof } = (
+      await post('/v1/auth/password/change/proof', { password: originalPassword, operationId },
+        holder.accessToken).expect(200)
+    ).body as { proof: string };
+    await pool.query(
+      `UPDATE public.identity_password_changes SET expires_at = clock_timestamp() + interval '2 seconds'
+       WHERE user_id = $1 AND operation_id = $2`,
+      [holder.sub, operationId],
+    );
+    const evidence = writerFixture.evidence;
+    const authorize = evidence.authorizeIdentityMutation.bind(evidence);
+    const delayMutation = jest.spyOn(evidence, 'authorizeIdentityMutation').mockImplementation(async (...args) => {
+      const authorization = await authorize(...args);
+      const [client] = args;
+      const [command] = args[4] as [unknown[]];
+      if (command[0] === 'commit_password_change') {
+        await client.query(
+          `SELECT pg_sleep(GREATEST(0, extract(epoch FROM expires_at - clock_timestamp()) + 0.01))
+           FROM public.identity_password_changes WHERE user_id = $1 AND operation_id = $2`,
+          [holder.sub, operationId],
+        );
+      }
+      return authorization;
+    });
+    try {
+      await post('/v1/auth/password/change', { proof, operationId, newPassword }, holder.accessToken).expect(400);
+      expect(delayMutation).toHaveBeenCalledTimes(1);
+    } finally {
+      delayMutation.mockRestore();
+    }
+    await get(`/v1/auth/password/change/${operationId}`, holder.accessToken).expect(200, { status: 'unknown' });
+    await post('/v1/auth/login', { email: holder.email, password: originalPassword }).expect(200);
   });
 
   it('keeps the original family ceiling, rejects idle and legacy sessions, and logs out rotated families', async () => {
@@ -795,6 +1398,34 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       .update(unsigned)
       .digest('base64url');
     await get('/accounts', `${unsigned}.${signature}`).expect(401);
+  });
+
+  it('recovers logout after J/K confirmation failure without leaving an active session', async () => {
+    const a = await register(true);
+    const confirm = jest
+      .spyOn(writerFixture.evidence, 'confirm')
+      .mockRejectedValueOnce(new ServiceUnavailableException());
+    await post('/v1/auth/logout', { refreshToken: a.refreshToken }).expect(503);
+    confirm.mockRestore();
+    await post('/v1/auth/logout', { refreshToken: a.refreshToken }).expect(204);
+    const receipt = await pool.query<{ operation_ref: string }>(
+      `SELECT operation_ref FROM identity_recovery_receipts
+       WHERE user_id = $1 AND operation_ref LIKE 'auth.logout_family:%'`,
+      [a.sub],
+    );
+    expect(receipt.rowCount).toBe(1);
+    const records = (await writerFixture.readRecords()).filter(
+      (entry) => entry.operationRef === receipt.rows[0].operation_ref,
+    );
+    expect(records.map((entry) => entry.eventType)).toEqual([
+      'INTENT_RESERVED',
+      'EFFECT_COMMITTED',
+    ]);
+    const sessions = await pool.query(
+      'SELECT 1 FROM refresh_sessions WHERE family_id = $1 AND revoked_at IS NULL',
+      [a.sid],
+    );
+    expect(sessions.rowCount).toBe(0);
   });
 
   it('revalidates after waiting for the holder and leaves no financial effects', async () => {
@@ -873,12 +1504,29 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       const blocker = await pool.connect();
       let operation: Promise<number> | undefined;
       let logout: Promise<number> | undefined;
+      let observedWriterStatus: number | undefined;
+      let operationError: unknown;
       try {
         await installFinancialBarrier(writer.barrierTable);
         await blocker.query('BEGIN');
         await blocker.query('SELECT pg_advisory_xact_lock(10101)');
-        operation = writer.run();
-        await waitForFinancialInsert(writer.barrierTable);
+        operation = writer.run().then(
+          (status) => {
+            observedWriterStatus = status;
+            return status;
+          },
+          (error: unknown) => {
+            operationError = error;
+            throw error;
+          },
+        );
+        try {
+          await waitForFinancialInsert(writer.barrierTable);
+        } catch (error) {
+          throw new Error(
+            `${String(error)}; writerStatus=${observedWriterStatus}; writerError=${String(operationError)}`,
+          );
+        }
         logout = post('/v1/auth/logout', {
           refreshToken: a.refreshToken,
         }).then(({ status }) => status);
@@ -925,6 +1573,25 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       .body as AuthResponse;
     expect(claims(apple.accessToken).sub).toBe(a.sub);
     await get('/accounts', apple.accessToken).expect(200, []);
+    const [receipt] = (
+      await pool.query<{ operation_id: string; recovery_request_ref: string }>(
+        `SELECT operation_id, recovery_request_ref FROM identity_method_receipts
+         WHERE user_id = $1 AND family_id = $2 AND action = 'apple_link'`,
+        [a.sub, a.sid],
+      )
+    ).rows;
+    expect(receipt?.recovery_request_ref).toBeTruthy();
+    const operationRef = writerFixture.evidence.operationReference(
+      'auth.apple_link',
+      [a.sub, a.sid, receipt.operation_id],
+    );
+    const events = (await writerFixture.readRecords()).filter(
+      (entry) => entry.operationRef === operationRef,
+    );
+    expect(events.map((entry) => entry.eventType)).toEqual([
+      'INTENT_RESERVED',
+      'EFFECT_COMMITTED',
+    ]);
   });
 
   it('reconciles a discarded Apple-link response, and an earlier unlink cannot replay its effect', async () => {
@@ -970,7 +1637,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
         );
       try {
         await waitForHolderLocks();
-        await get(receiptPath(linkId), a.accessToken).expect(200, {
+        await get(receiptPath(linkId), b.accessToken).expect(200, {
           status: 'unknown',
         });
         await blocker.query('COMMIT');
@@ -1016,7 +1683,12 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     });
     await get(receiptPath(linkId), apple.accessToken).expect(401);
     await get('/accounts', a.accessToken).expect(200);
-    await post(linkPath, link, a.accessToken).expect(204);
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    await post(
+      linkPath,
+      { ...link, ...appleBody(subject), authorizationCode: randomUUID() },
+      a.accessToken,
+    ).expect(204);
     await post(unlinkPath, unlink, a.accessToken)
       .set('Idempotency-Key', unlinkId)
       .expect(204);
@@ -1028,9 +1700,78 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       'SELECT count(*)::int AS total FROM identity_method_receipts WHERE user_id = $1',
       [a.sub],
     );
-    expect(count.rows).toEqual([{ total: 2 }]);
+    expect(count.rows).toEqual([{ total: 3 }]);
     await post('/v1/auth/logout', { refreshToken: a.refreshToken }).expect(204);
     await get(receiptPath(linkId), a.accessToken).expect(401);
+  });
+
+  it('blocks identity access, creation, and linking while deletion preparation is inconclusive', async () => {
+    const deleted = await register(true);
+    const unrelated = await register(true);
+    const subject = randomUUID();
+    const requestId = randomUUID();
+    const requestHash = JSON.stringify(['delete_account', requestId]);
+    const operationRef = writerFixture.evidence.operationReference(
+      'deletions.accept',
+      [deleted.sub, requestId],
+    );
+    const client = await pool.connect();
+    let identities: string[] = [];
+    try {
+      await client.query('BEGIN');
+      identities = await writerFixture.evidence.lockDeletionIdentityReferences(
+        client,
+        [
+          { method: 'password', value: deleted.email },
+          { method: 'apple', value: subject },
+        ],
+      );
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+    await writerFixture.evidence.recordDeletionEvent({
+      eventType: 'DELETION_REQUEST_PREPARED',
+      operationRef,
+      holderId: deleted.sub,
+      requestHash,
+      effect: identities,
+    });
+    await get('/v1/auth/session', deleted.accessToken).expect(403);
+    await writerFixture.evidence.recordDeletionEvent({
+      eventType: 'DELETION_IDENTITY_PREPARED',
+      operationRef,
+      holderId: deleted.sub,
+      requestHash,
+      identityRef: identities[0],
+    });
+    await get('/v1/auth/session', unrelated.accessToken).expect(403);
+    await post('/v1/auth/login', {
+      email: deleted.email,
+      password: originalPassword,
+    }).expect(403);
+    await post('/v1/auth/register', {
+      email: deleted.email,
+      password: originalPassword,
+    }).expect(403);
+    await post('/v1/auth/apple', appleBody(subject)).expect(403);
+    await post(
+      '/v1/auth/apple/link',
+      { ...appleBody(subject), password: originalPassword, consent: true },
+      unrelated.accessToken,
+    ).expect(403);
+    const linked = await pool.query(
+      'SELECT 1 FROM auth_identities WHERE provider = \'apple\' AND provider_subject = $1',
+      [subject],
+    );
+    expect(linked.rowCount).toBe(0);
+    await writerFixture.evidence.recordDeletionEvent({
+      eventType: 'DELETION_REJECTED_NO_COMMIT',
+      operationRef,
+      holderId: deleted.sub,
+      requestHash,
+    });
+    await get('/v1/auth/session', unrelated.accessToken).expect(200);
   });
 
   it('records only a valid password link and reconciles password unlink without repeating Apple proof', async () => {
@@ -1122,7 +1863,10 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     const subject = randomUUID();
     const apple = (await post('/v1/auth/apple', appleBody(subject)).expect(200))
       .body as AuthResponse;
-    const other = (await post('/v1/auth/apple', appleBody(subject)).expect(200))
+    const other = (await post('/v1/auth/apple', {
+      ...appleBody(subject),
+      authorizationCode: randomUUID(),
+    }).expect(200))
       .body as AuthResponse;
     const email = `${randomUUID()}@example.test`;
     await post(
@@ -1173,5 +1917,319 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
       [createHash('sha256').update(apple.refreshToken).digest('hex')],
     );
     expect(session.rows[0].revoked_at).toBeInstanceOf(Date);
+  });
+
+  it('returns the complete accepted status contract', async () => {
+    const user = await register(true);
+    const deletion = await deletionProof(
+      user.accessToken,
+      randomUUID().toUpperCase(),
+    );
+    const accepted = await post(
+      '/v1/deletions',
+      {
+        requestId: deletion.requestId,
+        proofId: deletion.proofId,
+        confirmed: true,
+      },
+      user.accessToken,
+    )
+      .set('Idempotency-Key', deletion.requestId)
+      .set('X-Lenver-Deletion-Proof', deletion.lookupProof)
+      .expect(202);
+    expect(accepted.body).toMatchObject({
+      requestId: deletion.requestId.toLowerCase(),
+      status: 'accepted',
+      dataStatus: 'pending',
+      providerStatus: 'not_applicable',
+      completedAt: null,
+      errorCode: null,
+    });
+    expect(accepted.body.acceptedAt).toEqual(expect.any(String));
+    expect(accepted.body.updatedAt).toEqual(expect.any(String));
+    expect(Object.keys(accepted.body).sort()).toEqual([
+      'acceptedAt',
+      'completedAt',
+      'dataStatus',
+      'errorCode',
+      'providerStatus',
+      'requestId',
+      'status',
+      'updatedAt',
+    ]);
+  });
+
+  it('does not grant the identity runtime direct access to deletion requests', async () => {
+    const result = await pool.query<{ allowed: boolean }>(
+      "SELECT has_table_privilege('lenver_identity', 'public.account_deletion_requests', 'SELECT') AS allowed",
+    );
+    expect(result.rows[0].allowed).toBe(false);
+  });
+
+  it('keeps a recovered deletion pending while worker admission is closed', async () => {
+    const user = await register(true);
+    const legacyAccount = (await account(user.accessToken).expect(201))
+      .body as { id: string };
+    const legacyKey = randomUUID();
+    const legacyTerms = {
+      accountId: legacyAccount.id,
+      type: 'expense',
+      amountMinor: '125',
+      currency: 'BRL',
+      description: 'Synthetic deletion fixture',
+      occurredAt: '2026-11-20T12:00:00Z',
+      clientMutationId: randomUUID(),
+    };
+    await post('/transactions/reserve', legacyTerms, user.accessToken)
+      .set('Idempotency-Key', legacyKey)
+      .expect(200);
+    await post('/transactions', legacyTerms, user.accessToken)
+      .set('Idempotency-Key', legacyKey)
+      .expect(201);
+    const mvpAccountId = await createMvpAccount(user.accessToken);
+    await createMvpMovement(
+      user.accessToken,
+      mvpAccountId,
+      '1',
+      250,
+      '2026-11-15T12:00:00Z',
+    );
+    expect(
+      (
+        await pool.query<{ count: number }>(
+          'SELECT count(*)::int AS count FROM mvp_base_versions WHERE user_id = $1',
+          [user.sub],
+        )
+      ).rows[0].count,
+    ).toBe(1);
+    const guardedCleanup = await pool.connect();
+    try {
+      await guardedCleanup.query('SET ROLE lenver_protected_effect');
+      await expect(
+        guardedCleanup.query(
+          'DELETE FROM mvp_base_versions WHERE user_id = $1',
+          [user.sub],
+        ),
+      ).rejects.toMatchObject({
+        code: '42501',
+        message: 'Financial history can only be removed by an active account deletion',
+      });
+    } finally {
+      await guardedCleanup.query('RESET ROLE');
+      guardedCleanup.release();
+    }
+    const identityId = randomUUID();
+    await pool.query(
+      `INSERT INTO auth_identities
+        (id, user_id, provider, provider_subject, provider_email, provider_refresh_token_ciphertext)
+       VALUES ($1, $2, 'apple', $3, 'synthetic@example.test', 'synthetic-ciphertext')`,
+      [identityId, user.sub, `synthetic-${identityId}`],
+    );
+    const beforeDeletion = await financialSnapshot(user.sub);
+    const beforeIntents = await pool.query<{ count: number }>(
+      'SELECT count(*)::int AS count FROM mvp_write_intents WHERE holder = $1',
+      [user.sub],
+    );
+    const deletion = await deletionProof(user.accessToken);
+    const submission = post(
+      '/v1/deletions',
+      {
+        requestId: deletion.requestId,
+        proofId: deletion.proofId,
+        confirmed: true,
+      },
+      user.accessToken,
+    )
+      .set('Idempotency-Key', deletion.requestId)
+      .set('X-Lenver-Deletion-Proof', deletion.lookupProof)
+      .set('X-Lenver-Test-Discard-Response', '1');
+    await expect(submission).rejects.toBeDefined();
+
+    const statusURL = `/v1/deletions/${deletion.requestId}`;
+    const statusRequest = () =>
+      request(app.getHttpServer())
+        .get(statusURL)
+        .set('X-Lenver-Deletion-Proof', deletion.lookupProof);
+    expect(
+      await app.get(RecoveryAdmissionService).isWriterCovered('deletions.worker'),
+    ).toBe(false);
+    const status = (await statusRequest().expect(200)).body as Record<
+      string,
+      unknown
+    >;
+    expect(status).toMatchObject({
+      requestId: deletion.requestId,
+      status: 'accepted',
+      dataStatus: 'pending',
+      providerStatus: 'pending',
+      completedAt: null,
+      errorCode: null,
+    });
+    expect(Object.keys(status).sort()).toEqual([
+      'acceptedAt',
+      'completedAt',
+      'dataStatus',
+      'errorCode',
+      'providerStatus',
+      'requestId',
+      'status',
+      'updatedAt',
+    ]);
+    await statusRequest().expect(200);
+    await get('/accounts', user.accessToken).expect(401);
+    const other = await register(true);
+    const otherDeletion = await deletionProof(other.accessToken);
+    await request(app.getHttpServer())
+      .get(statusURL)
+      .set('X-Lenver-Deletion-Proof', otherDeletion.lookupProof)
+      .expect(403);
+    await get('/accounts', other.accessToken).expect(200);
+    await request(app.getHttpServer())
+      .get(`/v1/deletions/${randomUUID()}`)
+      .set('X-Lenver-Deletion-Proof', deletion.lookupProof)
+      .expect(403);
+    const counts = await pool.query<{
+      users: number;
+      accounts: number;
+      identities: number;
+      sessions: number;
+      tombstones: number;
+      requests: number;
+    }>(
+      `SELECT
+        (SELECT count(*)::int FROM users WHERE id = $1) AS users,
+        (SELECT count(*)::int FROM accounts WHERE user_id = $1) AS accounts,
+        (SELECT count(*)::int FROM auth_identities WHERE user_id = $1) AS identities,
+        (SELECT count(*)::int FROM refresh_sessions WHERE user_id = $1) AS sessions,
+        (SELECT count(*)::int FROM account_deletion_tombstones WHERE holder_id = $1) AS tombstones,
+        (SELECT count(*)::int FROM account_deletion_requests WHERE request_id = $2) AS requests`,
+      [user.sub, deletion.requestId],
+    );
+    expect(counts.rows[0]).toEqual({
+      users: 1,
+      accounts: beforeDeletion.accounts,
+      identities: 1,
+      sessions: 1,
+      tombstones: 1,
+      requests: 1,
+    });
+    expect(await financialSnapshot(user.sub)).toEqual(beforeDeletion);
+    const intents = await pool.query<{ count: number }>(
+      'SELECT count(*)::int AS count FROM mvp_write_intents WHERE holder = $1',
+      [user.sub],
+    );
+    expect(intents.rows[0].count).toBe(beforeIntents.rows[0].count);
+    await expect(
+      pool.query(
+        `INSERT INTO accounts (id, user_id, name, currency)
+         VALUES ($1, $2, 'Rejected synthetic account', 'BRL')`,
+        [randomUUID(), user.sub],
+      ),
+    ).rejects.toMatchObject({
+      code: '23514',
+      constraint: 'account_deletion_fence',
+    });
+  });
+
+  it('serializes deletion and writes in both lock orders', async () => {
+    async function waitForBlockedQuery(pattern: string) {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const result = await pool.query<{ blocked: boolean }>(
+          `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+           WHERE wait_event_type = 'Lock' AND query ILIKE $1) AS blocked`,
+          [`%${pattern}%`],
+        );
+        if (result.rows[0].blocked) return;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      throw new Error(`Timed out waiting for a blocked ${pattern} query`);
+    }
+
+    const writerFirst = await register(true);
+    const writerDeletion = await deletionProof(writerFirst.accessToken);
+    const writer = await pool.connect();
+    let transactionOpen = false;
+    let acceptance: Promise<{ status: number }> | undefined;
+    try {
+      await writer.query('BEGIN');
+      transactionOpen = true;
+      await writer.query(
+        `INSERT INTO accounts (id, user_id, name, currency)
+         VALUES ($1, $2, 'Synthetic concurrent account', 'BRL')`,
+        [randomUUID(), writerFirst.sub],
+      );
+      acceptance = post(
+        '/v1/deletions',
+        {
+          requestId: writerDeletion.requestId,
+          proofId: writerDeletion.proofId,
+          confirmed: true,
+        },
+        writerFirst.accessToken,
+      )
+        .set('Idempotency-Key', writerDeletion.requestId)
+        .set('X-Lenver-Deletion-Proof', writerDeletion.lookupProof)
+        .then(({ status }) => ({ status }));
+      await waitForBlockedQuery('lenver_lock_holder');
+      await writer.query('COMMIT');
+      transactionOpen = false;
+    } finally {
+      if (transactionOpen) await writer.query('ROLLBACK').catch(() => undefined);
+      writer.release();
+      if (acceptance) await Promise.allSettled([acceptance]);
+    }
+    if (!acceptance) throw new Error('Deletion acceptance was not started');
+    expect((await acceptance).status).toBe(202);
+    const status = await request(app.getHttpServer())
+      .get(`/v1/deletions/${writerDeletion.requestId}`)
+      .set('X-Lenver-Deletion-Proof', writerDeletion.lookupProof)
+      .expect(200);
+    expect(status.body).toMatchObject({
+      requestId: writerDeletion.requestId,
+      status: 'accepted',
+      dataStatus: 'pending',
+    });
+    expect(
+      (
+        await pool.query('SELECT 1 FROM accounts WHERE user_id = $1', [
+          writerFirst.sub,
+        ])
+      ).rowCount,
+    ).toBe(1);
+
+    const deletionFirst = await register(true);
+    const deletion = await deletionProof(deletionFirst.accessToken);
+    const fence = await pool.connect();
+    await fence.query('BEGIN');
+    await fence.query(
+      `SELECT public.accept_account_deletion($1, $2, 'password', $3, $4, $5, $6)`,
+      [
+        deletionFirst.sub,
+        deletionFirst.sid,
+        deletion.requestId,
+        deletion.proofId,
+        deletion.proofHash,
+        deletion.lookupHash,
+      ],
+    );
+    const conflictingWrite = pool.query(
+      `INSERT INTO accounts (id, user_id, name, currency)
+       VALUES ($1, $2, 'Rejected synthetic account', 'BRL')`,
+      [randomUUID(), deletionFirst.sub],
+    );
+    await waitForBlockedQuery('INSERT INTO accounts');
+    await fence.query('COMMIT');
+    fence.release();
+    await expect(conflictingWrite).rejects.toMatchObject({
+      code: expect.stringMatching(/^(23514|23503)$/),
+    });
+    expect(
+      (
+        await pool.query('SELECT 1 FROM accounts WHERE user_id = $1', [
+          deletionFirst.sub,
+        ])
+      ).rowCount,
+    ).toBe(0);
   });
 });

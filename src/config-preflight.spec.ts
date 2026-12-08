@@ -5,6 +5,9 @@ import { runConfigPreflight } from './config-preflight';
 
 const names = [
   'DATABASE_URL',
+  'IDENTITY_DATABASE_URL',
+  'PROOF_ISSUER_DATABASE_URL',
+  'DELETION_WORKER_DATABASE_URL',
   'JWT_ACCESS_SECRET',
   'JWT_ISSUER',
   'JWT_AUDIENCE',
@@ -14,13 +17,22 @@ const names = [
   'APPLE_KEY_ID',
   'APPLE_PRIVATE_KEY_P8',
   'APPLE_REFRESH_TOKEN_ENCRYPTION_KEY',
+  'LENVER_SYNTHETIC_STAGING',
+  'LENVER_SYNTHETIC_STAGING_DATABASE_TARGET',
+  'LENVER_SYNTHETIC_STAGING_EMAILS',
 ] as const;
 const original = new Map(names.map((name) => [name, process.env[name]]));
 
 describe('configuration preflight', () => {
   beforeEach(() => {
+    delete process.env.LENVER_SYNTHETIC_STAGING;
+    delete process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET;
+    delete process.env.LENVER_SYNTHETIC_STAGING_EMAILS;
     process.env.DATABASE_URL =
       'postgresql://staging_user:staging_password@db.example.test/fintech_staging';
+    delete process.env.IDENTITY_DATABASE_URL;
+    delete process.env.PROOF_ISSUER_DATABASE_URL;
+    delete process.env.DELETION_WORKER_DATABASE_URL;
     process.env.JWT_ACCESS_SECRET = randomBytes(32).toString('base64url');
     process.env.JWT_ISSUER = 'fintech-api-staging';
     process.env.JWT_AUDIENCE = 'fintech-clients-staging';
@@ -54,6 +66,7 @@ describe('configuration preflight', () => {
       databaseConfigured: true,
       jwtConfigured: true,
       appleConfigured: true,
+      syntheticStagingEnabled: false,
     });
   });
 
@@ -68,11 +81,41 @@ describe('configuration preflight', () => {
       databaseConfigured: false,
       jwtConfigured: false,
       appleConfigured: false,
+      syntheticStagingEnabled: false,
     });
     expect(JSON.stringify(result)).not.toContain(process.env.JWT_ACCESS_SECRET);
     expect(JSON.stringify(result)).not.toContain(
       process.env.APPLE_PRIVATE_KEY_P8,
     );
+  });
+
+  it('accepts the synthetic lane without Apple secrets only when all URLs match its target', () => {
+    delete process.env.LENVER_APPLE_ENVIRONMENT;
+    delete process.env.APPLE_CLIENT_ID;
+    delete process.env.APPLE_TEAM_ID;
+    delete process.env.APPLE_KEY_ID;
+    delete process.env.APPLE_PRIVATE_KEY_P8;
+    delete process.env.APPLE_REFRESH_TOKEN_ENCRYPTION_KEY;
+    process.env.LENVER_SYNTHETIC_STAGING = '1';
+    process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET =
+      'postgresql://staging.example.test:5432/lenver?sslmode=verify-full';
+    process.env.LENVER_SYNTHETIC_STAGING_EMAILS = 'test@example.test';
+    process.env.DATABASE_URL =
+      'postgresql://finance:finance-test@staging.example.test:5432/lenver?sslmode=verify-full';
+    process.env.IDENTITY_DATABASE_URL =
+      'postgresql://identity:identity-test@staging.example.test:5432/lenver?sslmode=verify-full';
+    process.env.PROOF_ISSUER_DATABASE_URL =
+      'postgresql://proof:proof-test@staging.example.test:5432/lenver?sslmode=verify-full';
+
+    expect(runConfigPreflight()).toEqual({
+      databaseConfigured: true,
+      jwtConfigured: true,
+      appleConfigured: false,
+      syntheticStagingEnabled: true,
+    });
+    process.env.PROOF_ISSUER_DATABASE_URL =
+      'postgresql://proof:proof-test@production.example.test:5432/lenver?sslmode=verify-full';
+    expect(runConfigPreflight().databaseConfigured).toBe(false);
   });
 
   it.each([
@@ -94,6 +137,7 @@ describe('configuration preflight', () => {
         databaseConfigured: true,
         jwtConfigured: true,
         appleConfigured: false,
+        syntheticStagingEnabled: false,
       });
     },
   );
@@ -103,7 +147,7 @@ describe('configuration preflight', () => {
 
     expect(result.status).toBe(0);
     expect(result.stdout).toBe(
-      '{"databaseConfigured":true,"jwtConfigured":true,"appleConfigured":true}\n',
+      '{"databaseConfigured":true,"jwtConfigured":true,"appleConfigured":true,"syntheticStagingEnabled":false}\n',
     );
     expect(result.stderr).toBe('');
   });
@@ -122,7 +166,7 @@ describe('configuration preflight', () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stdout).toBe(
-      '{"databaseConfigured":true,"jwtConfigured":true,"appleConfigured":false}\n',
+      '{"databaseConfigured":true,"jwtConfigured":true,"appleConfigured":false,"syntheticStagingEnabled":false}\n',
     );
     expect(result.stderr).toBe('');
     for (const value of sensitiveValues) expect(output).not.toContain(value);

@@ -1,8 +1,23 @@
 import { Module } from '@nestjs/common';
-import { DatabaseService } from './database.service';
+import {
+  DatabaseService,
+  DeletionWorkerDatabaseService,
+  IdentityDatabaseService,
+  ProofIssuerDatabaseService,
+} from './database.service';
 
 @Module({
-  providers: [DatabaseService],
-  exports: [DatabaseService],
+  providers: [
+    DatabaseService,
+    DeletionWorkerDatabaseService,
+    IdentityDatabaseService,
+    ProofIssuerDatabaseService,
+  ],
+  exports: [
+    DatabaseService,
+    DeletionWorkerDatabaseService,
+    IdentityDatabaseService,
+    ProofIssuerDatabaseService,
+  ],
 })
 export class DatabaseModule {}

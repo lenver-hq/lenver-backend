@@ -1,15 +1,29 @@
 import { AppleClientSecretService } from './modules/auth/apple-client-secret.service';
 import { AppleRefreshTokenCipherService } from './modules/auth/apple-refresh-token-cipher.service';
 import { AuthConfig } from './modules/auth/auth.config';
+import {
+  assertSyntheticStagingConfiguration,
+  syntheticStagingEnabled,
+  syntheticStagingRequested,
+} from './common/synthetic-staging';
 
 export type ConfigPreflightResult = {
   databaseConfigured: boolean;
   jwtConfigured: boolean;
   appleConfigured: boolean;
+  syntheticStagingEnabled: boolean;
 };
 
 export function runConfigPreflight(): ConfigPreflightResult {
-  const databaseConfigured = hasValidDatabaseUrl(process.env.DATABASE_URL);
+  let databaseConfigured = hasValidDatabaseUrl(process.env.DATABASE_URL);
+  if (syntheticStagingRequested()) {
+    try {
+      assertSyntheticStagingConfiguration();
+    } catch {
+      databaseConfigured = false;
+    }
+  }
+  const stagingEnabled = syntheticStagingEnabled();
   let config: AuthConfig;
 
   try {
@@ -19,19 +33,27 @@ export function runConfigPreflight(): ConfigPreflightResult {
       databaseConfigured,
       jwtConfigured: false,
       appleConfigured: false,
+      syntheticStagingEnabled: stagingEnabled,
     };
   }
 
   let appleConfigured = false;
-  try {
-    void new AppleClientSecretService(config).generate();
-    new AppleRefreshTokenCipherService(config).assertConfigured();
-    appleConfigured = true;
-  } catch {
-    // Keep operational output boolean-only so configuration values never leak.
+  if (!stagingEnabled) {
+    try {
+      void new AppleClientSecretService(config).generate();
+      new AppleRefreshTokenCipherService(config).assertConfigured();
+      appleConfigured = true;
+    } catch {
+      // Keep operational output boolean-only so configuration values never leak.
+    }
   }
 
-  return { databaseConfigured, jwtConfigured: true, appleConfigured };
+  return {
+    databaseConfigured,
+    jwtConfigured: true,
+    appleConfigured,
+    syntheticStagingEnabled: stagingEnabled,
+  };
 }
 
 function hasValidDatabaseUrl(value: string | undefined): boolean {
@@ -52,5 +74,11 @@ function hasValidDatabaseUrl(value: string | undefined): boolean {
 if (require.main === module) {
   const result = runConfigPreflight();
   console.log(JSON.stringify(result));
-  if (!Object.values(result).every(Boolean)) process.exitCode = 1;
+  if (
+    !result.databaseConfigured ||
+    !result.jwtConfigured ||
+    (!result.syntheticStagingEnabled && !result.appleConfigured)
+  ) {
+    process.exitCode = 1;
+  }
 }

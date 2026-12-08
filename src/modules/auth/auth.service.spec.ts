@@ -4,6 +4,7 @@ import { AuthConfig } from './auth.config';
 import { AuthPrincipal } from './auth.types';
 import { AuthService } from './auth.service';
 import { AppleAuthenticationDto } from './dto/apple-authentication.dto';
+import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 
 const dto: AppleAuthenticationDto = {
   identityToken: 'identity-token',
@@ -34,12 +35,32 @@ describe('AuthService Apple linking', () => {
         assertConfigured: jest.fn(),
         encrypt: jest.fn(),
       };
-      const db = { getClient: jest.fn() };
+      const db = {
+        query: jest.fn((sql: string) =>
+          Promise.resolve({
+            rows:
+              sql.includes('identity_method_receipts') ||
+              sql.includes('identity_recovery_receipts')
+                ? []
+                : [
+                    {
+                      financialAccess: true,
+                      email: 'synthetic@example.test',
+                      passwordVerified: true,
+                      hasPassword: true,
+                      hasApple: false,
+                    },
+                  ],
+          }),
+        ),
+        getClient: jest.fn(),
+      };
       const service = new AuthService(
         db as never,
         {} as AuthConfig,
         appleTokens as never,
         cipher as never,
+        recoveryWriterEvidenceStub(),
       );
 
       await expect(service.linkApple(principal, dto)).rejects.toBeInstanceOf(
@@ -52,11 +73,12 @@ describe('AuthService Apple linking', () => {
   );
 
   it('exchanges once and does not create a Lenver session', async () => {
-    const queries: string[] = [];
+    const commands: string[] = [];
     const client = {
-      query: jest.fn((text: string) => {
-        queries.push(text);
-        if (text.includes('FROM public.refresh_sessions s'))
+      query: jest.fn((text: string, values?: unknown[]) => {
+        if (text.includes('apply_attested_identity_command'))
+          commands.push(JSON.parse(String(values?.[3]))[0][0] as string);
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
@@ -74,10 +96,30 @@ describe('AuthService Apple linking', () => {
       encrypt: jest.fn().mockReturnValue('v1.iv.ciphertext.tag'),
     };
     const service = new AuthService(
-      { getClient: jest.fn().mockResolvedValue(client) } as never,
+      {
+        query: jest.fn((sql: string) =>
+          Promise.resolve({
+            rows:
+              sql.includes('identity_method_receipts') ||
+              sql.includes('identity_recovery_receipts')
+                ? []
+                : [
+                    {
+                      financialAccess: true,
+                      email: 'synthetic@example.test',
+                      passwordVerified: true,
+                      hasPassword: true,
+                      hasApple: false,
+                    },
+                  ],
+          }),
+        ),
+        getClient: jest.fn().mockResolvedValue(client),
+      } as never,
       {} as AuthConfig,
       appleTokens as never,
       cipher as never,
+      recoveryWriterEvidenceStub(),
     );
 
     jest.spyOn(service, 'provePassword').mockResolvedValue('hash');
@@ -91,11 +133,7 @@ describe('AuthService Apple linking', () => {
       dto.authorizationCode,
       dto.nonce,
     );
-    expect(
-      queries.some((query) =>
-        query.includes('INSERT INTO public.refresh_sessions'),
-      ),
-    ).toBe(false);
+    expect(commands).toEqual(['create_apple_identity', 'record_method']);
     expect(client.query).toHaveBeenCalledWith('COMMIT');
   });
 
@@ -105,13 +143,13 @@ describe('AuthService Apple linking', () => {
   ])('maps only expected identity constraint %s to 409', async (constraint) => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM public.refresh_sessions s'))
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
         if (text.includes('FROM public.auth_identities'))
           return Promise.resolve({ rows: [] });
-        if (text.includes('INSERT INTO public.auth_identities')) {
+        if (text.includes('apply_attested_identity_command')) {
           const error = new Error('unique violation') as Error & {
             code: string;
             constraint: string;
@@ -125,7 +163,26 @@ describe('AuthService Apple linking', () => {
       release: jest.fn(),
     };
     const service = new AuthService(
-      { getClient: jest.fn().mockResolvedValue(client) } as never,
+      {
+        query: jest.fn((sql: string) =>
+          Promise.resolve({
+            rows:
+              sql.includes('identity_method_receipts') ||
+              sql.includes('identity_recovery_receipts')
+                ? []
+                : [
+                    {
+                      financialAccess: true,
+                      email: 'synthetic@example.test',
+                      passwordVerified: true,
+                      hasPassword: true,
+                      hasApple: false,
+                    },
+                  ],
+          }),
+        ),
+        getClient: jest.fn().mockResolvedValue(client),
+      } as never,
       {} as AuthConfig,
       {
         exchangeAuthorizationCode: jest.fn().mockResolvedValue(exchange),
@@ -134,6 +191,7 @@ describe('AuthService Apple linking', () => {
         assertConfigured: jest.fn(),
         encrypt: jest.fn().mockReturnValue('ciphertext'),
       } as never,
+      recoveryWriterEvidenceStub(),
     );
 
     jest.spyOn(service, 'provePassword').mockResolvedValue('hash');
@@ -149,13 +207,13 @@ describe('AuthService Apple linking', () => {
   it('keeps unexpected unique violations internal', async () => {
     const client = {
       query: jest.fn((text: string) => {
-        if (text.includes('FROM public.refresh_sessions s'))
+        if (text.includes('FROM public.lenver_session_authority'))
           return Promise.resolve({ rows: [{ financialAccess: true }] });
         if (text.includes('password_hash = $2'))
           return Promise.resolve({ rowCount: 1 });
         if (text.includes('FROM public.auth_identities'))
           return Promise.resolve({ rows: [] });
-        if (text.includes('INSERT INTO public.auth_identities')) {
+        if (text.includes('apply_attested_identity_command')) {
           const error = new Error('unique violation') as Error & {
             code: string;
             constraint: string;
@@ -169,7 +227,26 @@ describe('AuthService Apple linking', () => {
       release: jest.fn(),
     };
     const service = new AuthService(
-      { getClient: jest.fn().mockResolvedValue(client) } as never,
+      {
+        query: jest.fn((sql: string) =>
+          Promise.resolve({
+            rows:
+              sql.includes('identity_method_receipts') ||
+              sql.includes('identity_recovery_receipts')
+                ? []
+                : [
+                    {
+                      financialAccess: true,
+                      email: 'synthetic@example.test',
+                      passwordVerified: true,
+                      hasPassword: true,
+                      hasApple: false,
+                    },
+                  ],
+          }),
+        ),
+        getClient: jest.fn().mockResolvedValue(client),
+      } as never,
       {} as AuthConfig,
       {
         exchangeAuthorizationCode: jest.fn().mockResolvedValue(exchange),
@@ -178,6 +255,7 @@ describe('AuthService Apple linking', () => {
         assertConfigured: jest.fn(),
         encrypt: jest.fn().mockReturnValue('ciphertext'),
       } as never,
+      recoveryWriterEvidenceStub(),
     );
 
     jest.spyOn(service, 'provePassword').mockResolvedValue('hash');
@@ -196,10 +274,29 @@ describe('AuthService Apple linking', () => {
         new AppleAuthError('INVALID_IDENTITY_TOKEN', 'provider detail'),
       );
     const service = new AuthService(
-      {} as never,
+      {
+        query: jest.fn((sql: string) =>
+          Promise.resolve({
+            rows:
+              sql.includes('identity_method_receipts') ||
+              sql.includes('identity_recovery_receipts')
+                ? []
+                : [
+                    {
+                      financialAccess: true,
+                      email: 'synthetic@example.test',
+                      passwordVerified: true,
+                      hasPassword: true,
+                      hasApple: false,
+                    },
+                  ],
+          }),
+        ),
+      } as never,
       {} as AuthConfig,
       { exchangeAuthorizationCode } as never,
       { assertConfigured: jest.fn() } as never,
+      recoveryWriterEvidenceStub(),
     );
 
     jest.spyOn(service, 'provePassword').mockResolvedValue('hash');

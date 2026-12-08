@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { constants } from 'fs';
 import { lstat, writeFile } from 'fs/promises';
 import { isAbsolute, join } from 'path';
+import { assertSyntheticIdentityEmail } from '../../common/synthetic-staging';
 
 export type EmailPurpose = 'verify' | 'recover' | 'add_password';
 const subjects: Record<EmailPurpose, string> = {
@@ -10,6 +11,10 @@ const subjects: Record<EmailPurpose, string> = {
   recover: 'Recuperação de senha / Password recovery',
   add_password: 'Vincular e-mail e senha / Link email and password',
 };
+
+export function assertSyntheticDeviceDevelopmentEmail(email: string): void {
+  assertSyntheticIdentityEmail(email);
+}
 
 @Injectable()
 export class IdentityEmailDelivery {
@@ -22,6 +27,7 @@ export class IdentityEmailDelivery {
     purpose: EmailPurpose,
     code: string,
   ): Promise<void> {
+    assertSyntheticDeviceDevelopmentEmail(email);
     const config = this.configuration();
     try {
       if (config.mode === 'local') {

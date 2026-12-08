@@ -38,4 +38,8 @@ export class MvpCheckQuery {
   @IsOptional()
   @Matches(/^[1-9]\d{0,18}$/)
   revision?: string;
+
+  @IsOptional()
+  @IsUUID()
+  checkId?: string;
 }

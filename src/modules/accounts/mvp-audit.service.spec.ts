@@ -3,6 +3,7 @@ import type { DatabaseService } from '../../common/database/database.service';
 import type { AuthConfig } from '../auth/auth.config';
 import type { MvpAuditInput } from './mvp-audit.dto';
 import { MvpAuditService } from './mvp-audit.service';
+import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 
 describe('I5 base audit', () => {
   const holder = randomUUID();
@@ -19,6 +20,10 @@ describe('I5 base audit', () => {
   const service = new MvpAuditService(
     { query, getClient } as unknown as DatabaseService,
     { jwtSecret: 'fictional-i5-secret' } as AuthConfig,
+    {} as never,
+    {} as never,
+    undefined,
+    recoveryWriterEvidenceStub(),
   );
 
   beforeEach(() => jest.resetAllMocks());
@@ -48,6 +53,51 @@ describe('I5 base audit', () => {
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(getClient).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on new base changes without a contextual proof', async () => {
+    query.mockResolvedValueOnce({
+      rows: [{ revision: '1', changed: true, covered: true, checks: [] }],
+    });
+    const preview = await service.preview(holder, input);
+    const clientQuery = jest
+      .fn()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ financialAccess: true }] })
+      .mockResolvedValueOnce({ rows: [{ receipt: null }] })
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockResolvedValueOnce({ rows: [{ status: 'reserved' }] })
+      .mockResolvedValueOnce({ rows: [{ revision: '1' }] })
+      .mockResolvedValueOnce({ rows: [] });
+    getClient.mockResolvedValueOnce({ query: clientQuery, release: jest.fn() });
+
+    await expect(
+      service.confirm(
+        holder,
+        randomUUID(),
+        {
+          ...input,
+          expectedRevision: preview.revision,
+          previewToken: preview.previewToken!,
+          confirmed: true,
+        },
+        {
+          userId: holder,
+          familyId: randomUUID(),
+          authMethod: 'password',
+          expiresAt: Date.now() + 60_000,
+        },
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      response: { code: 'CONTEXTUAL_REAUTHENTICATION_REQUIRED' },
+    });
+    expect(clientQuery.mock.calls.map(([sql]) => sql)).not.toContain(
+      expect.stringContaining('INSERT INTO'),
+    );
+    expect(clientQuery).toHaveBeenLastCalledWith('ROLLBACK');
   });
 
   it('returns a projected suspension for an ambiguous instant without a confirmation token', async () => {

@@ -1,12 +1,13 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { createHash, randomUUID } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
+import { setTimeout as delay } from 'node:timers/promises';
 import { Pool, PoolClient, QueryResultRow } from 'pg';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
-import { DatabaseService } from '../src/common/database/database.service';
+import { IdentityDatabaseService } from '../src/common/database/database.service';
 import { AppleAuthError } from '../src/modules/auth/apple-auth.errors';
 import { AppleRefreshTokenCipherService } from '../src/modules/auth/apple-refresh-token-cipher.service';
 import {
@@ -14,6 +15,8 @@ import {
   AppleTokenService,
 } from '../src/modules/auth/apple-token.service';
 import { AuthService } from '../src/modules/auth/auth.service';
+import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const describeWithDatabase = databaseUrl ? describe : describe.skip;
@@ -30,7 +33,8 @@ function barrier() {
 describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
   let app: INestApplication<App>;
   let pool: Pool;
-  let db: DatabaseService;
+  let recovery: ReturnType<typeof createRecoveryWriterFixture>;
+  let db: IdentityDatabaseService;
   let auth: AuthService;
   let cipher: AppleRefreshTokenCipherService;
   let nextIp = 1;
@@ -43,6 +47,8 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
 
   beforeAll(async () => {
     process.env.DATABASE_URL = databaseUrl;
+    process.env.IDENTITY_DATABASE_URL = databaseUrl;
+    process.env.PROOF_ISSUER_DATABASE_URL = databaseUrl;
     process.env.JWT_ACCESS_SECRET =
       'integration-test-secret-with-at-least-32-bytes';
     process.env.JWT_ISSUER = 'fintech-api-integration';
@@ -59,7 +65,32 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
       throw new Error('Integration tests require a database ending in _test');
     await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public');
     await pool.query(readFileSync('db.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p04.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261202_er03_p05.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261203_v44b_durable_intents.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'));
+    await pool.query(readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'));
+    for (const migration of [
+      '20261206_v6b_recovery_provenance.sql',
+      '20261206_v6b_identity_suppression_read.sql',
+      '20261206_v6b_identity_method_witness.sql',
+      '20261206_v6b_replay_account_creation.sql',
+      '20261206_v6b_deletion_proof_witness.sql',
+      '20261206_v6b_deletion_acceptance_witness.sql',
+      '20261207_v6b_financial_writer_barrier.sql',
+      '20261207_v6b_contextual_writer_barrier.sql',
+      '20261207_v6b_local_writer_hardening.sql',
+      '20261207_v6b_finance_sql_boundary.sql',
+      '20261207_v6b_identity_sql_boundary.sql',
+    ]) {
+      await pool.query(readFileSync(`migrations/${migration}`, 'utf8'));
+    }
+    const financialWriterKey = randomBytes(32);
+    await pool.query('INSERT INTO public.financial_writer_evidence_key (key_bytes) VALUES ($1)', [financialWriterKey]);
+    recovery = createRecoveryWriterFixture(undefined, financialWriterKey);
     const module = await Test.createTestingModule({ imports: [AppModule] })
+      .overrideProvider(RecoveryWriterEvidenceService)
+      .useValue(recovery.evidence)
       .overrideProvider(AppleTokenService)
       .useValue({ validateRefreshToken, exchangeAuthorizationCode })
       .compile();
@@ -77,7 +108,7 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
       }),
     );
     await app.init();
-    db = app.get(DatabaseService);
+    db = app.get(IdentityDatabaseService);
     auth = app.get(AuthService);
     cipher = app.get(AppleRefreshTokenCipherService);
   });
@@ -88,9 +119,13 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
       .spyOn(global, 'fetch')
       .mockRejectedValue(new Error('Live traffic is forbidden'));
   });
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(async () => {
+    jest.restoreAllMocks();
+    await recovery?.resetEvidence();
+  });
   afterAll(async () => {
     await app?.close();
+    await recovery?.close();
     await pool?.end();
     process.env = environment;
   });
@@ -246,10 +281,13 @@ describeWithDatabase('Apple refresh (PostgreSQL integration)', () => {
     expect(await financialSnapshot()).toEqual(before);
     await refresh(password).expect(200);
     await refresh(other.token).expect(200);
+    const freshIssuedAt = Math.floor(revoked.revoked_at!.getTime() / 1000) + 1;
+    await delay(Math.max(0, freshIssuedAt * 1000 - Date.now()));
     exchangeAuthorizationCode.mockResolvedValue({
       subject: f.subject,
       refreshToken: 'new-provider-token',
       isPrivateEmail: false,
+      issuedAt: freshIssuedAt,
     });
     const login = await request(app.getHttpServer())
       .post('/auth/apple')

@@ -1,6 +1,8 @@
+import { lookupMvpReceipt } from './mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
+  sessionAuthority,
 } from '../auth/session-authority';
 import type { AuthPrincipal } from '../auth/auth.types';
 import {
@@ -9,6 +11,7 @@ import {
   Injectable,
   NotFoundException,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { isUUID } from 'class-validator';
 import {
@@ -17,10 +20,22 @@ import {
   randomUUID,
   timingSafeEqual,
 } from 'node:crypto';
-import { DatabaseService } from '../../common/database/database.service';
+import {
+  DatabaseService,
+  ProofIssuerDatabaseService,
+} from '../../common/database/database.service';
 import { AuthConfig } from '../auth/auth.config';
-import type { MvpAuditConfirmation, MvpAuditInput } from './mvp-audit.dto';
-import { receiptFields } from './mvp-check.service';
+import type {
+  MvpAuditConfirmation,
+  MvpAuditInput,
+  MvpContextualProofInput,
+} from './mvp-audit.dto';
+import {
+  MvpWriteIntentService,
+  type MvpIntentReservation,
+} from './mvp-write-intent.service';
+import { AuthService } from '../auth/auth.service';
+import { RecoveryWriterEvidenceService } from '../recovery/recovery-writer-evidence';
 
 import {
   auditTimestamp as timestamp,
@@ -31,8 +46,42 @@ import {
 const isBaseAction = (action: MvpAuditInput['action']) =>
   action === 'correct_base' || action === 'suspend_base';
 
-const isI5Action = (action: MvpAuditInput['action']) =>
-  isBaseAction(action) || action === 'refine_occurrence';
+const isAttributionAction = (action: MvpAuditInput['action']) =>
+  action === 'withdraw_attribution' || action === 'restore_attribution';
+
+const requiresExplicitConfirmation = (action: MvpAuditInput['action']) =>
+  isBaseAction(action) ||
+  action === 'refine_occurrence' ||
+  isAttributionAction(action);
+
+const isContextualAction = (action: MvpAuditInput['action']) =>
+  !isAttributionAction(action) && action !== 'refine_occurrence';
+
+const attributionPreviewSql = `
+  SELECT a.revision::pg_catalog.text,
+    ($4::pg_catalog.bool IS DISTINCT FROM COALESCE(last.action = 'withdraw_attribution', false)) AS blocked,
+    (NOT $4 OR (public.mvp_recovery_can_link_at_cut(c.id, r.transaction_id)
+      AND r.evidence <> $5 AND NOT EXISTS (SELECT 1 FROM public.mvp_attribution_versions e
+        WHERE e.recovery_id = r.id AND e.evidence = $5))) AS covered,
+    true AS changed,
+    b.balance::pg_catalog.text AS "balanceMinor", b.balance::pg_catalog.text AS "projectedBalanceMinor",
+    jsonb_build_array(jsonb_build_object('id', c.id, 'referenceAt', ${timestamp('c.reference_at')},
+      'originalDifferenceMinor', c.original_difference_minor::pg_catalog.text,
+      'beforeMinor', b.remaining::pg_catalog.text, 'afterMinor', b.remaining::pg_catalog.text)) AS checks
+  FROM public.mvp_expense_recoveries r
+  JOIN public.mvp_accounts a ON (a.user_id, a.account_id) = (r.user_id, r.account_id)
+  JOIN public.mvp_balance_checks c ON c.id = r.check_id
+  LEFT JOIN LATERAL (
+    SELECT e.action FROM public.mvp_attribution_versions e
+    WHERE e.recovery_id = r.id ORDER BY e.revision DESC LIMIT 1
+  ) last ON true
+  CROSS JOIN LATERAL (
+    SELECT CASE WHEN NOT a.base_suspended THEN public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, statement_timestamp()) END AS balance,
+      CASE WHEN NOT a.base_suspended THEN public.mvp_balance_at(a.user_id, a.account_id, a.base_minor, a.coverage_start, c.reference_at)
+        - c.observed_minor END AS remaining
+  ) b
+  WHERE r.user_id = $1 AND r.account_id = $2 AND r.id = $3
+`;
 
 const movementPreviewSql = `
   WITH current AS (
@@ -135,6 +184,7 @@ export interface AuditReceipt {
   createdAt: string;
   transactionId?: string;
   replacesCheckId?: string;
+  recoveryId?: string;
 }
 
 @Injectable()
@@ -144,6 +194,12 @@ export class MvpAuditService {
   constructor(
     private readonly db: DatabaseService,
     config: AuthConfig,
+    private readonly auth: AuthService,
+    private readonly issuer: ProofIssuerDatabaseService,
+    private readonly writeIntents: MvpWriteIntentService = new MvpWriteIntentService(
+      db,
+    ),
+    private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
   ) {
     this.previewKey = createHmac('sha256', config.jwtSecret)
       .update('mvp.audit.preview.v1')
@@ -210,25 +266,360 @@ export class MvpAuditService {
     return rows;
   }
 
+  async issueProof(
+    principal: AuthPrincipal,
+    key: string,
+    dto: MvpContextualProofInput,
+  ) {
+    if (dto.confirmed !== true)
+      throw new BadRequestException('Confirm the reviewed change explicitly');
+    const terms = this.contextualTerms(principal, key, dto);
+    this.assertPreview(principal.userId, terms.input, dto);
+    key = key.toLowerCase();
+    // shortcut: same-key issuance cannot refresh its five-minute proof; add persisted issuance generations before supporting that.
+    const id = this.authorizationId(principal.userId, key);
+    await this.reserve(principal.userId, key, dto, principal);
+    await this.auth.contextualProofWork(
+      this.issuer,
+      principal,
+      dto,
+      async (client) => {
+        const receipt = await this.db.query(
+          `SELECT 1 FROM public.idempotency_keys
+           WHERE user_id = $1 AND idempotency_key = $2`,
+          [principal.userId, key],
+        );
+        if (receipt.rowCount)
+          throw new ConflictException({ code: 'AUDIT_AUTHORIZATION_CONSUMED' });
+        await this.recoveryEvidence
+          .issueContextualProof(client, {
+            operationRef: `mvp.audit.confirm:${key}`,
+            id,
+            holderId: principal.userId,
+            familyId: principal.familyId!,
+            method: principal.authMethod!,
+            intentId: key,
+            revision: dto.expectedRevision,
+            requestHash: this.requestHash(principal.userId, terms.input, dto),
+            terms: terms.input,
+            deadline: principal.expiresAt!,
+          })
+          .catch((error: unknown) => {
+            if (
+              (error as { constraint?: string })?.constraint ===
+              'mvp_intent_expired'
+            )
+              throw new ConflictException({
+                code: 'INTENT_RESUBMISSION_EXPIRED',
+              });
+            throw error;
+          });
+      },
+    );
+    return { proofId: id };
+  }
+
+  async recoverContextual(
+    principal: AuthPrincipal,
+    key: string,
+    dto: MvpAuditConfirmation,
+  ) {
+    return { receipt: await this.contextualCommand(principal, key, dto) };
+  }
+
+  async lookupReceipt(
+    principal: AuthPrincipal,
+    key: string,
+    dto: MvpAuditConfirmation,
+  ) {
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    const input = this.normalize(dto);
+    if (isContextualAction(input.action))
+      return this.recoverContextual(principal, key, dto);
+    if (dto.confirmed !== true)
+      throw new BadRequestException('Supply the original confirmation');
+    return {
+      receipt: await lookupMvpReceipt<AuditReceipt>(
+        this.db,
+        principal,
+        principal.userId,
+        key,
+        [this.requestHash(principal.userId, input, dto)],
+      ),
+    };
+  }
+
+  private async contextualCommand(
+    principal: AuthPrincipal,
+    key: string,
+    dto: MvpAuditConfirmation,
+    confirmation?: { proofId?: string },
+  ): Promise<AuditReceipt | null> {
+    key = key.toLowerCase();
+    const { input, params } = this.contextualTerms(principal, key, dto);
+    const requestHash = this.requestHash(principal.userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
+    const client = await this.db.getClient();
+    let discard = false;
+    let committed = false;
+    try {
+      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await client.query("SET LOCAL lock_timeout = '3s'");
+      await authorizeFinancialWrite(client, principal.userId, principal);
+      let {
+        rows: [{ receipt }],
+      } = await client.query<{ receipt: AuditReceipt | null }>(
+        'SELECT public.recover_mvp_contextual_receipt($1,$2,$3,$4,$5,$6,$7) AS receipt',
+        params,
+      );
+      const evidenceCovered =
+        receipt !== null || confirmation !== undefined
+          ? await this.recoveryEvidence.reserve(
+              operationRef,
+              principal.userId,
+              requestHash,
+              Boolean(receipt),
+              client,
+            )
+          : false;
+      const commitAndConfirm = async (result: AuditReceipt | null) => {
+        await commitFinancialWrite(client, principal);
+        committed = true;
+        if (!result || !evidenceCovered) return result;
+        const previousRevision = (BigInt(result.revision) - 1n).toString();
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          principal.userId,
+          requestHash,
+          {
+            id: result.id,
+            accountId: result.accountId,
+            targetId: input.targetId,
+            action: result.action,
+            previousRevision,
+            revision: result.revision,
+          },
+          result,
+          { previousRevision, revision: result.revision },
+        );
+        return result;
+      };
+      if (!receipt && confirmation) {
+        if (dto.confirmed !== true)
+          throw new BadRequestException(
+            'Confirm the reviewed change explicitly',
+          );
+        const occupied = await client.query(
+          'SELECT 1 FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
+          [principal.userId, key],
+        );
+        if (occupied.rowCount)
+          this.conflict(
+            'IDEMPOTENCY_CONFLICT',
+            'The audited outcome could not be confirmed',
+          );
+        const completed = await this.writeIntents.claim<AuditReceipt>(
+          client,
+          principal,
+          key,
+          {
+            operation: 'mvp.audit.confirm',
+            targetId: input.targetId,
+            requestHash,
+            terms: this.writeIntentTerms(input, dto),
+          },
+        );
+        if (completed) {
+          return await commitAndConfirm(completed);
+        }
+        const {
+          rows: [active],
+        } = await client.query<{ revision: string }>(
+          'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
+          [principal.userId, input.accountId],
+        );
+        if (!active) throw new NotFoundException('Account not found');
+        if (active.revision !== dto.expectedRevision)
+          this.conflict(
+            'STALE_REVISION',
+            'Account changed; request a new preview',
+          );
+        this.assertPreview(principal.userId, input, dto);
+        if (!confirmation.proofId || !isUUID(confirmation.proofId)) {
+          this.conflict(
+            'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+            'A valid contextual authorization is required',
+          );
+        }
+        const projection = await this.project(client, principal.userId, input);
+        if (projection.ambiguousMovementIds?.length)
+          this.conflict(
+            'OCCURRENCE_TIME_REQUIRED',
+            'Resolve the ambiguous movements before changing the base',
+          );
+        const proofId = confirmation.proofId.toLowerCase();
+        const attestation =
+          await this.recoveryEvidence.authorizeFinancialMutation(
+            client,
+            operationRef,
+            principal.userId,
+            requestHash,
+            [proofId, dto.expectedRevision, input],
+            principal.familyId,
+            principal.authMethod,
+          );
+        ({
+          rows: [{ receipt }],
+        } = await client.query<{ receipt: AuditReceipt }>(
+          'SELECT public.apply_mvp_contextual_authorization($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) AS receipt',
+          [
+            proofId,
+            ...params,
+            attestation.termsDigest,
+            attestation.expires,
+            attestation.mac,
+          ],
+        ));
+      }
+      return await commitAndConfirm(receipt);
+    } catch (error) {
+      if (!committed)
+        await client.query('ROLLBACK').catch(() => {
+          discard = true;
+        });
+      const { code, constraint } = error as {
+        code?: string;
+        constraint?: string;
+      };
+      if (constraint === 'mvp_contextual_authorization_required')
+        this.conflict(
+          'CONTEXTUAL_REAUTHENTICATION_REQUIRED',
+          'A valid contextual authorization is required',
+        );
+      if (constraint === 'mvp_contextual_stale')
+        this.conflict(
+          'STALE_REVISION',
+          'Account changed; request a new preview',
+        );
+      if (code === '42501') {
+        await sessionAuthority(this.db, principal, true);
+        throw error;
+      }
+      if (code === '55P03')
+        throw new ServiceUnavailableException(
+          'Audited change temporarily unavailable',
+        );
+      throw error;
+    } finally {
+      client.release(discard || undefined);
+    }
+  }
+
+  private contextualTerms(
+    principal: AuthPrincipal,
+    key: string,
+    dto: MvpAuditConfirmation,
+  ) {
+    if (!principal.familyId || !principal.authMethod || !principal.expiresAt)
+      throw new UnauthorizedException();
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    const input = this.normalize(dto);
+    if (!isContextualAction(input.action))
+      throw new BadRequestException(
+        'The audited action does not use contextual authorization',
+      );
+    if (BigInt(dto.expectedRevision) >= (1n << 63n) - 1n)
+      throw new BadRequestException('Revision is outside the supported range');
+    const hash = this.requestHash(principal.userId, input, dto);
+    return {
+      input,
+      params: [
+        principal.userId,
+        principal.familyId,
+        principal.authMethod,
+        key.toLowerCase(),
+        dto.expectedRevision,
+        hash,
+        JSON.stringify(input),
+      ],
+    };
+  }
+
+  private requestHash(
+    userId: string,
+    input: MvpAuditInput,
+    dto: MvpAuditConfirmation,
+  ) {
+    const terms = ['mvp.audit.confirm', 1, userId, input, dto.expectedRevision];
+    if (requiresExplicitConfirmation(input.action))
+      terms.push(dto.previewToken);
+    return createHash('sha256').update(JSON.stringify(terms)).digest('hex');
+  }
+
+  private authorizationId(userId: string, key: string) {
+    const bytes = createHash('sha256')
+      .update(`lenver:mvp.audit.authorization:v1:${userId}:${key}`)
+      .digest()
+      .subarray(0, 16);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = bytes.toString('hex');
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  private assertPreview(
+    userId: string,
+    input: MvpAuditInput,
+    dto: MvpAuditConfirmation,
+  ) {
+    const expected = this.token(userId, input, dto.expectedRevision);
+    if (
+      !/^[0-9a-f]{64}$/.test(dto.previewToken) ||
+      !timingSafeEqual(
+        Buffer.from(expected, 'hex'),
+        Buffer.from(dto.previewToken, 'hex'),
+      )
+    ) {
+      this.conflict(
+        'AUDIT_PREVIEW_REQUIRED',
+        'Request a preview of this change',
+      );
+    }
+  }
+
   async confirm(
     userId: string,
     key: string,
     dto: MvpAuditConfirmation,
     principal?: AuthPrincipal,
+    proofId?: string,
   ): Promise<AuditReceipt> {
     if (!isUUID(key))
       throw new BadRequestException('Idempotency-Key must be a UUID');
     key = key.toLowerCase();
     const input = this.normalize(dto);
-    if (isI5Action(input.action) && dto.confirmed !== true)
+    if (
+      dto.confirmed === false ||
+      (dto.confirmed !== true &&
+        (!principal || !isContextualAction(input.action)))
+    )
       throw new BadRequestException('Confirm the reviewed change explicitly');
+    if (isContextualAction(input.action)) {
+      if (!principal || principal.userId !== userId)
+        throw new UnauthorizedException();
+      const receipt = await this.contextualCommand(principal, key, dto, {
+        proofId,
+      });
+      if (!receipt) throw new ServiceUnavailableException();
+      return receipt;
+    }
     const revision = dto.expectedRevision;
-    const terms = ['mvp.audit.confirm', 1, userId, input, revision];
-    if (isI5Action(input.action)) terms.push(dto.previewToken);
-    const hash = createHash('sha256')
-      .update(JSON.stringify(terms))
-      .digest('hex');
+    const hash = this.requestHash(userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
     const client = await this.db.getClient();
+    let committed = false;
     try {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout = '3s'");
@@ -239,19 +630,61 @@ export class MvpAuditService {
       const {
         rows: [previous],
       } = await client.query<{ request_hash: string; response: AuditReceipt }>(
-        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2 FOR UPDATE',
+        'SELECT request_hash, response FROM public.idempotency_keys WHERE user_id = $1 AND idempotency_key = $2',
         [userId, key],
       );
       if (previous) {
         if (previous.request_hash !== hash)
           this.conflict('IDEMPOTENCY_CONFLICT', 'Idempotency key already used');
+      }
+      const evidenceCovered = await this.recoveryEvidence.reserve(
+        operationRef,
+        userId,
+        previous?.request_hash ?? hash,
+        Boolean(previous),
+        client,
+      );
+      const commitAndConfirm = async (response: AuditReceipt) => {
         await commitFinancialWrite(client, principal);
-        return previous.response;
+        committed = true;
+        if (!evidenceCovered) return response;
+        const previousRevision = (BigInt(response.revision) - 1n).toString();
+        await this.recoveryEvidence.confirm(
+          operationRef,
+          userId,
+          previous?.request_hash ?? hash,
+          {
+            id: response.id,
+            accountId: response.accountId,
+            targetId: input.targetId,
+            action: response.action,
+            previousRevision,
+            revision: response.revision,
+          },
+          response,
+          { previousRevision, revision: response.revision },
+        );
+        return response;
+      };
+      if (previous) return await commitAndConfirm(previous.response);
+      const completed = await this.writeIntents.claim<AuditReceipt>(
+        client,
+        principal,
+        key,
+        {
+          operation: 'mvp.audit.confirm',
+          targetId: input.targetId,
+          requestHash: hash,
+          terms: this.writeIntentTerms(input, dto),
+        },
+      );
+      if (completed) {
+        return await commitAndConfirm(completed);
       }
       const {
         rows: [active],
       } = await client.query<{ revision: string }>(
-        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 FOR NO KEY UPDATE',
+        'SELECT revision::pg_catalog.text FROM public.mvp_accounts WHERE user_id = $1 AND account_id = $2 ',
         [userId, input.accountId],
       );
       if (!active) throw new NotFoundException('Account not found');
@@ -260,116 +693,70 @@ export class MvpAuditService {
           'STALE_REVISION',
           'Account changed; request a new preview',
         );
-      const expected = this.token(userId, input, revision);
-      if (
-        !/^[0-9a-f]{64}$/.test(dto.previewToken) ||
-        !timingSafeEqual(
-          Buffer.from(expected, 'hex'),
-          Buffer.from(dto.previewToken, 'hex'),
-        )
-      ) {
-        this.conflict(
-          'AUDIT_PREVIEW_REQUIRED',
-          'Request a preview of this change',
-        );
-      }
-      const projection = await this.project(client, userId, input);
-      if (projection.ambiguousMovementIds?.length)
-        this.conflict(
-          'OCCURRENCE_TIME_REQUIRED',
-          'Resolve the ambiguous movements before changing the base',
-        );
+      this.assertPreview(userId, input, dto);
+      await this.project(client, userId, input);
       const id = randomUUID();
       const params = [
         id,
-        userId,
         input.accountId,
         input.targetId,
         revision,
-        key,
         input.reason,
-      ];
+      ] as const;
       let receipt: AuditReceipt;
-      if (isBaseAction(input.action)) {
+      if (isAttributionAction(input.action)) {
         const {
           rows: [version],
-        } = await client.query<AuditReceipt>(
-          `INSERT INTO public.mvp_base_versions
-           (id,user_id,account_id,revision,action,base_minor,coverage_start,reason,write_key)
-           VALUES ($1,$2,$3,$4::pg_catalog.int8 + 1,$5,$6,$7,$8,$9)
-           RETURNING ${baseVersionFields}`,
-          [
-            id,
-            userId,
-            input.accountId,
-            revision,
-            input.action,
-            projection.proposedBaseMinor,
-            projection.proposedCoverageStart,
-            input.reason,
-            key,
-          ],
+        } = await this.recoveryEvidence.applyFinanceCommand<AuditReceipt>(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          'attribution',
+          [...params, input.action, input.evidence ?? null],
         );
         receipt = version;
-      } else if (input.action === 'replace_check') {
-        const {
-          rows: [check],
-        } = await client.query<AuditReceipt>(
-          `INSERT INTO public.mvp_balance_checks (id, user_id, account_id, observed_minor, reference_at, mvp_revision, mvp_write_key)
-           VALUES ($1, $2, $3, $4, $5, $6::pg_catalog.int8 + 1, $7) RETURNING ${receiptFields}`,
-          [
-            id,
-            userId,
-            input.accountId,
-            input.observedMinor,
-            input.referenceAt,
-            revision,
-            key,
-          ],
-        );
-        await client.query(
-          'INSERT INTO public.mvp_check_replacements (user_id, account_id, original_id, replacement_id, reason) VALUES ($1,$2,$3,$4,$5)',
-          [userId, input.accountId, input.targetId, id, input.reason],
-        );
-        receipt = {
-          ...check,
-          action: input.action,
-          replacesCheckId: input.targetId,
-          reason: input.reason,
-        };
       } else {
         const {
           rows: [version],
-        } = await client.query<AuditReceipt>(
-          `INSERT INTO public.mvp_movement_versions
-           (id,user_id,account_id,transaction_id,mvp_revision,mvp_write_key,reason,action,
-             amount_minor,description,occurred_at,occurrence_day)
-           SELECT $1,$2,$3,$4,$5::pg_catalog.int8 + 1,$6,$7,$8,COALESCE($9::pg_catalog.int4,t.amount_minor),
-             CASE WHEN $10::pg_catalog.bool THEN NULLIF($11::pg_catalog.text, '') ELSE t.description END,
-             COALESCE($12::pg_catalog.timestamptz,t.occurred_at), CASE WHEN $12 IS NULL THEN t.occurrence_day END
-           FROM public.mvp_effective_movements t WHERE t.user_id = $2 AND t.account_id = $3 AND t.id = $4
-           RETURNING id, account_id AS "accountId", user_id AS "authorId", action, reason, transaction_id AS "transactionId",
-             mvp_revision::pg_catalog.text AS revision, ${timestamp('created_at')} AS "createdAt"`,
-          [
-            ...params,
-            input.action,
-            input.amountMinor ?? null,
-            input.description !== undefined,
-            input.description ?? null,
-            input.occurredAt ?? null,
-          ],
+        } = await this.recoveryEvidence.applyFinanceCommand<AuditReceipt>(
+          client,
+          principal,
+          operationRef,
+          userId,
+          hash,
+          'refine_occurrence',
+          [...params, input.occurredAt ?? null],
         );
         receipt = version;
       }
-      await client.query(
-        'INSERT INTO public.idempotency_keys (id, user_id, idempotency_key, request_hash, response) VALUES ($1,$2,$3,$4,$5)',
-        [randomUUID(), userId, key, hash, JSON.stringify(receipt)],
+      await this.recoveryEvidence.applyFinanceCommand(
+        client,
+        principal,
+        operationRef,
+        userId,
+        hash,
+        'receipt',
+        [randomUUID(), receipt],
       );
-      await commitFinancialWrite(client, principal);
-      return receipt;
+      return await commitAndConfirm(receipt);
     } catch (error) {
-      await client.query('ROLLBACK');
-      const { code } = error as { code?: string };
+      if (!committed) await client.query('ROLLBACK');
+      const { code, constraint } = error as {
+        code?: string;
+        constraint?: string;
+      };
+      if (constraint === 'mvp_attribution_state_changed')
+        this.conflict(
+          'STALE_REVISION',
+          'Attribution changed; request a new preview',
+        );
+      if (constraint === 'mvp_attribution_ineligible')
+        this.conflict(
+          'AUDIT_TARGET_INACTIVE',
+          'Attribution requires current eligibility and fresh evidence',
+        );
       if (code === '55P03')
         throw new ServiceUnavailableException(
           'Retry the same audited confirmation',
@@ -380,35 +767,85 @@ export class MvpAuditService {
     }
   }
 
+  async reserve(
+    userId: string,
+    key: string,
+    dto: MvpAuditConfirmation,
+    principal: AuthPrincipal,
+  ): Promise<MvpIntentReservation> {
+    if (!isUUID(key))
+      throw new BadRequestException('Idempotency-Key must be a UUID');
+    if (dto.confirmed !== true)
+      throw new BadRequestException('Confirm the reviewed change explicitly');
+    const input = this.normalize(dto);
+    this.assertPreview(userId, input, dto);
+    key = key.toLowerCase();
+    const requestHash = this.requestHash(userId, input, dto);
+    const operationRef = `mvp.audit.confirm:${key}`;
+    return this.writeIntents.reserve(
+      principal,
+      key,
+      {
+        operation: 'mvp.audit.confirm',
+        targetId: input.targetId,
+        requestHash,
+        terms: this.writeIntentTerms(input, dto),
+      },
+      (client, existingReceipt) =>
+        this.recoveryEvidence.reserve(
+          operationRef,
+          userId,
+          requestHash,
+          existingReceipt,
+          client,
+        ),
+    );
+  }
+
+  private writeIntentTerms(input: MvpAuditInput, dto: MvpAuditConfirmation) {
+    return {
+      ...input,
+      expectedRevision: dto.expectedRevision,
+      previewToken: dto.previewToken,
+      confirmed: dto.confirmed === true,
+    };
+  }
+
   private async project(
     db: Pick<DatabaseService, 'query'>,
     userId: string,
     input: MvpAuditInput,
   ) {
     const scope = [userId, input.accountId, input.targetId];
-    const result = isBaseAction(input.action)
-      ? await db.query<AuditProjection>(basePreviewSql, [
-          userId,
-          input.accountId,
-          input.baseMinor ?? null,
-          input.coverageStart ?? null,
-          input.action === 'suspend_base',
+    const result = isAttributionAction(input.action)
+      ? await db.query<AuditProjection>(attributionPreviewSql, [
+          ...scope,
+          input.action === 'restore_attribution',
+          input.evidence ?? null,
         ])
-      : input.action === 'replace_check'
-        ? await db.query<AuditProjection>(replacementPreviewSql, [
-            ...scope,
-            input.referenceAt,
-            input.observedMinor,
+      : isBaseAction(input.action)
+        ? await db.query<AuditProjection>(basePreviewSql, [
+            userId,
+            input.accountId,
+            input.baseMinor ?? null,
+            input.coverageStart ?? null,
+            input.action === 'suspend_base',
           ])
-        : await db.query<AuditProjection>(movementPreviewSql, [
-            ...scope,
-            input.amountMinor ?? null,
-            input.description !== undefined,
-            input.description?.trim() || null,
-            input.occurredAt ?? null,
-            input.action === 'invalidate',
-            input.action === 'refine_occurrence',
-          ]);
+        : input.action === 'replace_check'
+          ? await db.query<AuditProjection>(replacementPreviewSql, [
+              ...scope,
+              input.referenceAt,
+              input.observedMinor,
+            ])
+          : await db.query<AuditProjection>(movementPreviewSql, [
+              ...scope,
+              input.amountMinor ?? null,
+              input.description !== undefined,
+              input.description?.trim() || null,
+              input.occurredAt ?? null,
+              input.action === 'invalidate',
+              input.action === 'refine_occurrence',
+            ]);
     const [projection] = result.rows;
     if (!projection) throw new NotFoundException('Audited target not found');
     if (projection.suspended)
@@ -445,10 +882,14 @@ export class MvpAuditService {
     const observation = dto.observedMinor != null || dto.referenceAt != null;
     const baseAction = isBaseAction(dto.action);
     const baseTerms = dto.baseMinor != null || dto.coverageStart != null;
+    const evidence = dto.evidence?.trim();
     if (
       !reason ||
       reason.includes('\u0000') ||
       dto.description?.includes('\u0000') ||
+      evidence?.includes('\u0000') ||
+      (dto.action === 'restore_attribution') !== Boolean(evidence) ||
+      (isAttributionAction(dto.action) && (change || observation)) ||
       (!baseAction && baseTerms) ||
       (baseAction &&
         (change ||
@@ -487,6 +928,7 @@ export class MvpAuditService {
       targetId: dto.targetId.toLowerCase(),
       action: dto.action,
       reason,
+      evidence,
       amountMinor: dto.amountMinor ?? undefined,
       description: dto.description?.trim(),
       occurredAt: utc(dto.occurredAt),

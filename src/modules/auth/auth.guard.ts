@@ -9,6 +9,10 @@ import { AuthService } from './auth.service';
 import { DatabaseService } from '../../common/database/database.service';
 import { sessionAuthority } from './session-authority';
 import { AuthPrincipal } from './auth.types';
+import {
+  isAuthorizedSyntheticEmail,
+  syntheticStagingRequested,
+} from '../../common/synthetic-staging';
 
 export type AuthenticatedRequest = Request & { principal: AuthPrincipal };
 
@@ -20,6 +24,7 @@ export class AuthGuard implements CanActivate {
   ) {}
 
   protected readonly requiresFinancialAuthority: boolean = true;
+  protected readonly checksIdentitySuppression: boolean = true;
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const http = context.switchToHttp();
@@ -34,11 +39,20 @@ export class AuthGuard implements CanActivate {
     request.principal = this.authService.verifyAccessToken(
       authorization.slice('Bearer '.length),
     );
-    await sessionAuthority(
+    if (syntheticStagingRequested() && request.principal.authMethod === 'apple')
+      throw new UnauthorizedException();
+    const authority = await sessionAuthority(
       this.db,
       request.principal,
       this.requiresFinancialAuthority,
     );
+    if (
+      syntheticStagingRequested() &&
+      (!isAuthorizedSyntheticEmail(authority.email) || authority.hasApple)
+    )
+      throw new UnauthorizedException();
+    if (this.checksIdentitySuppression)
+      await this.authService.assertNotSuppressed(request.principal);
     return true;
   }
 }
@@ -46,4 +60,13 @@ export class AuthGuard implements CanActivate {
 @Injectable()
 export class IdentityGuard extends AuthGuard {
   protected readonly requiresFinancialAuthority = false;
+}
+
+@Injectable()
+export class DeletionAcceptanceGuard extends AuthGuard {
+  protected readonly checksIdentitySuppression = false;
+
+  constructor(authService: AuthService, db: DatabaseService) {
+    super(authService, db);
+  }
 }

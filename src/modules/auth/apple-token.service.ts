@@ -8,6 +8,7 @@ import { AuthConfig } from './auth.config';
 export interface AppleAuthorizationExchange {
   subject: string;
   refreshToken: string;
+  issuedAt: number;
   email?: string;
   isPrivateEmail: boolean;
 }
@@ -59,6 +60,7 @@ export class AppleTokenService {
     return {
       subject: originalIdentity.subject,
       refreshToken: response.refreshToken,
+      issuedAt: originalIdentity.issuedAt,
       email: identityWithEmail.email,
       isPrivateEmail: identityWithEmail.isPrivateEmail ?? false,
     };

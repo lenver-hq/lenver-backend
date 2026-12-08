@@ -23,14 +23,17 @@ export class ErrorLoggingInterceptor implements NestInterceptor {
         const route = request.route as { path?: unknown } | undefined;
         const path = typeof route?.path === 'string' ? route.path : '';
         const auth = /^\/(v1\/)?auth\//i.test(path);
-        if (auth || path.startsWith('/mvp/')) {
+        const deletion = /^\/(v1\/)?deletions?(\/|$)/i.test(path);
+        if (auth || deletion || path.startsWith('/mvp/')) {
           const responseError =
             error instanceof HttpException
               ? error
               : new ServiceUnavailableException(
                   auth
                     ? 'Authentication temporarily unavailable'
-                    : 'Financial account temporarily unavailable',
+                    : deletion
+                      ? 'Account deletion temporarily unavailable'
+                      : 'Financial account temporarily unavailable',
                 );
           this.logger.error({
             requestId: request.requestId,

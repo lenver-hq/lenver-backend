@@ -1,15 +1,13 @@
 import {
   IsEnum,
   IsISO8601,
-  IsInt,
   IsOptional,
   IsString,
   IsUUID,
   Matches,
-  Max,
   MaxLength,
-  Min,
 } from 'class-validator';
+import { Transform } from 'class-transformer';
 import { TransactionType } from './create-transaction.dto';
 
 export class MvpTransactionDto {
@@ -19,10 +17,16 @@ export class MvpTransactionDto {
   @IsEnum(TransactionType)
   type: TransactionType;
 
-  @IsInt()
-  @Min(1)
-  @Max(999999999)
-  amountMinor: number;
+  @Transform(
+    ({ value }) =>
+      typeof value === 'number' && Number.isSafeInteger(value)
+        ? String(value)
+        : value,
+    { toClassOnly: true },
+  )
+  @IsString()
+  @Matches(/^[1-9]\d{0,8}$/)
+  amountMinor: string;
 
   @Matches(/^BRL$/)
   currency: 'BRL';

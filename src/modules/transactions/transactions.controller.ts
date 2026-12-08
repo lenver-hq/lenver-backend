@@ -1,7 +1,9 @@
 import {
   Body,
   Controller,
+  Header,
   Headers,
+  HttpCode,
   Post,
   Req,
   UseGuards,
@@ -17,6 +19,21 @@ import { TransactionResponseDto } from './dto/transaction-response.dto';
 export class TransactionsController {
   constructor(private readonly transactionsService: TransactionsService) {}
 
+  @Post('receipt')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async lookupReceipt(
+    @Body() dto: CreateTransactionDto,
+    @Headers('idempotency-key') idempotencyKey: string,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return {
+      receipt: await this.transactionsService.lookupLegacyReceipt(
+        dto, idempotencyKey, request.principal.userId, request.principal,
+      ),
+    };
+  }
+
   @Post()
   createTransaction(
     @Body() dto: CreateTransactionDto,
@@ -29,5 +46,22 @@ export class TransactionsController {
       request.principal.userId,
       request.principal,
     );
+  }
+
+  @Post('reserve')
+  @HttpCode(200)
+  @Header('Cache-Control', 'no-store')
+  async reserveTransaction(
+    @Body() dto: CreateTransactionDto,
+    @Headers('idempotency-key') idempotencyKey: string,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return {
+      intent: await this.transactionsService.reserveLegacy(
+        dto,
+        idempotencyKey,
+        request.principal,
+      ),
+    };
   }
 }

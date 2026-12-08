@@ -1,4 +1,8 @@
-import { IdentityEmailDelivery } from './identity-email-delivery';
+import { BadRequestException } from '@nestjs/common';
+import {
+  assertSyntheticDeviceDevelopmentEmail,
+  IdentityEmailDelivery,
+} from './identity-email-delivery';
 
 describe('Identity email delivery', () => {
   const original = process.env;
@@ -8,6 +12,7 @@ describe('Identity email delivery', () => {
     process.env = {
       ...original,
       LENVER_LOCAL_EMAIL_MAILBOX: '',
+      LENVER_DEVICE_DEVELOPMENT: '',
       RESEND_API_KEY: 'synthetic-provider-key',
       LENVER_IDENTITY_MAIL_FROM: 'test@example.test',
     };
@@ -48,5 +53,13 @@ describe('Identity email delivery', () => {
       service.deliver('recipient@example.test', 'verify', '012345'),
     ).rejects.toMatchObject({ status: 503 });
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows only synthetic addresses in DeviceDevelopment', () => {
+    process.env.LENVER_DEVICE_DEVELOPMENT = '1';
+    expect(() => assertSyntheticDeviceDevelopmentEmail('tester@example.test')).not.toThrow();
+    expect(() => assertSyntheticDeviceDevelopmentEmail('tester@example.com')).toThrow(
+      BadRequestException,
+    );
   });
 });

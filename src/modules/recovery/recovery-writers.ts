@@ -87,3 +87,15 @@ export const INTEGRATED_RECOVERY_WRITERS: readonly string[] = [
   'deletions.status-expiry',
   'deletions.worker',
 ];
+
+// The disposable lane excludes Apple and account deletion; both remain disabled there.
+export const SYNTHETIC_STAGING_WRITERS = INTEGRATED_RECOVERY_WRITERS.filter(
+  (writer) =>
+    !writer.startsWith('POST /auth/apple') &&
+    !writer.startsWith('POST /v1/deletions') &&
+    !writer.startsWith('deletions.'),
+).sort();
+
+export const SYNTHETIC_STAGING_WRITER_DIGEST = digestDocument(
+  SYNTHETIC_STAGING_WRITERS,
+);

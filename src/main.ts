@@ -8,12 +8,24 @@ import {
 } from './common/database/database.service';
 import { AppModule } from './app.module';
 import { RecoveryAdmissionGuard } from './modules/recovery/recovery-admission.guard';
-import { assertSyntheticStagingConfiguration } from './common/synthetic-staging';
+import { RecoveryAdmissionService } from './modules/recovery/recovery-admission';
+import {
+  assertSyntheticStagingConfiguration,
+  syntheticStagingRequested,
+} from './common/synthetic-staging';
 
 async function bootstrap() {
   assertSyntheticStagingConfiguration();
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.useGlobalGuards(app.get(RecoveryAdmissionGuard));
+
+  if (
+    syntheticStagingRequested() &&
+    !(await app.get(RecoveryAdmissionService).isOpen())
+  ) {
+    await app.close();
+    throw new Error('Synthetic staging admission evidence is unavailable or invalid');
+  }
 
   const authorities = await Promise.all([
     app.get(DatabaseService).authority('lenver_finance'),

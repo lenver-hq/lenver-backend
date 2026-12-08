@@ -3,6 +3,12 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 const STAGING_FLAG = 'LENVER_SYNTHETIC_STAGING';
 const DATABASE_TARGET = 'LENVER_SYNTHETIC_STAGING_DATABASE_TARGET';
 const ALLOWED_EMAILS = 'LENVER_SYNTHETIC_STAGING_EMAILS';
+const PRODUCTION_DATABASE_TARGET =
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET';
+const PRODUCTION_DATABASE_ID = 'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID';
+const STAGING_DATABASE_ID = 'LENVER_SYNTHETIC_STAGING_DATABASE_ID';
+const PRODUCTION_HOST = 'LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST';
+const PRODUCTION_SERVICE_ID = 'LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID';
 const REQUIRED_DATABASE_URLS = [
   'DATABASE_URL',
   'IDENTITY_DATABASE_URL',
@@ -71,6 +77,40 @@ export function assertSyntheticStagingConfiguration(
   const targetValue = env[DATABASE_TARGET];
   if (!targetValue) throw new Error(`${DATABASE_TARGET} is required`);
   const target = parsePostgresUrl(DATABASE_TARGET, targetValue, false);
+  const productionTargetValue = env[PRODUCTION_DATABASE_TARGET];
+  if (!productionTargetValue)
+    throw new Error(`${PRODUCTION_DATABASE_TARGET} is required`);
+  const productionTarget = parsePostgresUrl(
+    PRODUCTION_DATABASE_TARGET,
+    productionTargetValue,
+    false,
+  );
+  const databaseId = env[STAGING_DATABASE_ID];
+  const productionDatabaseId = env[PRODUCTION_DATABASE_ID];
+  if (!databaseId || !productionDatabaseId)
+    throw new Error('Synthetic and production database IDs are required');
+  if (
+    databaseId === productionDatabaseId ||
+    sameDatabase(target, productionTarget)
+  ) {
+    throw new Error('Synthetic staging database must be separate from production');
+  }
+  if (env.NODE_ENV === 'production') {
+    const serviceId = env.RENDER_SERVICE_ID;
+    const serviceHostname = env.RENDER_EXTERNAL_HOSTNAME?.toLowerCase();
+    const productionServiceId = env[PRODUCTION_SERVICE_ID];
+    const productionHostname = env[PRODUCTION_HOST]?.toLowerCase();
+    if (
+      !serviceId ||
+      !serviceHostname ||
+      !productionServiceId ||
+      !productionHostname ||
+      serviceId === productionServiceId ||
+      serviceHostname === productionHostname
+    ) {
+      throw new Error('Synthetic staging service must be separate from production');
+    }
+  }
   const usernames = new Set<string>();
   const passwords = new Set<string>();
 
@@ -214,4 +254,15 @@ function assertSameDatabase(
   ) {
     throw new Error(`${name} does not match the authorized staging database`);
   }
+}
+
+function sameDatabase(
+  left: PostgresAddress,
+  right: PostgresAddress,
+): boolean {
+  return (
+    left.host === right.host &&
+    left.port === right.port &&
+    left.database === right.database
+  );
 }

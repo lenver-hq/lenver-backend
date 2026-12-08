@@ -19,6 +19,9 @@ const names = [
   'APPLE_REFRESH_TOKEN_ENCRYPTION_KEY',
   'LENVER_SYNTHETIC_STAGING',
   'LENVER_SYNTHETIC_STAGING_DATABASE_TARGET',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET',
+  'LENVER_SYNTHETIC_STAGING_DATABASE_ID',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID',
   'LENVER_SYNTHETIC_STAGING_EMAILS',
 ] as const;
 const original = new Map(names.map((name) => [name, process.env[name]]));
@@ -27,6 +30,9 @@ describe('configuration preflight', () => {
   beforeEach(() => {
     delete process.env.LENVER_SYNTHETIC_STAGING;
     delete process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET;
+    delete process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET;
+    delete process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID;
+    delete process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID;
     delete process.env.LENVER_SYNTHETIC_STAGING_EMAILS;
     process.env.DATABASE_URL =
       'postgresql://staging_user:staging_password@db.example.test/fintech_staging';
@@ -99,6 +105,11 @@ describe('configuration preflight', () => {
     process.env.LENVER_SYNTHETIC_STAGING = '1';
     process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET =
       'postgresql://staging.example.test:5432/lenver?sslmode=verify-full';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET =
+      'postgresql://production.example.test:5432/lenver?sslmode=verify-full';
+    process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID = 'staging-database-test';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID =
+      'production-database-test';
     process.env.LENVER_SYNTHETIC_STAGING_EMAILS = 'test@example.test';
     process.env.DATABASE_URL =
       'postgresql://finance:finance-test@staging.example.test:5432/lenver?sslmode=verify-full';

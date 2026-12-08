@@ -59,6 +59,65 @@ The API provides:
 
 The published source includes the I1–I5 MVP account endpoints for a BRL opening balance, revisioned history, dated balance checks, retroactive expense recovery, and audited corrections. V6-A adds coordinated account deletion for synthetic local use; deletion routes and the simulated provider step remain disabled in production until the V6-B restore reconciliation and earlier promotion gates pass. See the [OpenAPI contract](./openapi.yaml) for the endpoints in your checkout. Deployment, legacy-data adoption, and operation against a live database require separate verification.
 
+### Disposable synthetic lane admission
+
+When `LENVER_SYNTHETIC_STAGING=1`, protected routes use a separate, signed
+admission profile. Missing, expired, mismatched, or invalid evidence keeps the
+service from starting; the profile never falls back to global admission. The
+global recovery inventory remains 39 required / 38 integrated, and this profile
+does not claim independent J/K custody or completion of D09 drills.
+
+Configure the existing synthetic identity and database variables plus
+`LENVER_SYNTHETIC_STAGING_ENVIRONMENT_ID`,
+`LENVER_SYNTHETIC_STAGING_DATABASE_ID`,
+`LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID`,
+`LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET`,
+`LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST`,
+`LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID`,
+`LENVER_SYNTHETIC_STAGING_IOS_COMMIT`,
+`LENVER_SYNTHETIC_STAGING_ADMISSION_PATH`, and
+`LENVER_SYNTHETIC_STAGING_ADMISSION_PUBLIC_KEY_PATH`. The production database
+target contains only protocol, host, port, database and TLS mode; it has no
+credentials. In a production runtime, Render must supply its service ID,
+external hostname and Git commit. Startup rejects a configured
+staging/production service or database collision before opening database
+connections; the provider baseline still requires external verification.
+
+The signed Ed25519 document binds the staging and production service IDs and
+hostnames, backend and iOS commits, database IDs and target digests, current
+PostgreSQL generation and schema marker, synthetic email allowlist, and the
+global writer, synthetic writer, and synthetic query-set digests. It must record
+`recoveryDeferrals.independentJKCustody` and
+`recoveryDeferrals.d09RestoreDrills` as
+`DEFERRED_FOR_DISPOSABLE_LANE`. Its `class39` inventory must be complete across
+`application`, `platform`, `database`, `ci`, and `manual`; zero entries require
+`NO_ACTIVE_WRITERS`, while any entries require `ALL_DISABLED_OR_FENCED`. The
+signed evidence digests cover isolation, synthetic data, provider configuration,
+database grants (zero direct DML grants), the writer inventory, and disposal.
+The manifest expires within 24 hours. Sign offline with the existing canonical
+Ed25519 document format using the responsible owner's pre-approved lane
+admission key; keep the private key off Render and do not reuse or claim the
+independent J/K custody keys.
+
+Before signing, inspect the source artifacts: Render service and job
+inventories, Neon project/branch/database identity and effective grants, CI
+schedules, and manual writers. Obtain production baselines directly from the
+provider control planes, not from the staging service's environment. The
+signed digests bind those artifacts, but runtime validates the attestation and
+digest format; it does not fetch or independently verify provider reports. If
+an inventory source or artifact is unavailable, do not sign or open the lane.
+
+`SYNTHETIC_STAGING_QUERY_ROUTES` lists the iOS reads, receipt lookups, and
+previews allowed by the signed query-set digest. Preview handlers read the
+account state and compute their token in memory. Receipt lookups run a locked
+read transaction; `POST /mvp/audited-changes/receipt` is kept with synthetic
+writers because contextual recovery records J/K evidence. It does
+not enter the global writer inventory. Unknown routes, Apple, account deletion,
+and direct SQL/job writers remain fenced. The route allowlist does not change
+financial authorization or production admission.
+Recheck the evidence and sign a new manifest after any service, database,
+schema, candidate, allowlist, writer-set, or query-set change.
+
 ### Sign-in method operation receipts
 
 OpenAPI 1.1.0 adds an optional UUID `Idempotency-Key` to Apple link/unlink,

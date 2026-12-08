@@ -145,6 +145,20 @@ describe('RecoveryAdmissionService', () => {
     await expect(service.isOpen()).resolves.toBe(false);
   });
 
+  it('does not apply synthetic query admission to the global recovery gate', async () => {
+    const { service } = await configuredService({ restoreDetected: false });
+
+    await expect(service.isRouteAdmitted('POST /auth/login')).resolves.toBe(
+      true,
+    );
+    await expect(service.isRouteAdmitted('GET /auth/session')).resolves.toBe(
+      false,
+    );
+    await expect(
+      service.isRouteAdmitted('POST /mvp/audited-changes/receipt'),
+    ).resolves.toBe(false);
+  });
+
   it('stays closed when the signed head is not a complete coverage seal', async () => {
     await evidenceStore.append({
       ...evidence('evt-invalid-seal', '0/20'),

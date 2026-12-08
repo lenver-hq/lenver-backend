@@ -13,6 +13,11 @@ import {
 const names = [
   'LENVER_SYNTHETIC_STAGING',
   'LENVER_SYNTHETIC_STAGING_DATABASE_TARGET',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET',
+  'LENVER_SYNTHETIC_STAGING_DATABASE_ID',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST',
+  'LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID',
   'LENVER_SYNTHETIC_STAGING_EMAILS',
   'LENVER_DEVICE_DEVELOPMENT',
   'DATABASE_URL',
@@ -98,6 +103,37 @@ describe('synthetic staging policy', () => {
     ).toThrow('has an invalid or incomplete PostgreSQL destination');
   });
 
+  it('rejects the production database or Render service before opening the app', () => {
+    enableLane();
+    setRuntimeUrls();
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET =
+      process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET;
+    expect(() => assertSyntheticStagingConfiguration()).toThrow(
+      'Synthetic staging database must be separate from production',
+    );
+
+    enableLane();
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET =
+      'postgresql://production.example.test:5432/lenver?sslmode=verify-full';
+    const originalNodeEnv = process.env.NODE_ENV;
+    process.env.NODE_ENV = 'production';
+    process.env.RENDER_SERVICE_ID = 'srv-production';
+    process.env.RENDER_EXTERNAL_HOSTNAME = 'fintech-api-staging.onrender.com';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID = 'srv-production';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST =
+      'fintech-api-87yw.onrender.com';
+    try {
+      expect(() => assertSyntheticStagingConfiguration()).toThrow(
+        'Synthetic staging service must be separate from production',
+      );
+    } finally {
+      if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = originalNodeEnv;
+      delete process.env.RENDER_SERVICE_ID;
+      delete process.env.RENDER_EXTERNAL_HOSTNAME;
+    }
+  });
+
   it('enforces the destination in the actual database pool constructors', async () => {
     enableLane();
     setRuntimeUrls();
@@ -148,6 +184,14 @@ function enableLane(): void {
     'postgresql://staging.example.test:5432/lenver?sslmode=verify-full';
   process.env.LENVER_SYNTHETIC_STAGING_EMAILS =
     'test.one@example.test,test.two@example.test';
+  process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET =
+    'postgresql://production.example.test:5432/lenver?sslmode=verify-full';
+  process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID = 'staging-project/branch/database';
+  process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID =
+    'production-project/branch/database';
+  process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST =
+    'fintech-api-87yw.onrender.com';
+  process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID = 'srv-production';
 }
 
 function setRuntimeUrls(): void {

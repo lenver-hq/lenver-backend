@@ -87,3 +87,47 @@ export const INTEGRATED_RECOVERY_WRITERS: readonly string[] = [
   'deletions.status-expiry',
   'deletions.worker',
 ];
+
+// The disposable lane excludes Apple and account deletion; both remain disabled there.
+export const SYNTHETIC_STAGING_WRITERS = [
+  ...INTEGRATED_RECOVERY_WRITERS.filter(
+    (writer) =>
+      !writer.startsWith('POST /auth/apple') &&
+      !writer.startsWith('POST /v1/deletions') &&
+      !writer.startsWith('deletions.'),
+  ),
+  // Contextual receipt recovery records J/K evidence and stays synthetic-only.
+  'POST /mvp/audited-changes/receipt',
+].sort();
+
+export const SYNTHETIC_STAGING_WRITER_DIGEST = digestDocument(
+  SYNTHETIC_STAGING_WRITERS,
+);
+
+// Audited-change receipt recovery writes J/K evidence, so it is not a query.
+export const SYNTHETIC_STAGING_QUERY_ROUTES = [
+  'GET /auth/password/change/:operationId',
+  'GET /auth/session',
+  'GET /mvp/account',
+  'GET /mvp/account/:accountId',
+  'GET /mvp/account/:accountId/base-versions',
+  'GET /mvp/account/:accountId/checks',
+  'GET /mvp/account/:accountId/checks/:checkId',
+  'GET /mvp/account/:accountId/checks/:checkId/attributions',
+  'GET /mvp/account/:accountId/history',
+  'GET /mvp/account/:accountId/history/:movementId/versions',
+  'GET /mvp/intents/pending',
+  'POST /mvp/account-previews',
+  'POST /mvp/account/receipt',
+  'POST /mvp/audit-previews',
+  'POST /mvp/check-previews',
+  'POST /mvp/checks/receipt',
+  'POST /mvp/recoveries/receipt',
+  'POST /mvp/recovery-previews',
+  'POST /mvp/transactions/receipt',
+  'POST /transactions/receipt',
+].sort();
+
+export const SYNTHETIC_STAGING_QUERY_DIGEST = digestDocument(
+  SYNTHETIC_STAGING_QUERY_ROUTES,
+);

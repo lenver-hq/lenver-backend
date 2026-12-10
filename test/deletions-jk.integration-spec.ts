@@ -166,6 +166,9 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     const envNames = [
       'LENVER_SYNTHETIC_STAGING',
       'LENVER_SYNTHETIC_STAGING_DATABASE_TARGET',
+      'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET',
+      'LENVER_SYNTHETIC_STAGING_DATABASE_ID',
+      'LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID',
       'LENVER_SYNTHETIC_STAGING_EMAILS',
       'DELETION_WORKER_DATABASE_URL',
     ] as const;
@@ -173,9 +176,30 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     const target = new URL(databaseUrl!);
     target.username = '';
     target.password = '';
+    target.searchParams.set('sslmode', 'verify-full');
     process.env.LENVER_SYNTHETIC_STAGING = '1';
     process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET = target.href;
+    const productionTarget = new URL(target);
+    productionTarget.pathname = '/lenver_no_production_connection_test';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET =
+      productionTarget.href;
+    process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID = 'synthetic-fixture';
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID =
+      'unused-fixture';
     process.env.LENVER_SYNTHETIC_STAGING_EMAILS = 'allowed@example.test';
+    const runtimeUrls = [
+      'DATABASE_URL',
+      'IDENTITY_DATABASE_URL',
+      'PROOF_ISSUER_DATABASE_URL',
+    ] as const;
+    const originalRuntimeUrls = runtimeUrls.map(
+      (name) => [name, process.env[name]!] as const,
+    );
+    for (const [name, value] of originalRuntimeUrls) {
+      const url = new URL(value);
+      url.searchParams.set('sslmode', 'verify-full');
+      process.env[name] = url.href;
+    }
     delete process.env.DELETION_WORKER_DATABASE_URL;
 
     let syntheticApp: INestApplication<App> | undefined;
@@ -207,6 +231,8 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       ).rejects.toThrow('Database connection is not configured');
     } finally {
       await syntheticApp?.close();
+      for (const [name, value] of originalRuntimeUrls)
+        process.env[name] = value;
       for (const [name, value] of original) {
         if (value === undefined) delete process.env[name];
         else process.env[name] = value;

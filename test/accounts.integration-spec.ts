@@ -138,7 +138,7 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
         validationError: { target: false, value: false },
       }),
     );
-    await app.init();
+    await app.listen(0, '127.0.0.1');
 
     const first = await request(app.getHttpServer())
       .post('/auth/register')

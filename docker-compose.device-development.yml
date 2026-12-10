@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16
+    restart: "no"
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Run scripts/device-development.sh prepare first}
+      POSTGRES_USER: ${POSTGRES_USER:?Run scripts/device-development.sh prepare first}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run scripts/device-development.sh prepare first}
+    ports:
+      - "127.0.0.1:${LENVER_DEVICE_DEVELOPMENT_DB_PORT:-55433}:5432"
+    volumes:
+      - device_development_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  device_development_data:

@@ -701,10 +701,12 @@ describeWithDatabase(
           'POST /mvp/transactions',
           'POST /mvp/transactions/reserve',
         ]);
+        const isWriterCovered = jest.fn((writer: string) =>
+          Promise.resolve(admittedWriters.has(writer)),
+        );
         const admission = {
-          isWriterCovered: jest.fn((writer: string) =>
-            Promise.resolve(admittedWriters.has(writer)),
-          ),
+          isWriterCovered,
+          isRouteAdmitted: (route: string) => isWriterCovered(route),
         };
         const httpModule = await Test.createTestingModule({
           controllers: [MvpTransactionsController, TransactionsController],
@@ -979,10 +981,12 @@ describeWithDatabase(
         'POST /mvp/checks',
         'POST /mvp/checks/reserve',
       ]);
+      const isWriterCovered = jest.fn((writer: string) =>
+        Promise.resolve(admittedWriters.has(writer)),
+      );
       const admission = {
-        isWriterCovered: jest.fn((writer: string) =>
-          Promise.resolve(admittedWriters.has(writer)),
-        ),
+        isWriterCovered,
+        isRouteAdmitted: (route: string) => isWriterCovered(route),
       };
       let httpApp: INestApplication<App> | undefined;
 
@@ -1316,10 +1320,12 @@ describeWithDatabase(
         'POST /mvp/account',
         'POST /mvp/account/reserve',
       ]);
+      const isWriterCovered = jest.fn((writer: string) =>
+        Promise.resolve(admittedWriters.has(writer)),
+      );
       const admission = {
-        isWriterCovered: jest.fn((writer: string) =>
-          Promise.resolve(admittedWriters.has(writer)),
-        ),
+        isWriterCovered,
+        isRouteAdmitted: (route: string) => isWriterCovered(route),
       };
       let httpApp: INestApplication<App> | undefined;
 

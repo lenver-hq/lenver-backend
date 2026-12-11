@@ -9,3 +9,4 @@ build
 coverage
 logs
 *.log
+.device-development/

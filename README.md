@@ -59,6 +59,10 @@ The API provides:
 
 The published source includes the I1–I5 MVP account endpoints for a BRL opening balance, revisioned history, dated balance checks, retroactive expense recovery, and audited corrections. V6-A adds coordinated account deletion for synthetic local use; deletion routes and the simulated provider step remain disabled in production until the V6-B restore reconciliation and earlier promotion gates pass. See the [OpenAPI contract](./openapi.yaml) for the endpoints in your checkout. Deployment, legacy-data adoption, and operation against a live database require separate verification.
 
+### Source checkpoint · 10 December 2026
+
+[Backend PR #13](https://github.com/lenver-hq/lenver-backend/pull/13) and [iOS PR #15](https://github.com/lenver-hq/lenver-ios/pull/15) are merged into `main`. The squash commits preserve the reviewed source trees. This is source consolidation only. V6-B remains at 38/39 writer categories; independent J/K custody, active-lane writer/job disposition and both current D09 restore drills remain open. See the [engineering verification record](https://github.com/lenver-hq/lenver-docs/blob/main/architecture/eng01/delivery-and-verification.md) for scoped test outcomes and limitations. Integrated acceptance, legacy adoption and deployment retain separate gates.
+
 ### Disposable synthetic lane admission
 
 When `LENVER_SYNTHETIC_STAGING=1`, protected routes use a separate, signed

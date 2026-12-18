@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createDecipheriv, createHash, randomBytes } from 'crypto';
 import { readFileSync } from 'fs';
 import { Pool, PoolClient, QueryResult, QueryResultRow } from 'pg';
@@ -86,7 +86,7 @@ describeWithDatabase('Sign in with Apple (PostgreSQL integration)', () => {
     const financialWriterKey = randomBytes(32);
     await pool.query('INSERT INTO public.financial_writer_evidence_key (key_bytes) VALUES ($1)', [financialWriterKey]);
     recovery = createRecoveryWriterFixture(undefined, financialWriterKey);
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const module = await createHistoricalTestingModule({ imports: [AppModule] })
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(recovery.evidence)
       .overrideProvider(AppleTokenService)

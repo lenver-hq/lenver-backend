@@ -1,7 +1,8 @@
 import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test, TestingModule } from '@nestjs/testing';
+import { TestingModule } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from './../src/app.module';
@@ -9,6 +10,10 @@ import {
   DatabaseService,
   IdentityDatabaseService,
 } from './../src/common/database/database.service';
+import {
+  recoveryEpochContext,
+  type RecoveryEpoch,
+} from './../src/common/database/recovery-epoch-context';
 import { AuthGuard } from './../src/modules/auth/auth.guard';
 import { RecoveryAdmissionService } from './../src/modules/recovery/recovery-admission';
 
@@ -31,6 +36,13 @@ describe('Application contract (e2e)', () => {
   };
   const idempotencyKey = '00000000-0000-4000-8000-000000000004';
   const idempotencyResults = new Map<string, StoredIdempotencyResult>();
+  const recoveryAdmission = {
+    isOpen: jest.fn().mockResolvedValue(true),
+    isSyntheticLaneRequested: jest.fn().mockReturnValue(false),
+    withSyntheticEpoch: jest.fn(
+      (_route: string, work: () => Promise<unknown>) => work(),
+    ),
+  };
   const query = jest.fn(
     (text: string, parameters?: unknown[]): Promise<{ rows: unknown[] }> => {
       const sql = text.replace(/\s+/g, ' ').trim();
@@ -101,7 +113,7 @@ describe('Application contract (e2e)', () => {
     process.env.JWT_ACCESS_SECRET = '01234567890123456789012345678901';
     process.env.JWT_ISSUER = 'fintech-api-test';
     process.env.JWT_AUDIENCE = 'fintech-clients-test';
-    const moduleFixture: TestingModule = await Test.createTestingModule({
+    const moduleFixture: TestingModule = await createHistoricalTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(RecoveryWriterEvidenceService)
@@ -111,7 +123,7 @@ describe('Application contract (e2e)', () => {
       .overrideProvider(IdentityDatabaseService)
       .useValue({ getClient, query, queryWithTimeout })
       .overrideProvider(RecoveryAdmissionService)
-      .useValue({ isOpen: jest.fn().mockResolvedValue(true) })
+      .useValue(recoveryAdmission)
       .overrideGuard(AuthGuard)
       .useValue({
         canActivate: (context: {
@@ -122,6 +134,7 @@ describe('Application contract (e2e)', () => {
             authMethod: 'password',
             familyId: userId,
             expiresAt: Date.now() + 900_000,
+            authorityEpoch: recoveryEpochContext.getStore()?.epoch,
           };
           return true;
         },
@@ -330,6 +343,29 @@ describe('Application contract (e2e)', () => {
       true,
     );
     expect(getClient).not.toHaveBeenCalled();
+  });
+
+  it('runs a protected synthetic lane route inside its authorized epoch', async () => {
+    const epoch: RecoveryEpoch = {
+      epoch: '17',
+      sourceGeneration: '987654321:1',
+      schemaMarker: 'synthetic-schema',
+      replayDigest: 'a'.repeat(64),
+      evidenceDigest: 'b'.repeat(64),
+    };
+    recoveryAdmission.isSyntheticLaneRequested.mockReturnValue(true);
+    recoveryAdmission.withSyntheticEpoch.mockImplementation(
+      (route: string, work: () => Promise<unknown>) => {
+        expect(route).toBe('GET /accounts');
+        return recoveryEpochContext.run(epoch, work);
+      },
+    );
+
+    await request(app.getHttpServer()).get('/accounts').expect(200, []);
+    expect(recoveryAdmission.withSyntheticEpoch).toHaveBeenCalledWith(
+      'GET /accounts',
+      expect.any(Function),
+    );
   });
 
   afterAll(async () => {

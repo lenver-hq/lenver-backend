@@ -5,6 +5,7 @@ export interface AuthPrincipal {
   authMethod?: AuthMethod;
   familyId?: string;
   expiresAt?: number;
+  authorityEpoch?: string;
 }
 
 export interface AuthResponse {

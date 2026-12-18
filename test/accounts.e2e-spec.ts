@@ -1,7 +1,7 @@
 import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
 import { createHmac } from 'crypto';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
@@ -56,7 +56,7 @@ describe('Accounts API (e2e)', () => {
       new RecoveryWriterEvidenceService(),
       recoveryWriterEvidenceStub(),
     );
-    const module = await Test.createTestingModule({
+    const module = await createHistoricalTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(RecoveryWriterEvidenceService)

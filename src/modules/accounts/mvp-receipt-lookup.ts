@@ -1,3 +1,4 @@
+import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
 import {
   ConflictException,
   HttpException,
@@ -20,7 +21,10 @@ export async function lookupMvpReceipt<Receipt>(
   const client = await db.getClient();
   let discard = false;
   try {
-    await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+    await beginAuthorizedTransaction(
+      client,
+      'BEGIN ISOLATION LEVEL READ COMMITTED',
+    );
     await client.query("SET LOCAL lock_timeout = '3s'");
     await lockHolder(client, holder);
     await sessionAuthority(client, principal, true);

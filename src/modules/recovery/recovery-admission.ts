@@ -1,8 +1,11 @@
+import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
+import type { RecoveryEpoch } from '../../common/database/recovery-epoch-context';
+import { isRecoveryEpoch, type RecoveryEpochService } from './recovery-epoch';
 import { Injectable } from '@nestjs/common';
 import { readFile } from 'node:fs/promises';
 import { createPublicKey, type KeyObject } from 'node:crypto';
 import {
-  LocalRecoveryEvidenceStore,
+  type RecoveryEvidenceReader,
   comparePostgresLsn,
   digestDocument,
   keyIdFor,
@@ -25,25 +28,26 @@ import {
   syntheticStagingRequested,
 } from '../../common/synthetic-staging';
 import {
-  REQUIRED_RECOVERY_INVENTORY_CLASSES,
+  reconcileRecoveryInventories,
+  reconcileRecoveryEventLinks,
   type SignedRecoveryReconciliationManifest,
 } from './recovery-reconciliation';
+import {
+  verifyRecoveryReplayPlan,
+  type RecoveryReplayPlan,
+} from './recovery-epoch-replay';
+
+import {
+  inventoryCutOf,
+  matchesDestinationCheckpoint,
+  verifyObservationCheckpoint,
+  type SignedRestoreObservation,
+} from './recovery-observation';
+export type { SignedRestoreObservation } from './recovery-observation';
 
 const MAX_DOCUMENT_AGE_MILLISECONDS = 120_000;
 const MAX_FUTURE_SKEW_MILLISECONDS = 30_000;
 const MAX_SYNTHETIC_ADMISSION_VALIDITY_MILLISECONDS = 24 * 60 * 60 * 1000;
-
-export type SignedRestoreObservation = SignedDocument & {
-  documentVersion: 1;
-  environmentId: string;
-  restoreId: string;
-  restoreDetected: boolean;
-  sourceGeneration: string;
-  schemaMarker: string;
-  sourcePosition: string;
-  observedAt: string;
-  keyId: string;
-};
 
 export type SignedAdmissionAuthorization = SignedDocument & {
   documentVersion: 1;
@@ -58,7 +62,7 @@ export type SignedAdmissionAuthorization = SignedDocument & {
 };
 
 export type RecoveryAdmissionOptions = {
-  store: LocalRecoveryEvidenceStore;
+  store: RecoveryEvidenceReader;
   environmentId: string;
   currentObservation: () => Promise<SignedRestoreObservation | undefined>;
   currentProvenance: () => Promise<PostgresRecoveryProvenance>;
@@ -68,7 +72,23 @@ export type RecoveryAdmissionOptions = {
   operatorPublicKey: string | KeyObject;
   integratedWriters: readonly string[];
   now?: () => number;
+  epochs?: RecoveryEpochService;
 };
+
+export function recoveryAdmissionRouteKey(request: {
+  method: string;
+  baseUrl?: string;
+  path?: string;
+  route?: { path?: unknown };
+}): string {
+  const routePath =
+    typeof request.route?.path === 'string' ? request.route.path : request.path;
+  const path = `/${[request.baseUrl, routePath]
+    .filter(Boolean)
+    .join('/')}`.replace(/\/{2,}/g, '/');
+  const canonicalPath = path.replace(/^\/v1(?=\/auth\/)/, '');
+  return `${request.method.toUpperCase()} ${canonicalPath}`;
+}
 
 type SyntheticLaneAdmissionOptions = {
   authorizationPath: string;
@@ -108,6 +128,9 @@ export type SignedDisposableSyntheticAdmission = SignedDocument & {
   productionDatabaseTargetDigest: string;
   sourceGeneration: string;
   schemaMarker: string;
+  recoveryEpoch: string;
+  recoveryReplayDigest: string;
+  recoveryEvidenceDigest: string;
   syntheticIdentityDigest: string;
   requiredWritersDigest: string;
   syntheticWritersDigest: string;
@@ -150,6 +173,10 @@ export class RecoveryAdmissionService {
     private readonly options?: RecoveryAdmissionOptions,
     private readonly syntheticLane?: SyntheticLaneAdmissionOptions,
     private readonly syntheticLaneRequested = false,
+    private readonly recoveredRuntime?: {
+      epochs: RecoveryEpochService;
+      integratedWriters: readonly string[];
+    },
   ) {
     if (options) {
       this.observationPublicKey =
@@ -171,10 +198,38 @@ export class RecoveryAdmissionService {
 
   async isOpen(): Promise<boolean> {
     if (this.syntheticLaneRequested) return this.isSyntheticLaneOpen();
+    try {
+      const epochs = this.recoveredRuntime?.epochs ?? this.options?.epochs;
+      return await (epochs
+        ? epochs.withCurrent(() => this.verifyAdmission())
+        : this.verifyAdmission());
+    } catch {
+      return false;
+    }
+  }
+
+  private async verifyAdmission(): Promise<boolean> {
+    const epoch = recoveryEpochContext.getStore();
+    if (epoch?.reopenReadbackDigest) {
+      return REQUIRED_RECOVERY_WRITERS.every(
+        (writer) =>
+          // This disposition is covered by the signed recovery review.
+          writer === 'authorized direct SQL/job writers' ||
+          this.recoveredRuntime?.integratedWriters.includes(writer),
+      );
+    }
     if (!this.options || !this.observationPublicKey || !this.operatorPublicKey)
       return false;
     try {
-      const head = await this.options.store.verify();
+      const latest = epoch?.fenceRevision
+        ? undefined
+        : await this.options.store.verify();
+      const records = await this.options.store.readVerifiedRecords();
+      const head =
+        latest ??
+        records.find((record) => record.digest === epoch?.evidenceDigest);
+      if (!head) return false;
+      const sealedPrefix = records.slice(0, head.sequence);
       const observation = await this.options.currentObservation();
       if (!observation) return false;
       if (observation.restoreDetected) this.restoreDetected = true;
@@ -183,12 +238,14 @@ export class RecoveryAdmissionService {
       if (
         head.eventType !== 'COVERAGE_SEAL' ||
         head.writerCoverageDigest !== REQUIRED_RECOVERY_WRITER_DIGEST ||
-        observation.documentVersion !== 1 ||
+        observation.documentVersion !== 2 ||
         observation.environmentId !== this.options.environmentId ||
         observation.keyId !== keyIdFor(this.observationPublicKey) ||
         typeof observation.restoreDetected !== 'boolean' ||
         typeof observation.restoreId !== 'string' ||
         observation.restoreId.length === 0 ||
+        (epoch?.restoreId !== undefined &&
+          epoch.restoreId !== observation.restoreId) ||
         !verifyDocument(observation, this.observationPublicKey) ||
         !isFresh(observation.observedAt, this.options.now?.() ?? Date.now()) ||
         observation.sourceGeneration !== head.sourceGeneration ||
@@ -209,15 +266,17 @@ export class RecoveryAdmissionService {
         parseSignedDocument<SignedRecoveryReconciliationManifest>(
           await readFile(this.options.reconciliationPath, 'utf8'),
         );
-      const records = await this.options.store.readVerifiedRecords();
       if (
+        (epoch?.reconciliationDigest !== undefined &&
+          epoch.reconciliationDigest !== digestDocument(reconciliation)) ||
         !isCompleteReconciliation(
           reconciliation,
-          records,
+          epoch?.fenceRevision ? sealedPrefix : records,
           head,
           observation,
           this.options.environmentId,
           this.operatorPublicKey,
+          this.observationPublicKey,
           this.options.now?.() ?? Date.now(),
         )
       )
@@ -256,19 +315,36 @@ export class RecoveryAdmissionService {
 
   async isWriterCovered(writer: string): Promise<boolean> {
     if (this.syntheticLaneRequested)
-      return (
-        SYNTHETIC_STAGING_WRITERS.includes(writer) &&
-        this.isOpen()
-      );
+      return SYNTHETIC_STAGING_WRITERS.includes(writer) && this.isOpen();
     return (
       REQUIRED_RECOVERY_WRITERS.includes(writer) &&
-      this.options?.integratedWriters.includes(writer) === true &&
+      (
+        this.recoveredRuntime?.integratedWriters ??
+        this.options?.integratedWriters
+      )?.includes(writer) === true &&
       this.isOpen()
     );
   }
 
   async isRouteAdmitted(route: string): Promise<boolean> {
-    if (!this.syntheticLaneRequested) return this.isWriterCovered(route);
+    if (!this.syntheticLaneRequested) {
+      if (
+        this.recoveredRuntime &&
+        (route === 'GET /accounts' ||
+          SYNTHETIC_STAGING_QUERY_ROUTES.includes(route))
+      ) {
+        try {
+          return await this.recoveredRuntime.epochs.withCurrent(
+            async () =>
+              Boolean(recoveryEpochContext.getStore()?.reopenReadbackDigest) &&
+              this.verifyAdmission(),
+          );
+        } catch {
+          return false;
+        }
+      }
+      return this.isWriterCovered(route);
+    }
     return (
       (SYNTHETIC_STAGING_QUERY_ROUTES.includes(route) ||
         SYNTHETIC_STAGING_WRITERS.includes(route)) &&
@@ -276,14 +352,57 @@ export class RecoveryAdmissionService {
     );
   }
 
+  isSyntheticLaneRequested(): boolean {
+    return this.syntheticLaneRequested;
+  }
+
+  async withSyntheticEpoch<T>(
+    route: string,
+    work: () => Promise<T>,
+  ): Promise<T> {
+    const lane = this.syntheticLane;
+    const key = this.syntheticAdmissionPublicKey;
+    if (
+      !this.syntheticLaneRequested ||
+      !lane ||
+      !key ||
+      (!SYNTHETIC_STAGING_WRITERS.includes(route) &&
+        !SYNTHETIC_STAGING_QUERY_ROUTES.includes(route))
+    )
+      throw new Error('Synthetic recovery authority is unavailable');
+    const authorization = await this.readSyntheticAuthorization(lane, key);
+    if (!authorization)
+      throw new Error('Synthetic recovery authorization is unavailable');
+    const epoch: RecoveryEpoch = {
+      epoch: authorization.recoveryEpoch,
+      sourceGeneration: authorization.sourceGeneration,
+      schemaMarker: authorization.schemaMarker,
+      replayDigest: authorization.recoveryReplayDigest,
+      evidenceDigest: authorization.recoveryEvidenceDigest,
+      reconciliationDigest: digestDocument(authorization),
+      restoreId: `synthetic:${authorization.databaseId}`,
+      recoveryBindingDigest: digestDocument(authorization),
+      fenceActive: () => Date.now() < Date.parse(authorization.expiresAt),
+    };
+    return recoveryEpochContext.run(Object.freeze(epoch), work);
+  }
+
   private async isSyntheticLaneOpen(): Promise<boolean> {
     const lane = this.syntheticLane;
     const publicKey = this.syntheticAdmissionPublicKey;
     if (!lane || !publicKey || !lane.stagingEnabled || !lane.productionRuntime)
       return false;
+    return Boolean(await this.readSyntheticAuthorization(lane, publicKey));
+  }
+
+  private async readSyntheticAuthorization(
+    lane: SyntheticLaneAdmissionOptions,
+    publicKey: KeyObject,
+  ): Promise<SignedDisposableSyntheticAdmission | undefined> {
+    if (!lane.stagingEnabled || !lane.productionRuntime) return undefined;
     try {
       const raw = await readFile(lane.authorizationPath, 'utf8');
-      if (Buffer.byteLength(raw, 'utf8') > 32 * 1024) return false;
+      if (Buffer.byteLength(raw, 'utf8') > 32 * 1024) return undefined;
       const authorization =
         parseSignedDocument<SignedDisposableSyntheticAdmission>(raw);
       if (
@@ -293,23 +412,25 @@ export class RecoveryAdmissionService {
           publicKey,
           lane.now?.() ?? Date.now(),
         )
-      ) {
-        return false;
-      }
+      )
+        return undefined;
       const provenance = await lane.currentProvenance();
-      return (
-        Date.parse(authorization.expiresAt) > (lane.now?.() ?? Date.now()) &&
+      return Date.parse(authorization.expiresAt) >
+        (lane.now?.() ?? Date.now()) &&
         authorization.sourceGeneration === provenance.sourceGeneration &&
         authorization.schemaMarker === provenance.schemaMarker
-      );
+        ? authorization
+        : undefined;
     } catch {
-      return false;
+      return undefined;
     }
   }
 }
 
 export async function createDefaultRecoveryAdmission(
   provenance: () => Promise<PostgresRecoveryProvenance>,
+  store: RecoveryEvidenceReader | null,
+  epochs: RecoveryEpochService,
 ): Promise<RecoveryAdmissionService> {
   if (syntheticStagingRequested()) {
     const authorizationPath =
@@ -383,73 +504,65 @@ export async function createDefaultRecoveryAdmission(
     }
   }
 
+  const recoveredRuntime = {
+    epochs,
+    integratedWriters: INTEGRATED_RECOVERY_WRITERS,
+  };
+  const recoveredOnly = () =>
+    new RecoveryAdmissionService(undefined, undefined, false, recoveredRuntime);
   const environmentId = process.env.LENVER_RECOVERY_ENVIRONMENT_ID;
-  const evidencePath = process.env.LENVER_RECOVERY_EVIDENCE_PATH;
-  const trustedHeadPath = process.env.LENVER_RECOVERY_HEAD_PATH;
-  const pinnedHeadPath = process.env.LENVER_RECOVERY_PIN_PATH;
   const observationPath = process.env.LENVER_RECOVERY_OBSERVATION_PATH;
   const reconciliationPath = process.env.LENVER_RECOVERY_RECONCILIATION_PATH;
   const authorizationPath = process.env.LENVER_RECOVERY_AUTHORIZATION_PATH;
-  const evidencePublicKeyPath =
-    process.env.LENVER_RECOVERY_EVIDENCE_PUBLIC_KEY_PATH;
-  const pinnedHeadPublicKeyPath =
-    process.env.LENVER_RECOVERY_PIN_PUBLIC_KEY_PATH;
   const observationPublicKeyPath =
     process.env.LENVER_RECOVERY_OBSERVATION_PUBLIC_KEY_PATH;
   const operatorPublicKeyPath =
     process.env.LENVER_RECOVERY_OPERATOR_PUBLIC_KEY_PATH;
   if (
     !environmentId ||
-    !evidencePath ||
-    !trustedHeadPath ||
-    !pinnedHeadPath ||
+    !store ||
     !observationPath ||
     !reconciliationPath ||
     !authorizationPath ||
-    !evidencePublicKeyPath ||
-    !pinnedHeadPublicKeyPath ||
     !observationPublicKeyPath ||
     !operatorPublicKeyPath
   ) {
-    return new RecoveryAdmissionService();
+    return recoveredOnly();
   }
 
   try {
-    const [
-      publicKey,
-      pinnedHeadPublicKey,
-      observationPublicKey,
-      operatorPublicKey,
-    ] = await Promise.all([
-      readFile(evidencePublicKeyPath, 'utf8'),
-      readFile(pinnedHeadPublicKeyPath, 'utf8'),
+    const [observationPublicKey, operatorPublicKey] = await Promise.all([
       readFile(observationPublicKeyPath, 'utf8'),
       readFile(operatorPublicKeyPath, 'utf8'),
     ]);
-    const store = new LocalRecoveryEvidenceStore({
-      evidencePath,
-      trustedHeadPath,
-      pinnedHeadPath,
-      environmentId,
-      publicKey,
-      pinnedHeadPublicKey,
-    });
-    return new RecoveryAdmissionService({
-      store,
-      environmentId,
-      currentObservation: async () =>
-        parseSignedDocument<SignedRestoreObservation>(
-          await readFile(observationPath, 'utf8'),
-        ),
-      currentProvenance: provenance,
-      observationPublicKey,
-      reconciliationPath,
-      authorizationPath,
-      operatorPublicKey,
-      integratedWriters: INTEGRATED_RECOVERY_WRITERS,
-    });
+    if (
+      ![observationPublicKey, operatorPublicKey].every((pem) =>
+        pem.trim().startsWith('-----BEGIN PUBLIC KEY-----'),
+      )
+    )
+      return recoveredOnly();
+    return new RecoveryAdmissionService(
+      {
+        store,
+        environmentId,
+        currentObservation: async () =>
+          parseSignedDocument<SignedRestoreObservation>(
+            await readFile(observationPath, 'utf8'),
+          ),
+        currentProvenance: provenance,
+        observationPublicKey,
+        reconciliationPath,
+        authorizationPath,
+        operatorPublicKey,
+        integratedWriters: INTEGRATED_RECOVERY_WRITERS,
+        epochs,
+      },
+      undefined,
+      false,
+      recoveredRuntime,
+    );
   } catch {
-    return new RecoveryAdmissionService();
+    return recoveredOnly();
   }
 }
 
@@ -514,6 +627,9 @@ function isValidSyntheticLaneAuthorization(
         productionDatabaseTargetDigest &&
       databaseTargetDigest !== productionDatabaseTargetDigest &&
       authorization.syntheticIdentityDigest === syntheticIdentityDigest &&
+    isRecoveryEpoch(authorization.recoveryEpoch) &&
+    isSha256(authorization.recoveryReplayDigest) &&
+    isSha256(authorization.recoveryEvidenceDigest) &&
       authorization.requiredWritersDigest === REQUIRED_RECOVERY_WRITER_DIGEST &&
       authorization.syntheticWritersDigest === SYNTHETIC_STAGING_WRITER_DIGEST &&
       authorization.syntheticQueriesDigest === SYNTHETIC_STAGING_QUERY_DIGEST &&
@@ -612,17 +728,18 @@ function isSha256(value: unknown): value is string {
   return typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
 }
 
-function isCompleteReconciliation(
+export function isCompleteReconciliation(
   manifest: SignedRecoveryReconciliationManifest,
   records: SignedEvidenceRecord[],
-  head: Awaited<ReturnType<LocalRecoveryEvidenceStore['verify']>>,
+  head: Awaited<ReturnType<RecoveryEvidenceReader['verify']>>,
   observation: SignedRestoreObservation,
   environmentId: string,
   operatorKey: KeyObject,
+  inventoryKey: KeyObject,
   now: number,
 ): boolean {
   if (
-    manifest.documentVersion !== 1 ||
+    manifest.documentVersion !== 2 ||
     manifest.decision !== 'RECONCILED' ||
     manifest.environmentId !== environmentId ||
     manifest.restoreId !== observation.restoreId ||
@@ -635,15 +752,127 @@ function isCompleteReconciliation(
     manifest.keyId !== keyIdFor(operatorKey) ||
     !verifyDocument(manifest, operatorKey) ||
     !isFresh(manifest.reconciledAt, now) ||
-    !/^[a-f0-9]{64}$/i.test(manifest.inventoryDigest) ||
-    JSON.stringify([...manifest.inventoryClasses].sort()) !==
-      JSON.stringify(REQUIRED_RECOVERY_INVENTORY_CLASSES)
+    records.at(-1)?.digest !== head.digest ||
+    !verifyObservationCheckpoint(observation.checkpoint, records) ||
+    observation.checkpoint.environmentId !== environmentId ||
+    observation.checkpoint.restoreId !== observation.restoreId ||
+    observation.checkpoint.restoreDetected !== observation.restoreDetected ||
+    observation.checkpoint.schemaChecksum !== observation.schemaChecksum ||
+    !matchesDestinationCheckpoint(observation, observation.checkpoint) ||
+    observation.referenceInventoryDigest !==
+      digestDocument(manifest.referenceInventory) ||
+    observation.destinationInventoryDigest !==
+      digestDocument(manifest.destinationInventory)
   )
     return false;
 
-  const expected = records.filter(
-    (record) => record.eventType !== 'COVERAGE_SEAL',
+  const inventory = reconcileRecoveryInventories({
+    reference: manifest.referenceInventory,
+    destination: manifest.destinationInventory,
+    publicKey: inventoryKey,
+    expectedCut: inventoryCutOf(
+      observation.checkpoint,
+      observation.referenceKeyId,
+    ),
+    expectedDestination: {
+      sourceGeneration: observation.sourceGeneration,
+      schemaMarker: observation.schemaMarker,
+      sourcePosition: observation.sourcePosition,
+    },
+  });
+  const expected = reconcileRecoveryEventLinks(
+    manifest.referenceInventory,
+    manifest.destinationInventory,
+    records,
   );
+  if (inventory.environmentBlocked || expected.some((item) => item.blocked))
+    return false;
+  const outcomes = new Map(expected.map((item) => [item.eventId, item]));
+  const deletedHolders = new Set(
+    records
+      .filter((record) => record.eventType === 'DELETION_DATA_PURGED')
+      .flatMap((record) =>
+        record.holderRef && outcomes.get(record.eventId)?.blocked === false
+          ? [record.holderRef]
+          : [],
+      ),
+  );
+  const expiredHolders = new Set(
+    records
+      .filter((record) => record.eventType === 'DELETION_STATUS_EXPIRED')
+      .flatMap((record) =>
+        record.holderRef &&
+        outcomes.get(record.eventId)?.state === 'LEGITIMATELY_REMOVED'
+          ? [record.holderRef]
+          : [],
+      ),
+  );
+  const confirmedProviderHolders = new Set(
+    records
+      .filter((record) => record.eventType === 'PROVIDER_REVOCATION_CONFIRMED')
+      .flatMap((record) =>
+        record.holderRef && outcomes.get(record.eventId)?.blocked === false
+          ? [record.holderRef]
+          : [],
+      ),
+  );
+  const financialDatasets = new Set([
+    'accounts',
+    'categories',
+    'mvp_accounts',
+    'transactions',
+    'mvp_balance_checks',
+    'mvp_expense_recoveries',
+    'mvp_movement_versions',
+    'mvp_check_replacements',
+    'mvp_base_versions',
+    'mvp_attribution_versions',
+    'mvp_check_resolution_events',
+    'mvp_check_resolution_state',
+    'idempotency_keys',
+    'mvp_protected_receipt_anchors',
+    'account_creation_receipts',
+  ]);
+  const inventoryResolved = inventory.findings.every((finding) => {
+    if (
+      finding.dataset === 'refresh_sessions' &&
+      (finding.state === 'CONFIRMED_LOST' || finding.state === 'DIVERGENT')
+    )
+      return true;
+    if (
+      finding.dataset &&
+      financialDatasets.has(finding.dataset) &&
+      finding.state === 'CONFIRMED_LOST' &&
+      finding.holderRef &&
+      deletedHolders.has(finding.holderRef)
+    )
+      return true;
+    if (
+      ['users', 'auth_identities'].includes(finding.dataset ?? '') &&
+      finding.state === 'CONFIRMED_LOST' &&
+      finding.holderRef &&
+      deletedHolders.has(finding.holderRef)
+    )
+      return true;
+    if (
+      finding.dataset === 'account_deletion_requests' &&
+      finding.state === 'CONFIRMED_LOST' &&
+      finding.holderRef &&
+      expiredHolders.has(finding.holderRef)
+    )
+      return true;
+    if (
+      ['provider_revocation_state', 'provider_revocation_evidence'].includes(
+        finding.dataset ?? '',
+      ) &&
+      finding.state === 'CONFIRMED_LOST' &&
+      finding.holderRef &&
+      confirmedProviderHolders.has(finding.holderRef)
+    )
+      return true;
+    return false;
+  });
+  if (!inventoryResolved) return false;
   if (
     !Array.isArray(manifest.items) ||
     manifest.items.length !== expected.length
@@ -654,9 +883,229 @@ function isCompleteReconciliation(
   return expected.every((record) => {
     const item = items.get(record.eventId);
     return (
-      item?.state === 'PRESERVED' &&
-      item.operationRef === (record.operationRef ?? record.eventId) &&
+      record.blocked === false &&
+      item?.state === record.state &&
+      item.operationRef === record.operationRef &&
       item.holderRef === record.holderRef
+    );
+  });
+}
+
+/** Validate the sealed source and permit only restrictions the signed replay can restore. */
+export function isReplayableReconciliation(
+  manifest: SignedRecoveryReconciliationManifest,
+  records: SignedEvidenceRecord[],
+  head: Awaited<ReturnType<RecoveryEvidenceReader['verify']>>,
+  observation: SignedRestoreObservation,
+  environmentId: string,
+  operatorKey: KeyObject,
+  inventoryKey: KeyObject,
+  referenceKey: Buffer,
+  plan: RecoveryReplayPlan,
+  now: number,
+): boolean {
+  if (
+    manifest.documentVersion !== 2 ||
+    manifest.decision !== 'RECONCILING' ||
+    manifest.environmentId !== environmentId ||
+    manifest.restoreId !== observation.restoreId ||
+    manifest.sourceGeneration !== observation.sourceGeneration ||
+    manifest.schemaMarker !== observation.schemaMarker ||
+    manifest.sourcePosition !== observation.sourcePosition ||
+    manifest.evidenceSequence !== head.sequence ||
+    manifest.evidenceDigest !== head.digest ||
+    manifest.observationDigest !== digestDocument(observation) ||
+    manifest.keyId !== keyIdFor(operatorKey) ||
+    !verifyDocument(manifest, operatorKey) ||
+    !isFresh(manifest.reconciledAt, now) ||
+    records.at(-1)?.digest !== head.digest ||
+    !verifyObservationCheckpoint(observation.checkpoint, records) ||
+    observation.checkpoint.environmentId !== environmentId ||
+    observation.checkpoint.restoreId !== observation.restoreId ||
+    observation.checkpoint.restoreDetected !== observation.restoreDetected ||
+    observation.checkpoint.schemaChecksum !== observation.schemaChecksum ||
+    !matchesDestinationCheckpoint(observation, observation.checkpoint) ||
+    observation.referenceInventoryDigest !==
+      digestDocument(manifest.referenceInventory) ||
+    observation.destinationInventoryDigest !==
+      digestDocument(manifest.destinationInventory) ||
+    !verifyRecoveryReplayPlan(records, plan, referenceKey)
+  )
+    return false;
+
+  const { referenceInventory: reference, destinationInventory: destination } =
+    manifest;
+  const expectedCut = inventoryCutOf(
+    observation.checkpoint,
+    observation.referenceKeyId,
+  );
+  const inventory = reconcileRecoveryInventories({
+    reference,
+    destination,
+    publicKey: inventoryKey,
+    expectedCut,
+    expectedDestination: {
+      sourceGeneration: observation.sourceGeneration,
+      schemaMarker: observation.schemaMarker,
+      sourcePosition: observation.sourcePosition,
+    },
+  });
+  if (inventory.environmentBlocked) return false;
+
+  const deletionOperationRefs = new Set(
+    plan.tombstones.map(({ evidence }) => evidence.operationRef),
+  );
+  const replayedHolderRefs = new Set(
+    plan.blockedHolders.map(({ holderRef }) => holderRef),
+  );
+  const revokedIdentityRefs = new Set(
+    plan.revokedAppleMethods.map(({ identityRef }) => identityRef),
+  );
+  const expiredHolderRefs = new Set(
+    records
+      .filter((record) => record.eventType === 'DELETION_STATUS_EXPIRED')
+      .flatMap((record) => (record.holderRef ? [record.holderRef] : [])),
+  );
+  const financialDatasets = new Set([
+    'accounts',
+    'categories',
+    'mvp_accounts',
+    'transactions',
+    'mvp_balance_checks',
+    'mvp_expense_recoveries',
+    'mvp_movement_versions',
+    'mvp_check_replacements',
+    'mvp_base_versions',
+    'mvp_attribution_versions',
+    'mvp_check_resolution_events',
+    'mvp_check_resolution_state',
+    'idempotency_keys',
+    'mvp_protected_receipt_anchors',
+    'account_creation_receipts',
+  ]);
+  if (
+    inventory.findings.some((finding) => {
+      if (
+        finding.state === 'DIVERGENT' &&
+        finding.dataset === 'refresh_sessions'
+      )
+        return false;
+      if (
+        finding.state === 'CONFIRMED_LOST' &&
+        finding.dataset === 'account_deletion_tombstones' &&
+        finding.holderRef &&
+        replayedHolderRefs.has(finding.holderRef)
+      )
+        return false;
+      if (
+        finding.state === 'CONFIRMED_LOST' &&
+        finding.dataset === 'account_deletion_requests' &&
+        finding.holderRef &&
+        expiredHolderRefs.has(finding.holderRef)
+      )
+        return false;
+      if (
+        (finding.state === 'CONFIRMED_LOST' || finding.state === 'DIVERGENT') &&
+        finding.dataset === 'account_deletion_requests' &&
+        finding.holderRef &&
+        plan.tombstones.some(
+          ({ evidence }) => evidence.holderRef === finding.holderRef,
+        )
+      )
+        return false;
+      if (
+        (finding.state === 'CONFIRMED_LOST' || finding.state === 'DIVERGENT') &&
+        finding.dataset &&
+        financialDatasets.has(finding.dataset) &&
+        finding.holderRef &&
+        replayedHolderRefs.has(finding.holderRef)
+      )
+        return false;
+      if (
+        finding.state === 'DIVERGENT' &&
+        finding.dataset === 'users' &&
+        finding.holderRef &&
+        replayedHolderRefs.has(finding.holderRef)
+      )
+        return false;
+      if (
+        finding.state === 'DIVERGENT' &&
+        finding.dataset === 'auth_identities' &&
+        finding.holderRef &&
+        plan.revokedAppleMethods.some(
+          (method) => method.evidence.holderRef === finding.holderRef,
+        )
+      )
+        return false;
+      if (
+        finding.state === 'CONFIRMED_LOST' &&
+        finding.dataset &&
+        ['provider_revocation_state', 'provider_revocation_evidence'].includes(
+          finding.dataset,
+        ) &&
+        finding.holderRef &&
+        plan.revokedAppleMethods.some(
+          (method) => method.evidence.holderRef === finding.holderRef,
+        )
+      )
+        return false;
+      return true;
+    })
+  )
+    return false;
+
+  const expectedEvents = reconcileRecoveryEventLinks(
+    reference,
+    destination,
+    records,
+  );
+  if (
+    !Array.isArray(manifest.items) ||
+    manifest.items.length !== expectedEvents.length
+  )
+    return false;
+  const items = new Map(manifest.items.map((item) => [item.eventId, item]));
+  if (items.size !== manifest.items.length) return false;
+  const eventsById = new Map(records.map((record) => [record.eventId, record]));
+  return expectedEvents.every((event) => {
+    const item = items.get(event.eventId);
+    if (
+      !item ||
+      item.operationRef !== event.operationRef ||
+      item.holderRef !== event.holderRef ||
+      item.state !== event.state
+    )
+      return false;
+    if (
+      event.state === 'PRESERVED' ||
+      event.state === 'LEGITIMATELY_REMOVED' ||
+      event.state === 'REJECTED_NO_COMMIT'
+    )
+      return true;
+    const record = eventsById.get(event.eventId);
+    if (!record) return false;
+    const deletionOperation = record.operationRef
+      ? deletionOperationRefs.has(record.operationRef)
+      : false;
+    const replayableEvent =
+      (deletionOperation &&
+        [
+          'DELETION_REQUEST_PREPARED',
+          'DELETION_IDENTITY_PREPARED',
+          'DELETION_ACCEPTED',
+          'SESSION_REVOKED',
+          'IDENTITY_SUPPRESSED',
+          'DELETION_PURGE_PREPARED',
+          'DELETION_DATA_PURGED',
+        ].includes(record.eventType)) ||
+      (record.eventType === 'PROVIDER_REVOCATION_CONFIRMED' &&
+        record.identityRef &&
+        revokedIdentityRefs.has(record.identityRef));
+    if (!replayableEvent) return false;
+    return (
+      event.state === 'INCONCLUSIVE' ||
+      event.state === 'CONFIRMED_LOST' ||
+      (event.state === 'DIVERGENT' && record.eventType === 'SESSION_REVOKED')
     );
   });
 }
@@ -671,7 +1120,7 @@ function parseSignedDocument<T extends SignedDocument>(text: string): T {
   return document as T;
 }
 
-function isFresh(issuedAt: string, now: number): boolean {
+export function isFresh(issuedAt: string, now: number): boolean {
   const issuedAtMilliseconds = Date.parse(issuedAt);
   return (
     Number.isFinite(issuedAtMilliseconds) &&

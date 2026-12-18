@@ -1,3 +1,8 @@
+import { RecoveryEpochService } from '../recovery/recovery-epoch';
+import {
+  RecoveryAdmissionService,
+  recoveryAdmissionRouteKey,
+} from '../recovery/recovery-admission';
 import {
   CanActivate,
   ExecutionContext,
@@ -21,6 +26,8 @@ export class AuthGuard implements CanActivate {
   constructor(
     private readonly authService: AuthService,
     private readonly db: DatabaseService,
+    private readonly epochs: RecoveryEpochService,
+    private readonly admission: RecoveryAdmissionService,
   ) {}
 
   protected readonly requiresFinancialAuthority: boolean = true;
@@ -41,32 +48,54 @@ export class AuthGuard implements CanActivate {
     );
     if (syntheticStagingRequested() && request.principal.authMethod === 'apple')
       throw new UnauthorizedException();
-    const authority = await sessionAuthority(
-      this.db,
-      request.principal,
-      this.requiresFinancialAuthority,
-    );
-    if (
-      syntheticStagingRequested() &&
-      (!isAuthorizedSyntheticEmail(authority.email) || authority.hasApple)
-    )
-      throw new UnauthorizedException();
-    if (this.checksIdentitySuppression)
-      await this.authService.assertNotSuppressed(request.principal);
-    return true;
+    const authorize = async () => {
+      const authority = await sessionAuthority(
+        this.db,
+        request.principal,
+        this.requiresFinancialAuthority,
+      );
+      if (
+        syntheticStagingRequested() &&
+        (!isAuthorizedSyntheticEmail(authority.email) || authority.hasApple)
+      )
+        throw new UnauthorizedException();
+      if (this.checksIdentitySuppression)
+        await this.authService.assertNotSuppressed(request.principal);
+      return true;
+    };
+    return this.admission.isSyntheticLaneRequested()
+      ? this.admission.withSyntheticEpoch(
+          recoveryAdmissionRouteKey(request),
+          authorize,
+        )
+      : this.epochs.withCurrent(authorize);
   }
 }
 
 @Injectable()
 export class IdentityGuard extends AuthGuard {
   protected readonly requiresFinancialAuthority = false;
+
+  constructor(
+    authService: AuthService,
+    db: DatabaseService,
+    epochs: RecoveryEpochService,
+    admission: RecoveryAdmissionService,
+  ) {
+    super(authService, db, epochs, admission);
+  }
 }
 
 @Injectable()
 export class DeletionAcceptanceGuard extends AuthGuard {
   protected readonly checksIdentitySuppression = false;
 
-  constructor(authService: AuthService, db: DatabaseService) {
-    super(authService, db);
+  constructor(
+    authService: AuthService,
+    db: DatabaseService,
+    epochs: RecoveryEpochService,
+    admission: RecoveryAdmissionService,
+  ) {
+    super(authService, db, epochs, admission);
   }
 }

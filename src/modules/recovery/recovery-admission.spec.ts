@@ -15,7 +15,11 @@ import {
   REQUIRED_RECOVERY_WRITER_DIGEST,
   REQUIRED_RECOVERY_WRITERS,
 } from './recovery-writers';
-import { REQUIRED_RECOVERY_INVENTORY_CLASSES } from './recovery-reconciliation';
+import {
+  RECOVERY_INVENTORY_DATASETS,
+  inventoryReferenceKeyId,
+  signRecoveryInventory,
+} from './recovery-inventory';
 import {
   RecoveryAdmissionService,
   type SignedRestoreObservation,
@@ -61,6 +65,20 @@ describe('RecoveryAdmissionService', () => {
   it('opens only with a fresh signed lab observation and operator authorization bound to the trusted head', async () => {
     const { service } = await configuredService({ restoreDetected: false });
     await expect(service.isOpen()).resolves.toBe(true);
+  });
+
+  it('rejects a fully signed legacy summary without the reference and destination inventories', async () => {
+    const { service, updateObservation } = await configuredService({
+      restoreDetected: false,
+    });
+    await expect(service.isOpen()).resolves.toBe(true);
+    updateObservation(
+      await writeAdmissionDocuments({
+        restoreDetected: false,
+        legacyInventorySummary: true,
+      }),
+    );
+    await expect(service.isOpen()).resolves.toBe(false);
   });
 
   it('reopens after a restore only with a fresh signed all-preserved reconciliation', async () => {
@@ -212,6 +230,22 @@ describe('RecoveryAdmissionService', () => {
     },
   );
 
+  it('rejects an all-preserved operator manifest with no independently verified event links', async () => {
+    await evidenceStore.append({
+      ...evidence('unlinked-reservation', '0/20'),
+      eventType: 'INTENT_RESERVED',
+      operationRef: 'transactions.create:synthetic',
+      holderRef: hmacIdentityReference('fixture-holder', Buffer.alloc(32, 9)),
+      requestDigest: hmacIdentityReference(
+        'fixture-request',
+        Buffer.alloc(32, 9),
+      ),
+    });
+    await evidenceStore.append(evidence('sealed-unlinked-event', '0/20'));
+    const { service } = await configuredService({ restoreDetected: false });
+    await expect(service.isOpen()).resolves.toBe(false);
+  });
+
   it('keeps the candidate closed when a post-commit independent confirmation fails', async () => {
     const { service } = await configuredService({ restoreDetected: false });
     await expect(service.isOpen()).resolves.toBe(true);
@@ -292,18 +326,21 @@ describe('RecoveryAdmissionService', () => {
     restoreDetected: boolean;
     databaseReconciliationMarker?: boolean;
     observedAt?: string;
+    legacyInventorySummary?: boolean;
     reconciliationState?:
       'PRESERVED' | 'CONFIRMED_LOST' | 'INCONCLUSIVE' | 'DIVERGENT';
   }): Promise<SignedRestoreObservation> {
     const head = await evidenceStore.verify();
     const observationBody = {
-      documentVersion: 1 as const,
+      documentVersion: 2 as const,
       environmentId: 'lab-01',
       restoreId: 'restore-lab-01',
       restoreDetected: options.restoreDetected,
       sourceGeneration: head.sourceGeneration,
       schemaMarker: head.schemaMarker,
       sourcePosition: head.sourcePosition,
+      schemaChecksum: 'a'.repeat(64),
+      referenceKeyId: inventoryReferenceKeyId(Buffer.alloc(32, 13)),
       observedAt: options.observedAt ?? new Date(now).toISOString(),
       keyId: keyIdFor(observationPublicKey),
       ...(options.databaseReconciliationMarker === undefined
@@ -312,11 +349,82 @@ describe('RecoveryAdmissionService', () => {
             databaseReconciliationMarker: options.databaseReconciliationMarker,
           }),
     };
-    const observation = signDocument(observationBody, observationPrivateKey);
     const records = await evidenceStore.readVerifiedRecords();
+    const position = {
+      sourceGeneration: head.sourceGeneration,
+      schemaMarker: head.schemaMarker,
+      sourcePosition: head.sourcePosition,
+    };
+    const cut = {
+      ...position,
+      environmentId: 'lab-01',
+      restoreId: observationBody.restoreId,
+      schemaChecksum: observationBody.schemaChecksum,
+      evidenceSequence: head.sequence,
+      evidenceDigest: head.digest,
+      referenceKeyId: observationBody.referenceKeyId,
+    };
+    const rows = new Map(
+      Object.values(RECOVERY_INVENTORY_DATASETS)
+        .flat()
+        .map((dataset) => [dataset, []]),
+    );
+    const inventories = {
+      referenceInventory: signRecoveryInventory(
+        {
+          cut,
+          side: 'reference',
+          observation: position,
+          schemaDigest: 'b'.repeat(64),
+        },
+        rows,
+        observationPrivateKey,
+        observationPublicKey,
+      ),
+      destinationInventory: signRecoveryInventory(
+        {
+          cut,
+          side: 'destination',
+          observation: position,
+          schemaDigest: 'b'.repeat(64),
+        },
+        rows,
+        observationPrivateKey,
+        observationPublicKey,
+      ),
+    };
+    const observation = signDocument(
+      {
+        ...observationBody,
+        checkpoint: {
+          environmentId: cut.environmentId,
+          restoreId: cut.restoreId,
+          restoreDetected: options.restoreDetected,
+          originId: 'fixture-origin',
+          destinationId: options.restoreDetected
+            ? 'fixture-target'
+            : 'fixture-origin',
+          evidenceRef: 'fixture-checkpoint',
+          schemaChecksum: cut.schemaChecksum,
+          reference: position,
+          destination: position,
+          forkPosition: position.sourcePosition,
+          evidenceSequence: head.sequence,
+          evidenceDigest: head.digest,
+          lineage: [{ ...position, throughSequence: head.sequence }],
+        },
+        referenceInventoryDigest: digestDocument(
+          inventories.referenceInventory,
+        ),
+        destinationInventoryDigest: digestDocument(
+          inventories.destinationInventory,
+        ),
+      },
+      observationPrivateKey,
+    );
     const reconciliation = signDocument(
       {
-        documentVersion: 1 as const,
+        documentVersion: options.legacyInventorySummary ? 1 : 2,
         decision: 'RECONCILED' as const,
         environmentId: 'lab-01',
         restoreId: observation.restoreId,
@@ -326,8 +434,14 @@ describe('RecoveryAdmissionService', () => {
         evidenceSequence: head.sequence,
         evidenceDigest: head.digest,
         observationDigest: digestDocument(observation),
-        inventoryClasses: REQUIRED_RECOVERY_INVENTORY_CLASSES,
-        inventoryDigest: digestDocument(REQUIRED_RECOVERY_INVENTORY_CLASSES),
+        ...(options.legacyInventorySummary
+          ? {
+              inventoryClasses: Object.keys(RECOVERY_INVENTORY_DATASETS),
+              inventoryDigest: digestDocument(
+                Object.keys(RECOVERY_INVENTORY_DATASETS),
+              ),
+            }
+          : inventories),
         items: records
           .filter((record) => record.eventType !== 'COVERAGE_SEAL')
           .map((record) => ({

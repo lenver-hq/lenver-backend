@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { generateKeyPairSync, randomBytes, randomUUID } from 'crypto';
 import { mkdtempSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
@@ -123,7 +123,7 @@ describeWithDatabase('Accounts API (PostgreSQL integration)', () => {
       referenceKey: randomBytes(32),
       financialWriterKey,
     });
-    const module = await Test.createTestingModule({
+    const module = await createHistoricalTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(RecoveryWriterEvidenceService)

@@ -1,3 +1,4 @@
+import { isProtectedDeletionStatus } from './recovery-epoch.interceptor';
 import {
   CanActivate,
   ExecutionContext,
@@ -5,7 +6,10 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import type { Request } from 'express';
-import { RecoveryAdmissionService } from './recovery-admission';
+import {
+  RecoveryAdmissionService,
+  recoveryAdmissionRouteKey,
+} from './recovery-admission';
 
 @Injectable()
 export class RecoveryAdmissionGuard implements CanActivate {
@@ -19,14 +23,8 @@ export class RecoveryAdmissionGuard implements CanActivate {
     ) {
       return true;
     }
-    const route = (request as unknown as { route?: { path?: unknown } }).route;
-    const routePath =
-      typeof route?.path === 'string' ? route.path : request.path;
-    const path = `/${[request.baseUrl, routePath]
-      .filter(Boolean)
-      .join('/')}`.replace(/\/{2,}/g, '/');
-    const canonicalPath = path.replace(/^\/v1(?=\/auth\/)/, '');
-    const routeKey = `${request.method.toUpperCase()} ${canonicalPath}`;
+    if (isProtectedDeletionStatus(request.method, request.path)) return true;
+    const routeKey = recoveryAdmissionRouteKey(request);
     if (await this.admission.isRouteAdmitted(routeKey)) return true;
     throw new ServiceUnavailableException({ status: 'recovery_fenced' });
   }

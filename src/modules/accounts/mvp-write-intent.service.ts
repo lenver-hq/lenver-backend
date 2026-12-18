@@ -1,3 +1,4 @@
+import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
   ConflictException,
@@ -86,7 +87,10 @@ export class MvpWriteIntentService {
     this.validateKey(key);
     const client = await this.db.getClient();
     try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await beginAuthorizedTransaction(
+        client,
+        'BEGIN ISOLATION LEVEL READ COMMITTED',
+      );
       await client.query("SET LOCAL lock_timeout = '3s'");
       await authorizeFinancialWrite(client, principal.userId, principal);
       const compatibleHashes = intent.compatibleHashes ?? [intent.requestHash];
@@ -269,7 +273,10 @@ export class MvpWriteIntentService {
       terminalAt: string | null;
     };
     try {
-      await client.query('BEGIN ISOLATION LEVEL READ COMMITTED');
+      await beginAuthorizedTransaction(
+        client,
+        'BEGIN ISOLATION LEVEL READ COMMITTED',
+      );
       await client.query("SET LOCAL lock_timeout = '3s'");
       await authorizeFinancialWrite(client, principal.userId, principal);
       const {

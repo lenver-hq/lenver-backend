@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import request from 'supertest';
@@ -77,7 +77,7 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
     );
     writerFixture = createRecoveryWriterFixture(undefined, writerKey);
 
-    const module = await Test.createTestingModule({
+    const module = await createHistoricalTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(RecoveryWriterEvidenceService)

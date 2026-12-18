@@ -1,3 +1,16 @@
+import { recoveryReleaseParameters } from './recovery-reopen';
+import { createPublicKey } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { RECOVERY_CUSTODY, VerifiedRecoveryCustody } from './recovery-custody';
+import {
+  CustodyRecoveryEpochAuthority,
+  RECOVERY_FENCE,
+  type RecoveryFenceReader,
+} from './recovery-custody-authority';
+import {
+  RECOVERY_EPOCH_AUTHORITY,
+  RecoveryEpochService,
+} from './recovery-epoch';
 import { ConflictException, Module } from '@nestjs/common';
 import { DatabaseService } from '../../common/database/database.service';
 import { DatabaseModule } from '../../common/database/database.module';
@@ -15,20 +28,82 @@ import {
 @Module({
   imports: [DatabaseModule],
   providers: [
+    { provide: RECOVERY_CUSTODY, useValue: null },
+    { provide: RECOVERY_FENCE, useValue: null },
+    {
+      provide: RECOVERY_EPOCH_AUTHORITY,
+      inject: [
+        RECOVERY_CUSTODY,
+        RECOVERY_FENCE,
+        PostgresRecoveryProvenanceObserver,
+        DatabaseService,
+      ],
+      useFactory: async (
+        custody: VerifiedRecoveryCustody | null,
+        fence: RecoveryFenceReader | null,
+        observer: PostgresRecoveryProvenanceObserver,
+        database: DatabaseService,
+      ) => {
+        const environmentId = process.env.LENVER_RECOVERY_ENVIRONMENT_ID;
+        const keyPath = process.env.LENVER_RECOVERY_FENCE_PUBLIC_KEY_PATH;
+        const expectedDestinationId =
+          process.env.LENVER_RECOVERY_DATABASE_TARGET_ID;
+        if (
+          !custody ||
+          !fence ||
+          !environmentId ||
+          !keyPath ||
+          !expectedDestinationId
+        )
+          return null;
+        try {
+          const pem = (await readFile(keyPath, 'utf8')).trim();
+          if (!pem.startsWith('-----BEGIN PUBLIC KEY-----')) return null;
+          const authorityPublicKey = createPublicKey(pem);
+          return new CustodyRecoveryEpochAuthority(fence, custody, {
+            environmentId,
+            authorityPublicKey,
+            expectedDestinationId,
+            currentDestination: () => observer.observe(),
+            readReleasedProjection: async (grant) => {
+              const { rows } = await database.query<{ released: boolean }>(
+                'SELECT public.recovery_marker_released($1,$2,$3,$4,$5) AS released',
+                recoveryReleaseParameters(grant),
+              );
+              return rows[0]?.released === true;
+            },
+          });
+        } catch {
+          return null;
+        }
+      },
+    },
+    RecoveryEpochService,
     PostgresRecoveryProvenanceObserver,
     {
       provide: RecoveryAdmissionService,
       useFactory: (
         observer: PostgresRecoveryProvenanceObserver,
+        custody: VerifiedRecoveryCustody | null,
+        epochs: RecoveryEpochService,
       ): Promise<RecoveryAdmissionService> =>
-        createDefaultRecoveryAdmission(() => observer.observe()),
-      inject: [PostgresRecoveryProvenanceObserver],
+        createDefaultRecoveryAdmission(
+          () => observer.observe(),
+          custody,
+          epochs,
+        ),
+      inject: [
+        PostgresRecoveryProvenanceObserver,
+        RECOVERY_CUSTODY,
+        RecoveryEpochService,
+      ],
     },
     {
       provide: RecoveryWriterEvidenceService,
       useFactory: (
         observer: PostgresRecoveryProvenanceObserver,
         database: DatabaseService,
+        custody: VerifiedRecoveryCustody | null,
       ): Promise<RecoveryWriterEvidenceService> =>
         createDefaultRecoveryWriterEvidence(
           (client) => observer.observe(client),
@@ -76,12 +151,18 @@ import {
               throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
             return Boolean(receipt);
           },
+          custody,
         ),
-      inject: [PostgresRecoveryProvenanceObserver, DatabaseService],
+      inject: [
+        PostgresRecoveryProvenanceObserver,
+        DatabaseService,
+        RECOVERY_CUSTODY,
+      ],
     },
     RecoveryAdmissionGuard,
   ],
   exports: [
+    RecoveryEpochService,
     RecoveryAdmissionService,
     RecoveryAdmissionGuard,
     RecoveryWriterEvidenceService,

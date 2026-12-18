@@ -204,7 +204,7 @@ start() {
     fail "The private local state and mailbox directories must have mode 700."
 
   compose up --detach --wait postgres
-  local marker table_count schema_version
+  local marker table_count schema_version recovery_schema_complete
   marker=$(device_psql -Atqc "SELECT to_regclass('public.lenver_schema_version') IS NOT NULL")
   if [[ $marker != t ]]; then
     table_count=$(device_psql -Atqc \
@@ -232,6 +232,8 @@ start() {
         migrations/20261207_v6b_local_writer_hardening.sql \
         migrations/20261207_v6b_finance_sql_boundary.sql \
         migrations/20261207_v6b_identity_sql_boundary.sql \
+        migrations/20261217_v6b_recovery_epoch.sql \
+        migrations/20261217_v6b_recovery_reopen.sql \
         ; do
         # Each source file has its own transaction delimiters.
         sed -E '/^[[:space:]]*(BEGIN|COMMIT);[[:space:]]*$/d' "$BACKEND_DIR/$migration"
@@ -242,6 +244,28 @@ start() {
   schema_version=$(device_psql -Atqc 'SELECT version FROM public.lenver_schema_version WHERE singleton')
   [[ $schema_version == 20261205_v6a_coordinated_deletion ]] ||
     fail "The isolated database has a different schema version."
+  recovery_schema_complete=$(device_psql -Atqc "
+    SELECT to_regclass('public.recovery_epoch_projection') IS NOT NULL
+      AND to_regclass('public.recovery_blocked_holders') IS NOT NULL
+      AND to_regprocedure('public.bind_recovery_epoch(text,text,text,text)') IS NOT NULL
+      AND to_regprocedure('public.current_bound_recovery_epoch()') IS NOT NULL
+      AND to_regprocedure('public.require_recovery_epoch()') IS NOT NULL
+      AND to_regprocedure('public.stamp_session_recovery_epoch()') IS NOT NULL
+      AND to_regprocedure('public.reapply_recovery_epoch(bigint,text,text,text,jsonb,uuid[],uuid[])') IS NOT NULL
+      AND to_regprocedure('public.release_recovery_marker(text,text,text,text,text)') IS NOT NULL
+      AND to_regprocedure('public.recovery_marker_released(text,text,text,text,text)') IS NOT NULL
+      AND to_regprocedure('public.rearm_recovery_marker(text,text,text,text)') IS NOT NULL
+      AND to_regprocedure('public.invalidate_recovery_release()') IS NOT NULL
+      AND EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.recovery_epoch_projection')
+        AND attname = 'release_digest' AND NOT attisdropped)
+      AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid = to_regclass('public.recovery_epoch_projection')
+        AND tgname = 'invalidate_recovery_release' AND NOT tgisinternal)
+      AND EXISTS (SELECT FROM pg_roles WHERE rolname = 'lenver_recovery_release_operator' AND NOT rolcanlogin)
+      AND EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.refresh_sessions')
+        AND attname = 'authority_epoch' AND NOT attisdropped)
+  ")
+  [[ $recovery_schema_complete == t ]] ||
+    fail "The isolated database is missing the complete V6B recovery schema."
   [[ $(device_psql -Atqc "SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname = 'apply_attested_identity_command'") == 1 ]] ||
     fail "The isolated database does not have the candidate V6B identity boundary."
 

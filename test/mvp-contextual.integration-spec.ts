@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { readFileSync } from 'node:fs';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -171,7 +171,9 @@ describeWithDatabase(
         undefined,
         financialWriterKey,
       );
-      const module = await Test.createTestingModule({ imports: [AppModule] })
+      const module = await createHistoricalTestingModule({
+        imports: [AppModule],
+      })
         .overrideProvider(RecoveryWriterEvidenceService)
         .useValue(recoveryFixture.evidence)
         .overrideProvider(AppleTokenService)

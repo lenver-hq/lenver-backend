@@ -1,4 +1,8 @@
 import {
+  assertRecoveryFenceActive,
+  recoveryEpochContext,
+} from '../../common/database/recovery-epoch-context';
+import {
   ForbiddenException,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -16,7 +20,9 @@ export async function sessionAuthority(
   principal: AuthPrincipal,
   financial = false,
 ) {
+  const epoch = recoveryEpochContext.getStore()?.epoch;
   if (
+    (epoch !== undefined && epoch !== principal.authorityEpoch) ||
     !principal.familyId ||
     !principal.expiresAt ||
     principal.expiresAt <= Date.now()
@@ -65,5 +71,6 @@ export async function commitFinancialWrite(
   principal?: AuthPrincipal,
 ) {
   if (principal) await sessionAuthority(client, principal, true);
+  assertRecoveryFenceActive();
   await client.query('COMMIT');
 }

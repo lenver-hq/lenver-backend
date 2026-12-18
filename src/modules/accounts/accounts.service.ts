@@ -1,3 +1,4 @@
+import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -75,7 +76,7 @@ export class AccountsService {
     const response = await retryDeadlockedOperation(async () => {
       const client = await this.db.getClient();
       try {
-        await client.query('BEGIN');
+        await beginAuthorizedTransaction(client);
         await authorizeFinancialWrite(client, userId, principal);
         const {
           rows: [receipt],

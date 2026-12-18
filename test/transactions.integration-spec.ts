@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { readFileSync } from 'fs';
 import {
   createHash,
@@ -202,7 +202,7 @@ describeWithDatabase(
         referenceKey: randomBytes(32),
         financialWriterKey,
       });
-      const module = await Test.createTestingModule({
+      const module = await createHistoricalTestingModule({
         imports: [AppModule],
       })
         .overrideProvider(RecoveryWriterEvidenceService)
@@ -708,7 +708,7 @@ describeWithDatabase(
           isWriterCovered,
           isRouteAdmitted: (route: string) => isWriterCovered(route),
         };
-        const httpModule = await Test.createTestingModule({
+        const httpModule = await createHistoricalTestingModule({
           controllers: [MvpTransactionsController, TransactionsController],
           providers: [
             AuthGuard,
@@ -1035,7 +1035,7 @@ describeWithDatabase(
           monitors: false,
           canObserve: true,
         });
-        const httpModule = await Test.createTestingModule({
+        const httpModule = await createHistoricalTestingModule({
           controllers: [MvpAccountController],
           providers: [
             AuthGuard,
@@ -1330,7 +1330,7 @@ describeWithDatabase(
       let httpApp: INestApplication<App> | undefined;
 
       try {
-        const module = await Test.createTestingModule({
+        const module = await createHistoricalTestingModule({
           controllers: [
             AccountsController,
             MvpAccountController,

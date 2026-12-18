@@ -1,5 +1,5 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { readFileSync } from 'fs';
 import { Pool } from 'pg';
 import request from 'supertest';
@@ -40,7 +40,7 @@ describeWithDatabase(
     await pool.query(readFileSync('migrations/20261205_v5_legacy_writer_fence.sql', 'utf8'));
     await pool.query(readFileSync('migrations/20261205_v6a_coordinated_deletion.sql', 'utf8'));
 
-      const module = await Test.createTestingModule({
+      const module = await createHistoricalTestingModule({
         imports: [AppModule],
       }).compile();
       app = module.createNestApplication();

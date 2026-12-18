@@ -1,3 +1,5 @@
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from './recovery-writers';
+import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
 import {
   ConflictException,
   ForbiddenException,
@@ -9,11 +11,12 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { PoolClient } from 'pg';
 import {
-  LocalRecoveryEvidenceStore,
+  type RecoveryEvidenceStore,
   RecoveryEvidenceError,
   canonicalJson,
   comparePostgresLsn,
   hmacRecoveryReference,
+  verifiedIdentityReference,
   type RecoveryEvidenceInput,
   type VerifiedRecoveryHead,
   type SignedEvidenceRecord,
@@ -21,7 +24,7 @@ import {
 import type { PostgresRecoveryProvenance } from './recovery-postgres-observer';
 
 type RecoveryWriterEvidenceOptions = {
-  store: LocalRecoveryEvidenceStore;
+  store: RecoveryEvidenceStore;
   provenance: (client?: PoolClient) => Promise<PostgresRecoveryProvenance>;
   receiptExists?: (
     holderId: string,
@@ -104,14 +107,7 @@ export class RecoveryWriterEvidenceService {
     const refs = Array.from(
       new Set(
         identities.map(({ method, value }) =>
-          hmacRecoveryReference(
-            canonicalJson([
-              'verified-identity',
-              method,
-              method === 'password' ? value.trim().toLowerCase() : value,
-            ]),
-            referenceKey,
-          ),
+          verifiedIdentityReference(method, value, referenceKey),
         ),
       ),
     ).sort();
@@ -132,6 +128,8 @@ export class RecoveryWriterEvidenceService {
     const refs = await this.lockDeletionIdentityReferences(client, identities);
     const { store } = this.requireOptions();
     const records = await this.run(() => store.readVerifiedRecords());
+    const epoch = recoveryEpochContext.getStore();
+    if (epoch) this.requireEpochSeal(records, epoch.evidenceDigest);
     const accepted = new Set(
       records
         .filter((record) => record.eventType === 'DELETION_ACCEPTED')
@@ -220,6 +218,40 @@ export class RecoveryWriterEvidenceService {
     }
   }
 
+  async assertRecoveryEpochEvidence(evidenceDigest: string): Promise<void> {
+    const { store } = this.requireOptions();
+    const records = await this.run(() => store.readVerifiedRecords());
+    this.requireEpochSeal(records, evidenceDigest);
+  }
+
+  private requireEpochSeal(
+    records: readonly SignedEvidenceRecord[],
+    digest: string,
+  ) {
+    if (
+      !records.some(
+        (record) =>
+          record.digest === digest &&
+          record.eventType === 'COVERAGE_SEAL' &&
+          record.writerCoverageDigest === REQUIRED_RECOVERY_WRITER_DIGEST,
+      )
+    )
+      throw inconclusive();
+  }
+
+  async isDeletionStatusExpired(holderId: string): Promise<boolean> {
+    return this.run(async () => {
+      const { store, referenceKey } = this.requireOptions();
+      const holderRef = hmacRecoveryReference(holderId, referenceKey);
+      return (await store.readVerifiedRecordsWithoutAppendLock()).some(
+        (record) =>
+          record.holderRef === holderRef &&
+          (record.eventType === 'DELETION_STATUS_EXPIRY_PREPARED' ||
+            record.eventType === 'DELETION_STATUS_EXPIRED'),
+      );
+    });
+  }
+
   async readDeletionEvents(
     operationRef: string,
     holderId: string,
@@ -273,6 +305,30 @@ export class RecoveryWriterEvidenceService {
         )
       : acceptance;
     const source = await provenance();
+    const epoch = recoveryEpochContext.getStore();
+    const { store } = this.requireOptions();
+    const sealed = await store.readVerifiedRecords();
+    if (
+      !epoch ||
+      !Number.isSafeInteger(epoch.sealSequence) ||
+      epoch.sealSequence! < 1 ||
+      sealed[epoch.sealSequence! - 1]?.digest !== epoch.evidenceDigest ||
+      sealed[epoch.sealSequence! - 1]?.eventType !== 'COVERAGE_SEAL'
+    )
+      throw inconclusive();
+    this.requireEpochSeal(
+      sealed.slice(0, epoch.sealSequence),
+      epoch.evidenceDigest,
+    );
+    const currentLineage = (record: SignedEvidenceRecord) =>
+      record.sourceGeneration === source.sourceGeneration &&
+      record.schemaMarker === source.schemaMarker &&
+      comparePostgresLsn(source.sourcePosition, record.sourcePosition) >= 0;
+    const sealedPrefix = (record: SignedEvidenceRecord) =>
+      record.sequence <= epoch.sealSequence! &&
+      sealed[record.sequence - 1]?.digest === record.digest;
+    const trustedForStep = (record: SignedEvidenceRecord) =>
+      sealedPrefix(record) || currentLineage(record);
     const required = [
       ...[
         'DELETION_REQUEST_PREPARED',
@@ -308,9 +364,7 @@ export class RecoveryWriterEvidenceService {
       if (
         !record ||
         record.sequence <= previousSequence ||
-        record.sourceGeneration !== source.sourceGeneration ||
-        record.schemaMarker !== source.schemaMarker ||
-        comparePostgresLsn(source.sourcePosition, record.sourcePosition) < 0
+        !trustedForStep(record)
       )
         throw inconclusive();
       previousSequence = record.sequence;
@@ -326,8 +380,7 @@ export class RecoveryWriterEvidenceService {
               record.eventType === 'IDENTITY_SUPPRESSED' &&
               record.identityRef === prepared.identityRef &&
               record.sequence > prepared.sequence &&
-              record.sourceGeneration === source.sourceGeneration &&
-              record.schemaMarker === source.schemaMarker,
+              trustedForStep(record),
           ),
       )
     )
@@ -1126,7 +1179,38 @@ export class RecoveryWriterEvidenceService {
           const input = decide(records);
           if (!input) return;
           if (!source) throw needsProvenance;
-          return { ...source, ...input };
+          const epoch = recoveryEpochContext.getStore();
+          const previous = records.at(-1);
+          const crossesGeneration =
+            previous !== undefined &&
+            previous.sourceGeneration !== source.sourceGeneration;
+          if (
+            epoch &&
+            (epoch.sourceGeneration !== source.sourceGeneration ||
+              epoch.schemaMarker !== source.schemaMarker ||
+              epoch.fenceActive?.() === false)
+          )
+            throw inconclusive();
+          if (
+            crossesGeneration &&
+            (!epoch ||
+              !epoch.restoreId ||
+              !epoch.fenceRevision ||
+              !epoch.recoveryBindingDigest ||
+              !/^[a-f0-9]{64}$/.test(epoch.recoveryBindingDigest) ||
+              !Number.isSafeInteger(epoch.sealSequence) ||
+              previous.sequence !== epoch.sealSequence ||
+              previous.digest !== epoch.evidenceDigest ||
+              epoch.fenceActive?.() !== true)
+          )
+            throw inconclusive();
+          return {
+            ...source,
+            ...input,
+            ...(epoch?.recoveryBindingDigest && {
+              recoveryBindingDigest: epoch.recoveryBindingDigest,
+            }),
+          };
         });
       } catch (error) {
         if (
@@ -1159,60 +1243,16 @@ export class RecoveryWriterEvidenceService {
 export async function createDefaultRecoveryWriterEvidence(
   provenance: (client?: PoolClient) => Promise<PostgresRecoveryProvenance>,
   receiptExists: RecoveryWriterEvidenceOptions['receiptExists'],
+  store: RecoveryEvidenceStore | null,
 ): Promise<RecoveryWriterEvidenceService> {
-  const environmentId = process.env.LENVER_RECOVERY_ENVIRONMENT_ID;
-  const evidencePath = process.env.LENVER_RECOVERY_EVIDENCE_PATH;
-  const trustedHeadPath = process.env.LENVER_RECOVERY_HEAD_PATH;
-  const pinnedHeadPath = process.env.LENVER_RECOVERY_PIN_PATH;
-  const publicKeyPath = process.env.LENVER_RECOVERY_EVIDENCE_PUBLIC_KEY_PATH;
-  const pinnedHeadPublicKeyPath =
-    process.env.LENVER_RECOVERY_PIN_PUBLIC_KEY_PATH;
-  const privateKeyPath = process.env.LENVER_RECOVERY_EVIDENCE_PRIVATE_KEY_PATH;
-  const pinnedHeadPrivateKeyPath =
-    process.env.LENVER_RECOVERY_PIN_PRIVATE_KEY_PATH;
   const referenceKeyPath = process.env.LENVER_RECOVERY_REFERENCE_HMAC_KEY_PATH;
   const deletionWorkerKeyPath =
     process.env.LENVER_DELETION_WORKER_EVIDENCE_KEY_PATH;
   const financialWriterKeyPath =
     process.env.LENVER_FINANCIAL_WRITER_EVIDENCE_KEY_PATH;
-  if (
-    !environmentId ||
-    !evidencePath ||
-    !trustedHeadPath ||
-    !pinnedHeadPath ||
-    !publicKeyPath ||
-    !pinnedHeadPublicKeyPath ||
-    !privateKeyPath ||
-    !pinnedHeadPrivateKeyPath ||
-    !referenceKeyPath
-  ) {
-    return new RecoveryWriterEvidenceService();
-  }
-
+  if (!store || !referenceKeyPath) return new RecoveryWriterEvidenceService();
   try {
-    const [
-      publicKey,
-      pinnedHeadPublicKey,
-      privateKey,
-      pinnedHeadPrivateKey,
-      referenceKey,
-    ] = await Promise.all([
-      readFile(publicKeyPath, 'utf8'),
-      readFile(pinnedHeadPublicKeyPath, 'utf8'),
-      readFile(privateKeyPath, 'utf8'),
-      readFile(pinnedHeadPrivateKeyPath, 'utf8'),
-      readFile(referenceKeyPath),
-    ]);
-    const store = new LocalRecoveryEvidenceStore({
-      evidencePath,
-      trustedHeadPath,
-      pinnedHeadPath,
-      environmentId,
-      publicKey,
-      pinnedHeadPublicKey,
-      privateKey,
-      pinnedHeadPrivateKey,
-    });
+    const referenceKey = await readFile(referenceKeyPath);
     return new RecoveryWriterEvidenceService({
       store,
       provenance,

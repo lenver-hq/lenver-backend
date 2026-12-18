@@ -11,6 +11,7 @@ import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-
 export function createRecoveryWriterFixture(
   deletionWorkerKey?: Buffer,
   financialWriterKey?: Buffer,
+  referenceKey = randomBytes(32),
 ) {
   const evidenceKeys = generateKeyPairSync('ed25519');
   const pinKeys = generateKeyPairSync('ed25519');
@@ -76,7 +77,7 @@ export function createRecoveryWriterFixture(
         throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
       return Boolean(receipt);
     },
-    referenceKey: randomBytes(32),
+    referenceKey,
     deletionWorkerKey,
     financialWriterKey,
   });
@@ -104,11 +105,15 @@ export function createRecoveryWriterFixture(
   };
   return {
     evidence,
+    referenceKey,
     failNextConfirmationFor(operationRef: string) {
       failNextConfirmationFor = operationRef;
     },
     failNextClosureFor(key: string) {
       failNextClosureFor = key.toLowerCase();
+    },
+    append(input: Parameters<typeof store.append>[0]) {
+      return store.append(input);
     },
     readRecords() {
       return store.readVerifiedRecords();

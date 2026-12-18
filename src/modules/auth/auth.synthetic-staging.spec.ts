@@ -1,3 +1,5 @@
+import { RecoveryEpochService } from '../recovery/recovery-epoch';
+import { RecoveryAdmissionService } from '../recovery/recovery-admission';
 import {
   BadRequestException,
   ForbiddenException,
@@ -232,7 +234,14 @@ describe('synthetic staging authentication boundary', () => {
         ],
       }),
     } as unknown as DatabaseService;
-    const guard = new AuthGuard(authService, database);
+    const guard = new AuthGuard(
+      authService,
+      database,
+      {
+        withCurrent: <T>(work: () => Promise<T>) => work(),
+      } as RecoveryEpochService,
+      { isSyntheticLaneRequested: () => false } as RecoveryAdmissionService,
+    );
 
     await expect(guard.canActivate(context)).rejects.toBeInstanceOf(
       UnauthorizedException,

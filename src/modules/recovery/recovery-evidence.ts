@@ -35,9 +35,10 @@ export type RecoveryEvidenceInput = {
   previousRevision?: string;
   revision?: string;
   writerCoverageDigest?: string;
-  authorityEpoch?: number;
+  authorityEpoch?: number | string;
   identityRef?: string;
   suppressionUntil?: string;
+  recoveryBindingDigest?: string;
 };
 
 type EvidenceBody = RecoveryEvidenceInput & {
@@ -72,10 +73,24 @@ export type VerifiedRecoveryHead = TrustedRecoveryHead & {
   writerCoverageDigest?: string;
 };
 
-type VerifiedRecoverySnapshot = {
+export type VerifiedRecoverySnapshot = {
   records: SignedEvidenceRecord[];
   head?: VerifiedRecoveryHead;
 };
+
+export interface RecoveryEvidenceReader {
+  verify(): Promise<VerifiedRecoveryHead>;
+  readVerifiedRecords(): Promise<SignedEvidenceRecord[]>;
+  readVerifiedRecordsWithoutAppendLock(): Promise<SignedEvidenceRecord[]>;
+}
+
+export interface RecoveryEvidenceStore extends RecoveryEvidenceReader {
+  appendIf(
+    decide: (
+      records: readonly SignedEvidenceRecord[],
+    ) => RecoveryEvidenceInput | undefined,
+  ): Promise<VerifiedRecoveryHead | undefined>;
+}
 
 export type SignedDocument = Record<string, unknown> & { signature: string };
 
@@ -109,6 +124,21 @@ export function hmacIdentityReference(
   key: string | Buffer,
 ): string {
   return hmacRecoveryReference(normalizedIdentity, key);
+}
+
+export function verifiedIdentityReference(
+  method: string,
+  value: string,
+  key: string | Buffer,
+): string {
+  return hmacRecoveryReference(
+    canonicalJson([
+      'verified-identity',
+      method,
+      method === 'password' ? value.trim().toLowerCase() : value,
+    ]),
+    key,
+  );
 }
 
 export function hmacRecoveryReference(
@@ -162,6 +192,7 @@ export function verifyDocument(
     const signatureBytes = Buffer.from(signature, 'base64');
     return (
       signatureBytes.length === 64 &&
+      signatureBytes.toString('base64') === signature &&
       verify(null, Buffer.from(canonicalJson(body)), key, signatureBytes)
     );
   } catch {
@@ -170,7 +201,7 @@ export function verifyDocument(
 }
 
 // shortcut: local pin detects rollback while it survives; replace it with provider-backed monotonic storage before promotion.
-export class LocalRecoveryEvidenceStore {
+export class LocalRecoveryEvidenceStore implements RecoveryEvidenceStore {
   private readonly publicKey: KeyObject;
   private readonly keyId: string;
   private readonly pinnedHeadPublicKey: KeyObject;
@@ -276,96 +307,26 @@ export class LocalRecoveryEvidenceStore {
       readBoundedFile(this.options.trustedHeadPath, MAX_HEAD_BYTES),
       readBoundedFile(this.options.pinnedHeadPath, MAX_HEAD_BYTES),
     ]);
-    if (!recordsText.endsWith('\n'))
-      throw new RecoveryEvidenceError(
-        'Evidence log has an incomplete final record',
-      );
-
-    const lines = recordsText.slice(0, -1).split('\n');
-    if (lines.length === 0 || lines.some((line) => line.length === 0))
-      throw new RecoveryEvidenceError('Evidence log is empty or malformed');
-
-    let previousDigest = ZERO_DIGEST;
-    const eventIds = new Set<string>();
-    const records: SignedEvidenceRecord[] = [];
-    let lastRecord: SignedEvidenceRecord | undefined;
-    for (let index = 0; index < lines.length; index += 1) {
-      const record = parseRecord(lines[index]);
-      if (
-        record.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
-        record.environmentId !== this.options.environmentId ||
-        record.sequence !== index + 1 ||
-        record.previousDigest !== previousDigest ||
-        record.keyId !== this.keyId ||
-        eventIds.has(record.eventId)
-      ) {
-        throw new RecoveryEvidenceError(
-          'Evidence sequence or identity is invalid',
-        );
-      }
-      eventIds.add(record.eventId);
-      const { digest, signature, ...body } = record;
-      const expectedDigest = digestDocument(body);
-      if (
-        digest !== expectedDigest ||
-        !verify(
-          null,
-          Buffer.from(digest, 'hex'),
-          this.publicKey,
-          Buffer.from(signature, 'base64'),
-        )
-      ) {
-        throw new RecoveryEvidenceError(
-          'Evidence signature or digest is invalid',
-        );
-      }
-      previousDigest = digest;
-      lastRecord = record;
-      records.push(record);
-    }
-
-    const anchor = parseHead(JSON.parse(anchorText) as unknown);
-    const pin = parseHead(JSON.parse(pinText) as unknown);
-    if (
-      !verifyDocument(anchor, this.publicKey) ||
-      !verifyDocument(pin, this.pinnedHeadPublicKey) ||
-      anchor.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
-      anchor.environmentId !== this.options.environmentId ||
-      anchor.keyId !== this.keyId ||
-      pin.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
-      pin.environmentId !== this.options.environmentId ||
-      pin.keyId !== this.pinnedHeadKeyId ||
-      !lastRecord ||
-      anchor.sequence !== lastRecord.sequence ||
-      anchor.eventId !== lastRecord.eventId ||
-      anchor.digest !== lastRecord.digest ||
-      anchor.sourceGeneration !== lastRecord.sourceGeneration ||
-      anchor.schemaMarker !== lastRecord.schemaMarker ||
-      anchor.sourcePosition !== lastRecord.sourcePosition ||
-      pin.sequence !== anchor.sequence ||
-      pin.eventId !== anchor.eventId ||
-      pin.digest !== anchor.digest ||
-      pin.sourceGeneration !== anchor.sourceGeneration ||
-      pin.schemaMarker !== anchor.schemaMarker ||
-      pin.sourcePosition !== anchor.sourcePosition
-    ) {
-      throw new RecoveryEvidenceError(
-        'Trusted head does not match the verified evidence log',
-      );
-    }
-    return {
-      records,
-      head: {
-        ...anchor,
-        eventType: lastRecord.eventType,
-        requestDigest: lastRecord.requestDigest,
-        writerCoverageDigest: lastRecord.writerCoverageDigest,
-      },
-    };
+    return verifyRecoveryEvidenceSnapshot(
+      recordsText,
+      anchorText,
+      pinText,
+      this.options.environmentId,
+      this.publicKey,
+      this.pinnedHeadPublicKey,
+    );
   }
 
   readVerifiedRecords(): Promise<SignedEvidenceRecord[]> {
     return this.withAppendLock(async () => (await this.readSnapshot()).records);
+  }
+
+  // Status lookups cannot acquire the append lock. During an append, a
+  // mismatched snapshot fails verification and can be read again by a retry.
+  async readVerifiedRecordsWithoutAppendLock(): Promise<
+    SignedEvidenceRecord[]
+  > {
+    return (await this.readSnapshot()).records;
   }
 
   async isIdentitySuppressed(
@@ -396,7 +357,7 @@ export class LocalRecoveryEvidenceStore {
       throw new RecoveryEvidenceError('Append signing key is unavailable');
     if (!this.options.pinnedHeadPrivateKey)
       throw new RecoveryEvidenceError('Pinned head signing key is unavailable');
-    validateInput(input);
+    validateRecoveryEvidenceInput(input);
     if (records.some((record) => record.eventId === input.eventId)) {
       throw new RecoveryEvidenceError(
         'Evidence event identifier already exists',
@@ -406,6 +367,7 @@ export class LocalRecoveryEvidenceStore {
       throw new RecoveryEvidenceError('Evidence environment does not match');
     if (
       current &&
+      input.sourceGeneration === current.sourceGeneration &&
       lsnValue(input.sourcePosition) < lsnValue(current.sourcePosition)
     ) {
       throw new RecoveryEvidenceError(
@@ -528,6 +490,138 @@ export class LocalRecoveryEvidenceStore {
   }
 }
 
+export function recoveryEvidenceInputOf(
+  record: SignedEvidenceRecord,
+): RecoveryEvidenceInput {
+  const {
+    evidenceVersion,
+    environmentId,
+    sequence,
+    previousDigest,
+    keyId,
+    digest,
+    signature,
+    ...input
+  } = record;
+  void [
+    evidenceVersion,
+    environmentId,
+    sequence,
+    previousDigest,
+    keyId,
+    digest,
+    signature,
+  ];
+  return input;
+}
+
+export function verifyRecoveryEvidenceSnapshot(
+  recordsText: string,
+  anchorText: string,
+  pinText: string,
+  environmentId: string,
+  publicKey: KeyObject,
+  pinnedHeadPublicKey: KeyObject,
+): VerifiedRecoverySnapshot {
+  const keyId = keyIdFor(publicKey);
+  const pinnedHeadKeyId = keyIdFor(pinnedHeadPublicKey);
+  if (
+    keyId === pinnedHeadKeyId ||
+    Buffer.byteLength(recordsText) > MAX_EVIDENCE_BYTES ||
+    Buffer.byteLength(anchorText) > MAX_HEAD_BYTES ||
+    Buffer.byteLength(pinText) > MAX_HEAD_BYTES
+  )
+    throw new RecoveryEvidenceError('Invalid evidence verification boundary');
+  if (!recordsText.endsWith('\n'))
+    throw new RecoveryEvidenceError(
+      'Evidence log has an incomplete final record',
+    );
+
+  const lines = recordsText.slice(0, -1).split('\n');
+  if (lines.length === 0 || lines.some((line) => line.length === 0))
+    throw new RecoveryEvidenceError('Evidence log is empty or malformed');
+
+  let previousDigest = ZERO_DIGEST;
+  const eventIds = new Set<string>();
+  const records: SignedEvidenceRecord[] = [];
+  let lastRecord: SignedEvidenceRecord | undefined;
+  for (let index = 0; index < lines.length; index += 1) {
+    const record = parseRecord(lines[index]);
+    if (
+      record.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
+      record.environmentId !== environmentId ||
+      record.sequence !== index + 1 ||
+      record.previousDigest !== previousDigest ||
+      record.keyId !== keyId ||
+      eventIds.has(record.eventId)
+    ) {
+      throw new RecoveryEvidenceError(
+        'Evidence sequence or identity is invalid',
+      );
+    }
+    eventIds.add(record.eventId);
+    const { digest, signature, ...body } = record;
+    validateRecoveryEvidenceInput(recoveryEvidenceInputOf(record));
+    const expectedDigest = digestDocument(body);
+    if (
+      digest !== expectedDigest ||
+      Buffer.from(signature, 'base64').toString('base64') !== signature ||
+      !verify(
+        null,
+        Buffer.from(digest, 'hex'),
+        publicKey,
+        Buffer.from(signature, 'base64'),
+      )
+    ) {
+      throw new RecoveryEvidenceError(
+        'Evidence signature or digest is invalid',
+      );
+    }
+    previousDigest = digest;
+    lastRecord = record;
+    records.push(record);
+  }
+
+  const anchor = parseHead(JSON.parse(anchorText) as unknown);
+  const pin = parseHead(JSON.parse(pinText) as unknown);
+  if (
+    !verifyDocument(anchor, publicKey) ||
+    !verifyDocument(pin, pinnedHeadPublicKey) ||
+    anchor.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
+    anchor.environmentId !== environmentId ||
+    anchor.keyId !== keyId ||
+    pin.evidenceVersion !== RECOVERY_EVIDENCE_VERSION ||
+    pin.environmentId !== environmentId ||
+    pin.keyId !== pinnedHeadKeyId ||
+    !lastRecord ||
+    anchor.sequence !== lastRecord.sequence ||
+    anchor.eventId !== lastRecord.eventId ||
+    anchor.digest !== lastRecord.digest ||
+    anchor.sourceGeneration !== lastRecord.sourceGeneration ||
+    anchor.schemaMarker !== lastRecord.schemaMarker ||
+    anchor.sourcePosition !== lastRecord.sourcePosition ||
+    pin.sequence !== anchor.sequence ||
+    pin.eventId !== anchor.eventId ||
+    pin.digest !== anchor.digest ||
+    pin.sourceGeneration !== anchor.sourceGeneration ||
+    pin.schemaMarker !== anchor.schemaMarker ||
+    pin.sourcePosition !== anchor.sourcePosition
+  ) {
+    throw new RecoveryEvidenceError(
+      'Trusted head does not match the verified evidence log',
+    );
+  }
+  return {
+    records,
+    head: {
+      ...anchor,
+      eventType: lastRecord.eventType,
+      requestDigest: lastRecord.requestDigest,
+      writerCoverageDigest: lastRecord.writerCoverageDigest,
+    },
+  };
+}
+
 async function readBoundedFile(path: string, limit: number): Promise<string> {
   const info = await lstat(path);
   if (
@@ -623,7 +717,9 @@ function parseHead(value: unknown): TrustedRecoveryHead {
   return head as TrustedRecoveryHead;
 }
 
-function validateInput(input: RecoveryEvidenceInput): void {
+export function validateRecoveryEvidenceInput(
+  input: RecoveryEvidenceInput,
+): void {
   const allowedKeys = new Set([
     'eventId',
     'eventType',
@@ -642,6 +738,7 @@ function validateInput(input: RecoveryEvidenceInput): void {
     'authorityEpoch',
     'identityRef',
     'suppressionUntil',
+    'recoveryBindingDigest',
   ]);
   if (Object.keys(input).some((key) => !allowedKeys.has(key)))
     throw new RecoveryEvidenceError(
@@ -667,6 +764,11 @@ function validateInput(input: RecoveryEvidenceInput): void {
   if (Number.isNaN(Date.parse(input.occurredAt)))
     throw new RecoveryEvidenceError('Evidence timestamp is invalid');
   lsnValue(input.sourcePosition);
+  if (
+    input.recoveryBindingDigest !== undefined &&
+    !/^[a-f0-9]{64}$/.test(input.recoveryBindingDigest)
+  )
+    throw new RecoveryEvidenceError('Recovery binding digest is invalid');
   for (const digest of [
     input.requestDigest,
     input.effectDigest,
@@ -717,7 +819,10 @@ function validateInput(input: RecoveryEvidenceInput): void {
   }
   if (
     input.authorityEpoch !== undefined &&
-    (!Number.isSafeInteger(input.authorityEpoch) || input.authorityEpoch < 0)
+    (typeof input.authorityEpoch === 'string'
+      ? !/^[1-9][0-9]{0,18}$/.test(input.authorityEpoch) ||
+        BigInt(input.authorityEpoch) > 9223372036854775807n
+      : !Number.isSafeInteger(input.authorityEpoch) || input.authorityEpoch < 0)
   ) {
     throw new RecoveryEvidenceError('Evidence authority epoch is invalid');
   }

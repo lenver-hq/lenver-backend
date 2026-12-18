@@ -3,7 +3,7 @@ import {
   ServiceUnavailableException,
   ValidationPipe,
 } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createHash, createHmac, randomBytes, randomUUID } from 'crypto';
 import { readFileSync } from 'fs';
 import type { NextFunction, Request, Response } from 'express';
@@ -114,7 +114,7 @@ describeDatabase('Identity V1 HTTP and PostgreSQL', () => {
     process.env.IDENTITY_DATABASE_URL = identityUrl.toString();
     identityPool = new Pool({ connectionString: process.env.IDENTITY_DATABASE_URL });
     writerFixture = createRecoveryWriterFixture(undefined, financialWriterKey);
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const module = await createHistoricalTestingModule({ imports: [AppModule] })
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(writerFixture.evidence)
       .overrideProvider(IdentityEmailDelivery)

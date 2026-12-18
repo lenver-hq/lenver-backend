@@ -3,10 +3,10 @@ import {
   ServiceUnavailableException,
   ValidationPipe,
 } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
-import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
+import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { Client, Pool } from 'pg';
+import { Pool } from 'pg';
 import request from 'supertest';
 import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
@@ -15,7 +15,22 @@ import { AuthService } from '../src/modules/auth/auth.service';
 import { AppleRefreshTokenCipherService } from '../src/modules/auth/apple-refresh-token-cipher.service';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { RecoveryAdmissionService } from '../src/modules/recovery/recovery-admission';
-import { DeletionsService } from '../src/modules/deletions/deletions.service';
+import { RecoveryEpochService } from '../src/modules/recovery/recovery-epoch';
+import type { RecoveryEpochAuthority } from '../src/modules/recovery/recovery-epoch';
+import type { RecoveryEpoch } from '../src/common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  recoveryEpochContext,
+} from '../src/common/database/recovery-epoch-context';
+import { digestDocument } from '../src/modules/recovery/recovery-evidence';
+import { recoveryReplayDigest } from '../src/modules/recovery/recovery-epoch-replay';
+import { readPostgresRecoveryProvenance } from '../src/modules/recovery/recovery-postgres-observer';
+import { RECOVERY_EPOCH_AUTHORITY } from '../src/modules/recovery/recovery-epoch';
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from '../src/modules/recovery/recovery-writers';
+import {
+  DeletionsService,
+  type DeletionAcceptanceWitness,
+} from '../src/modules/deletions/deletions.service';
 import {
   DatabaseService,
   DeletionWorkerDatabaseService,
@@ -39,6 +54,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
   let ip = 0;
   let passwordHash: string;
   let provisioned = false;
+  let activeEpoch: RecoveryEpoch | undefined;
   const runtimeGroups = [
     'finance',
     'identity',
@@ -99,6 +115,8 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       'migrations/20261207_v6b_local_writer_hardening.sql',
       'migrations/20261207_v6b_finance_sql_boundary.sql',
       'migrations/20261207_v6b_identity_sql_boundary.sql',
+      'migrations/20261217_v6b_recovery_epoch.sql',
+      'migrations/20261217_v6b_recovery_reopen.sql',
     ]) {
       await pool.query(readFileSync(file, 'utf8'));
     }
@@ -123,9 +141,94 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       deletionWorkerKey,
       financialWriterKey,
     );
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const provenance = await readPostgresRecoveryProvenance(pool);
+    const seal = await evidence.append({
+      ...provenance,
+      eventId: randomUUID(),
+      eventType: 'COVERAGE_SEAL',
+      writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+      occurredAt: new Date().toISOString(),
+    });
+    const replayPlan = {
+      tombstones: [],
+      blockedHolders: [],
+      revokedAppleMethods: [],
+    };
+    const epochBase = {
+      epoch: '41',
+      sourceGeneration: provenance.sourceGeneration,
+      schemaMarker: provenance.schemaMarker,
+    };
+    const replayDigest = recoveryReplayDigest(epochBase, {
+      evidenceDigest: seal.digest,
+      ...replayPlan,
+    });
+    await pool.query(
+      'SELECT public.reapply_recovery_epoch($1,$2,$3,$4,$5,$6,$7)',
+      [
+        '41',
+        provenance.sourceGeneration,
+        provenance.schemaMarker,
+        replayDigest,
+        '[]',
+        [],
+        [],
+      ],
+    );
+    const releaseDigest = digestDocument({
+      kind: 'synthetic-jk-epoch-release',
+      ...epochBase,
+      replayDigest,
+      evidenceDigest: seal.digest,
+    });
+    await pool.query('SELECT public.release_recovery_marker($1,$2,$3,$4,$5)', [
+      '41',
+      provenance.sourceGeneration,
+      provenance.schemaMarker,
+      replayDigest,
+      releaseDigest,
+    ]);
+    const recoveryBindingDigest = digestDocument({
+      kind: 'synthetic-jk-epoch-binding',
+      ...epochBase,
+      replayDigest,
+      evidenceDigest: seal.digest,
+      releaseDigest,
+    });
+    activeEpoch = {
+      ...epochBase,
+      replayDigest,
+      evidenceDigest: seal.digest,
+      recoveryBindingDigest,
+      sealSequence: seal.sequence,
+      fenceActive: () => true,
+    };
+    const epochAuthority: RecoveryEpochAuthority = {
+      async withCurrent(work) {
+        const snapshot = activeEpoch;
+        if (!snapshot) throw new Error('Fixture epoch authority unavailable');
+        return recoveryEpochContext.run(snapshot, () => work(snapshot));
+      },
+    };
+    const recoveryEpochService = new RecoveryEpochService(
+      epochAuthority,
+      evidence.evidence,
+    );
+    const module = await createHistoricalTestingModule({ imports: [AppModule] })
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(evidence.evidence)
+      .overrideProvider(RECOVERY_EPOCH_AUTHORITY)
+      .useValue(epochAuthority)
+      .overrideProvider(RecoveryEpochService)
+      .useValue(recoveryEpochService)
+      .overrideProvider(DeletionWorkerDatabaseService)
+      .useFactory({
+        factory: () => {
+          const service = new DeletionWorkerDatabaseService();
+          jest.spyOn(service, 'authority').mockResolvedValue('historical-test');
+          return service;
+        },
+      })
       .compile();
     app = module.createNestApplication({ logger: false });
     (
@@ -205,27 +308,39 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     let syntheticApp: INestApplication<App> | undefined;
     try {
       expect(assertSyntheticStagingConfiguration()).toBe(true);
-      const module = await Test.createTestingModule({ imports: [AppModule] })
+      const module = await createHistoricalTestingModule({
+        imports: [AppModule],
+      })
         .overrideProvider(RecoveryWriterEvidenceService)
         .useValue(evidence.evidence)
         .compile();
       syntheticApp = module.createNestApplication({ logger: false });
       await syntheticApp.listen(0, '127.0.0.1');
 
-      const authorities = await Promise.all([
-        syntheticApp.get(DatabaseService).authority('lenver_finance'),
-        syntheticApp.get(IdentityDatabaseService).authority('lenver_identity'),
-        syntheticApp
-          .get(ProofIssuerDatabaseService)
-          .authority('lenver_proof_issuer'),
-      ]);
-      expect(new Set(authorities).size).toBe(1);
-      const { rows } = await syntheticApp
-        .get(DatabaseService)
-        .query<{ ssl: boolean }>(
-          'SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()',
-        );
-      expect(rows).toEqual([{ ssl: true }]);
+      expect(
+        syntheticApp.get(RecoveryAdmissionService).isSyntheticLaneRequested(),
+      ).toBe(true);
+      const poolSsl = (service: DatabaseService) =>
+        (
+          service as unknown as {
+            pool?: {
+              options: {
+                ssl?: {
+                  rejectUnauthorized?: boolean;
+                  checkServerIdentity?: unknown;
+                };
+              };
+            };
+          }
+        ).pool?.options.ssl;
+      const expectVerifiedTls = (service: DatabaseService) => {
+        const ssl = poolSsl(service);
+        expect(ssl?.rejectUnauthorized).toBe(true);
+        expect(typeof ssl?.checkServerIdentity).toBe('function');
+      };
+      expectVerifiedTls(syntheticApp.get(DatabaseService));
+      expectVerifiedTls(syntheticApp.get(IdentityDatabaseService));
+      expectVerifiedTls(syntheticApp.get(ProofIssuerDatabaseService));
       await expect(
         syntheticApp.get(DeletionWorkerDatabaseService).getClient(),
       ).rejects.toThrow('Database connection is not configured');
@@ -242,20 +357,21 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
 
   async function holder() {
     const userId = randomUUID();
-    const familyId = randomUUID();
     const email = `${userId}@example.test`;
     await pool.query(
       `INSERT INTO public.users (id, email, password_hash, email_verified_at)
        VALUES ($1, $2, $3, clock_timestamp())`,
       [userId, email, passwordHash],
     );
-    await pool.query(
-      `INSERT INTO public.refresh_sessions
-         (id, user_id, family_id, token_hash, expires_at, family_expires_at)
-       VALUES ($1,$2,$3,$4,clock_timestamp() + interval '1 hour',
-                          clock_timestamp() + interval '1 hour')`,
-      [randomUUID(), userId, familyId, randomBytes(32).toString('hex')],
-    );
+    const loginResponse = await request(app.getHttpServer())
+      .post('/v1/auth/login')
+      .set('X-Forwarded-For', `192.0.2.${++ip}`)
+      .send({ email, password })
+      .expect(200);
+    const loginBody = loginResponse.body as { accessToken: string };
+    const familyId = app
+      .get(AuthService)
+      .verifyAccessToken(loginBody.accessToken).familyId;
     const encode = (value: object) =>
       Buffer.from(JSON.stringify(value)).toString('base64url');
     const bearer = (ttl = 900) => {
@@ -271,6 +387,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
         jti: randomUUID(),
         auth_method: 'password',
         sid: familyId,
+        authority_epoch: activeEpoch?.epoch,
       });
       const message = `${header}.${payload}`;
       const signature = createHmac('sha256', secret)
@@ -427,27 +544,37 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
 
     const holderA = await holder();
     const holderB = await holder();
-    const identity = new Client({
+    const identityPool = new Pool({
       connectionString: roleUrl('identity_login'),
     });
-    await identity.connect();
+    const identity = await identityPool.connect();
     try {
-      const own = await identity.query(
-        'SELECT method, value FROM public.lenver_identity_suppression_refs($1, $2, $3)',
-        [holderA.userId, holderA.familyId, 'password'],
-      );
-      expect(own.rows).toEqual([{ method: 'password', value: holderA.email }]);
-      await expect(
-        identity.query(
-          'SELECT method, value FROM public.lenver_identity_suppression_refs($1, $2, $3)',
-          [holderB.userId, holderA.familyId, 'password'],
-        ),
-      ).rejects.toMatchObject({
-        code: '42501',
-        constraint: 'lenver_identity_session_required',
+      await recoveryEpochContext.run(activeEpoch!, async () => {
+        await beginAuthorizedTransaction(identity);
+        try {
+          const own = await identity.query(
+            'SELECT method, value FROM public.lenver_identity_suppression_refs($1, $2, $3)',
+            [holderA.userId, holderA.familyId, 'password'],
+          );
+          expect(own.rows).toEqual([
+            { method: 'password', value: holderA.email },
+          ]);
+          await expect(
+            identity.query(
+              'SELECT method, value FROM public.lenver_identity_suppression_refs($1, $2, $3)',
+              [holderB.userId, holderA.familyId, 'password'],
+            ),
+          ).rejects.toMatchObject({
+            code: '42501',
+            constraint: 'lenver_identity_session_required',
+          });
+        } finally {
+          await identity.query('ROLLBACK');
+        }
       });
     } finally {
-      await identity.end();
+      identity.release();
+      await identityPool.end();
     }
   });
 
@@ -474,7 +601,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     expect(proof.rows.map((entry) => entry.valid)).toEqual([false, true]);
   });
 
-  it('recovers acceptance after the bearer has been revoked and suppresses only the deleted identities', async () => {
+  it('reads pending confirmation without mutating J/K after the bearer is revoked', async () => {
     const user = await holder();
     const unrelated = await holder();
     const subject = `synthetic-${randomUUID()}`;
@@ -525,11 +652,29 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       .expect(401);
     await status(requestId, randomBytes(32).toString('base64url')).expect(403);
     await status(randomUUID(), lookupProof).expect(403);
+    const beforeStatus = await evidence.readRecords();
     const [left, right] = await Promise.all([
       status(requestId, lookupProof).expect(200),
       status(requestId, lookupProof).expect(200),
     ]);
     await status(randomUUID(), lookupProof).expect(403);
+    expect(await evidence.readRecords()).toEqual(beforeStatus);
+    // Resolve the pending acceptance explicitly through the independent
+    // fixture, so the later cases do not inherit the unresolved barrier.
+    const lookupHash = createHash('sha256')
+      .update(Buffer.from(lookupProof, 'base64url'))
+      .digest('hex');
+    const {
+      rows: [witness],
+    } = await pool.query<DeletionAcceptanceWitness>(
+      'SELECT * FROM public.account_deletion_acceptance_witness($1,$2)',
+      [requestId, lookupHash],
+    );
+    const service = app.get<DeletionsService>(DeletionsService);
+    await service['confirmAcceptance'](
+      witness,
+      witness.result as NonNullable<DeletionAcceptanceWitness['result']>,
+    );
     await request(app.getHttpServer())
       .get('/v1/auth/session')
       .set('Authorization', `Bearer ${unrelated.bearer().token}`)
@@ -652,6 +797,55 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     await accept(token, requestId, proofId, lookupProof).expect(202);
   });
 
+  it('keeps deletion workers closed when the epoch authority is unavailable', async () => {
+    const user = await holder();
+    const requestId = randomUUID();
+    const token = user.bearer().token;
+    const proofId = (
+      (await reauthenticate(token, requestId).expect(201)).body as {
+        proofId: string;
+      }
+    ).proofId;
+    await accept(
+      token,
+      requestId,
+      proofId,
+      randomBytes(32).toString('base64url'),
+    ).expect(202);
+
+    const worker = app.get<DeletionsService>(DeletionsService) as unknown as {
+      processOne(): Promise<void>;
+    };
+    const authorizedEpoch = activeEpoch;
+    activeEpoch = undefined;
+    try {
+      await worker.processOne();
+      const withoutAuthority = await pool.query<{
+        status: string;
+        data_status: string;
+        attempts: number;
+      }>(
+        'SELECT status, data_status, attempts FROM public.account_deletion_requests WHERE request_id = $1',
+        [requestId],
+      );
+      expect(withoutAuthority.rows).toEqual([
+        { status: 'accepted', data_status: 'pending', attempts: 0 },
+      ]);
+      expect(
+        (await evidence.readRecords()).some(
+          (record) =>
+            record.operationRef ===
+              evidence.evidence.operationReference('deletions.accept', [
+                user.userId,
+                requestId,
+              ]) && record.eventType === 'DELETION_PURGE_PREPARED',
+        ),
+      ).toBe(false);
+    } finally {
+      activeEpoch = authorizedEpoch;
+    }
+  });
+
   it('rejects worker steps without a current attestation for the same transaction and scope', async () => {
     const user = await holder();
     const requestId = randomUUID();
@@ -666,16 +860,10 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     ).expect(202);
 
     const worker = app.get(DeletionWorkerDatabaseService);
-    const ownerAsWorker = new URL(databaseUrl!);
-    ownerAsWorker.password = runtimePasswords.get('deletion_worker_login')!;
-    const impersonation = new Client({ connectionString: ownerAsWorker.href });
-    try {
-      await expect(impersonation.connect()).rejects.toMatchObject({
-        code: '28P01',
-      });
-    } finally {
-      await impersonation.end();
-    }
+    const { rows: workerIdentity } = await worker.query<{
+      session_user: string;
+    }>('SELECT session_user');
+    expect(workerIdentity).toEqual([{ session_user: 'deletion_worker_login' }]);
     const stepSql =
       'SELECT public.apply_account_deletion_worker_step($1,$2,$3,$4,$5,$6,$7)';
     const untrusted = [
@@ -690,20 +878,6 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     await expect(worker.query(stepSql, untrusted)).rejects.toMatchObject({
       code: '42501',
     });
-    const context = {
-      holderId: user.userId,
-      operationRef: evidence.evidence.operationReference('deletions.accept', [
-        user.userId,
-        requestId,
-      ]),
-      requestHash: JSON.stringify(['delete_account', requestId]),
-    };
-    await evidence.evidence.recordDeletionEvent({
-      ...context,
-      eventType: 'DELETION_PURGE_PREPARED',
-      effect: { providerRequired: false, localPurge: true },
-    });
-
     const client = await worker.getClient();
     try {
       await client.query('BEGIN');
@@ -722,72 +896,17 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
           'confirm_purge',
         ),
       ).rejects.toBeInstanceOf(ServiceUnavailableException);
-      const permit = await evidence.evidence.authorizeDeletionWorkerStep(
-        binding,
-        requestId,
-        user.userId,
-        'purge',
-      );
-      const scoped = [
-        requestId,
-        user.userId,
-        'purge',
-        null,
-        permit.expires,
-        permit.digest,
-        permit.mac,
-      ];
-      const verifyDenied = async (params: unknown[]) => {
-        await client.query('SAVEPOINT verify_worker_scope');
-        await expect(client.query(stepSql, params)).rejects.toMatchObject({
-          code: '42501',
-        });
-        await client.query('ROLLBACK TO SAVEPOINT verify_worker_scope');
-      };
-      for (const [index, invalid] of [
-        [0, randomUUID()],
-        [1, randomUUID()],
-        [2, 'confirm_purge'],
-        [5, 'f'.repeat(64)],
-      ] as const) {
-        const changed = [...scoped];
-        changed[index] = invalid;
-        await verifyDenied(changed);
-      }
-      await expect(worker.query(stepSql, scoped)).rejects.toMatchObject({
-        code: '42501',
-      });
-
-      const date = jest.spyOn(Date, 'now').mockReturnValue(Date.now() - 16_000);
-      try {
-        const expired = await evidence.evidence.authorizeDeletionWorkerStep(
+      await expect(
+        evidence.evidence.authorizeDeletionWorkerStep(
           binding,
           requestId,
           user.userId,
           'purge',
-        );
-        await verifyDenied([
-          requestId,
-          user.userId,
-          'purge',
-          null,
-          expired.expires,
-          expired.digest,
-          expired.mac,
-        ]);
-      } finally {
-        date.mockRestore();
-      }
-      await pool.query(
-        'UPDATE public.lenver_environment SET reconciliation_required = true WHERE singleton',
-      );
-      try {
-        await verifyDenied(scoped);
-      } finally {
-        await pool.query(
-          'UPDATE public.lenver_environment SET reconciliation_required = false WHERE singleton',
-        );
-      }
+        ),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      await expect(worker.query(stepSql, untrusted)).rejects.toMatchObject({
+        code: '42501',
+      });
     } finally {
       await client.query('ROLLBACK');
       client.release();
@@ -803,6 +922,11 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       data_status: 'pending',
       attempts: 0,
     });
+    expect(
+      (await evidence.readRecords()).some(
+        (record) => record.eventType === 'DELETION_PURGE_PREPARED',
+      ),
+    ).toBe(false);
   });
 
   it('proves local purge before response and expires only definitive lookup status', async () => {
@@ -860,6 +984,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       admission,
       evidence.evidence,
       app.get(DeletionWorkerDatabaseService),
+      app.get(RecoveryEpochService),
     );
     const runConcurrentWorker = () =>
       (

@@ -1,7 +1,21 @@
+import type { KeyObject } from 'node:crypto';
+import { digestDocument } from './recovery-evidence';
+import {
+  REQUIRED_RECOVERY_INVENTORY_CLASSES,
+  verifyRecoveryInventory,
+  type InventoryCut,
+  type InventoryPosition,
+  type SignedRecoveryInventory,
+} from './recovery-inventory';
 import type { SignedDocument, SignedEvidenceRecord } from './recovery-evidence';
 
 export type RecoveryReconciliationState =
-  'PRESERVED' | 'CONFIRMED_LOST' | 'INCONCLUSIVE' | 'DIVERGENT';
+  | 'PRESERVED'
+  | 'LEGITIMATELY_REMOVED'
+  | 'REJECTED_NO_COMMIT'
+  | 'CONFIRMED_LOST'
+  | 'INCONCLUSIVE'
+  | 'DIVERGENT';
 
 export type RestoredRecoveryState = {
   requestDigest?: string;
@@ -27,22 +41,11 @@ export type RecoveryReconciliationResult = {
   reason: string;
 };
 
-export const REQUIRED_RECOVERY_INVENTORY_CLASSES = [
-  'accounts',
-  'financial_effects',
-  'intents',
-  'canonical_receipts',
-  'deletion_requests',
-  'tombstones',
-  'identities',
-  'sessions',
-  'provider_revocations',
-  'identity_suppression',
-].sort();
+export { REQUIRED_RECOVERY_INVENTORY_CLASSES } from './recovery-inventory';
 
 export type SignedRecoveryReconciliationManifest = SignedDocument & {
-  documentVersion: 1;
-  decision: 'RECONCILED';
+  documentVersion: 2;
+  decision: 'RECONCILING' | 'RECONCILED';
   environmentId: string;
   restoreId: string;
   sourceGeneration: string;
@@ -51,8 +54,8 @@ export type SignedRecoveryReconciliationManifest = SignedDocument & {
   evidenceSequence: number;
   evidenceDigest: string;
   observationDigest: string;
-  inventoryClasses: string[];
-  inventoryDigest: string;
+  referenceInventory: SignedRecoveryInventory;
+  destinationInventory: SignedRecoveryInventory;
   items: Array<{
     eventId: string;
     operationRef: string;
@@ -187,7 +190,7 @@ export function classifyRecoveryItem(
       restored.tombstonePresent === false &&
       input.absenceProven
     ) {
-      state = 'PRESERVED';
+      state = 'REJECTED_NO_COMMIT';
       reason = 'The rejection and absence of acceptance state match';
     } else {
       state = 'INCONCLUSIVE';
@@ -243,7 +246,7 @@ export function classifyRecoveryItem(
       restored?.deletionStatusPresent === false &&
       restored.tombstonePresent === true
     ) {
-      state = 'PRESERVED';
+      state = 'LEGITIMATELY_REMOVED';
       reason = 'The expired lookup is absent and its holder tombstone remains';
     } else {
       state = 'INCONCLUSIVE';
@@ -281,7 +284,7 @@ export function classifyRecoveryItem(
       restored?.dataPurged === true &&
       restored.tombstonePresent === true
     ) {
-      state = 'PRESERVED';
+      state = 'LEGITIMATELY_REMOVED';
       reason = 'Purged data remains absent and its tombstone is present';
     } else {
       state = 'INCONCLUSIVE';
@@ -332,7 +335,11 @@ export function classifyRecoveryItem(
     operationRef: evidence.operationRef ?? evidence.eventId,
     holderRef: evidence.holderRef,
     state,
-    blocked: state !== 'PRESERVED',
+    blocked: ![
+      'PRESERVED',
+      'LEGITIMATELY_REMOVED',
+      'REJECTED_NO_COMMIT',
+    ].includes(state),
     reason,
   };
 }
@@ -397,4 +404,194 @@ function classifyReservedIntent(
     };
   }
   return classifyRecoveryItem({ ...input, evidence: terminal });
+}
+
+export function reconcileRecoveryInventories(input: {
+  reference: SignedRecoveryInventory;
+  destination: SignedRecoveryInventory;
+  publicKey: KeyObject;
+  expectedCut: InventoryCut;
+  expectedDestination: InventoryPosition;
+}): {
+  environmentBlocked: boolean;
+  blockedHolders: string[];
+  findings: Array<RecoveryReconciliationResult & { dataset?: string }>;
+} {
+  const {
+    reference,
+    destination,
+    publicKey,
+    expectedCut,
+    expectedDestination,
+  } = input;
+  if (
+    !verifyRecoveryInventory(reference, publicKey) ||
+    !verifyRecoveryInventory(destination, publicKey) ||
+    reference.side !== 'reference' ||
+    destination.side !== 'destination' ||
+    reference.schemaDigest !== destination.schemaDigest ||
+    digestDocument(reference.cut) !== digestDocument(expectedCut) ||
+    digestDocument(destination.cut) !== digestDocument(expectedCut) ||
+    digestDocument(destination.observation) !==
+      digestDocument(expectedDestination)
+  ) {
+    return {
+      environmentBlocked: true,
+      blockedHolders: [],
+      findings: [
+        {
+          operationRef: 'inventory',
+          state: 'INCONCLUSIVE',
+          blocked: true,
+          reason:
+            'Inventory integrity, coverage or provenance could not be verified',
+        },
+      ],
+    };
+  }
+
+  const findings: Array<RecoveryReconciliationResult & { dataset: string }> =
+    [];
+  for (const name of REQUIRED_RECOVERY_INVENTORY_CLASSES) {
+    for (const [dataset, source] of Object.entries(
+      reference.classes[name].datasets,
+    )) {
+      const target = new Map(
+        destination.classes[name].datasets[dataset].rows.map((row) => [
+          row.rowRef,
+          row,
+        ]),
+      );
+      for (const row of source.rows) {
+        const restored = target.get(row.rowRef);
+        target.delete(row.rowRef);
+        const state = !restored
+          ? row.pending
+            ? 'INCONCLUSIVE'
+            : 'CONFIRMED_LOST'
+          : row.holderRef !== restored.holderRef ||
+              row.digest !== restored.digest ||
+              row.pending !== restored.pending
+            ? 'DIVERGENT'
+            : row.pending
+              ? 'INCONCLUSIVE'
+              : 'PRESERVED';
+        if (state === 'PRESERVED') continue;
+        findings.push({
+          dataset,
+          operationRef: row.rowRef,
+          holderRef:
+            restored && row.holderRef !== restored.holderRef
+              ? undefined
+              : (row.holderRef ?? undefined),
+          state,
+          blocked: true,
+          reason: !restored
+            ? 'Reference row is absent from the destination'
+            : state === 'DIVERGENT'
+              ? 'Destination row differs from the reference'
+              : 'The operation or authority remains inconclusive',
+        });
+      }
+      for (const row of target.values()) {
+        findings.push({
+          dataset,
+          operationRef: row.rowRef,
+          holderRef: row.holderRef ?? undefined,
+          state: 'DIVERGENT',
+          blocked: true,
+          reason: 'Destination row has no counterpart at the reference cut',
+        });
+      }
+    }
+  }
+  return {
+    environmentBlocked: findings.some((item) => !item.holderRef),
+    blockedHolders: [
+      ...new Set(
+        findings.flatMap((item) => (item.holderRef ? [item.holderRef] : [])),
+      ),
+    ].sort(),
+    findings,
+  };
+}
+
+/** Evaluate signed collector results against the exact independently verified J/K prefix. */
+export function reconcileRecoveryEventLinks(
+  reference: SignedRecoveryInventory,
+  destination: SignedRecoveryInventory,
+  records: readonly SignedEvidenceRecord[],
+): Array<RecoveryReconciliationResult & { eventId: string }> {
+  const source = new Map(
+    reference.eventLinks.map((link) => [link.eventId, link]),
+  );
+  const target = new Map(
+    destination.eventLinks.map((link) => [link.eventId, link]),
+  );
+  const expected = records.filter(
+    (record) => record.eventType !== 'COVERAGE_SEAL',
+  );
+  if (source.size !== expected.length || target.size !== expected.length)
+    return [
+      {
+        eventId: 'inventory-coverage',
+        operationRef: 'inventory-coverage',
+        state: 'INCONCLUSIVE',
+        blocked: true,
+        reason: 'Event link coverage does not match the verified watermark',
+      },
+    ];
+
+  return expected.map((record) => {
+    const origin = source.get(record.eventId);
+    const restored = target.get(record.eventId);
+    const holder = record.holderRef ?? null;
+    let state: RecoveryReconciliationState;
+    const expectedOutcome = (value: RecoveryReconciliationState) =>
+      value === 'PRESERVED' ||
+      value === 'LEGITIMATELY_REMOVED' ||
+      value === 'REJECTED_NO_COMMIT';
+    if (
+      !origin ||
+      !restored ||
+      origin.eventDigest !== record.digest ||
+      restored.eventDigest !== record.digest ||
+      origin.holderRef !== holder ||
+      restored.holderRef !== holder
+    ) {
+      state = 'DIVERGENT';
+    } else if (origin.state === 'DIVERGENT' || restored.state === 'DIVERGENT') {
+      state = 'DIVERGENT';
+    } else if (
+      origin.state === 'REJECTED_NO_COMMIT' &&
+      restored.state === 'REJECTED_NO_COMMIT'
+    ) {
+      state = 'REJECTED_NO_COMMIT';
+    } else if (
+      expectedOutcome(origin.state) &&
+      restored.state === 'LEGITIMATELY_REMOVED'
+    ) {
+      state = 'LEGITIMATELY_REMOVED';
+    } else if (
+      origin.state === 'LEGITIMATELY_REMOVED' &&
+      restored.state === 'LEGITIMATELY_REMOVED'
+    ) {
+      state = 'LEGITIMATELY_REMOVED';
+    } else if (origin.state !== 'PRESERVED') {
+      state = 'INCONCLUSIVE';
+    } else {
+      state = restored.state;
+    }
+    return {
+      eventId: record.eventId,
+      operationRef: record.operationRef ?? record.eventId,
+      holderRef: record.holderRef,
+      state,
+      blocked: !expectedOutcome(state),
+      reason:
+        state === 'PRESERVED'
+          ? 'Both snapshots independently match the event'
+          : 'The verified event lacks a compatible link in both snapshots',
+    };
+  });
 }

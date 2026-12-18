@@ -1,4 +1,12 @@
-import type { SignedEvidenceRecord } from './recovery-evidence';
+import {
+  canonicalJson,
+  hmacRecoveryReference,
+  type SignedEvidenceRecord,
+} from './recovery-evidence';
+import {
+  linkRecoveryEvents,
+  type RecoverySnapshotRow,
+} from './recovery-event-links';
 import { classifyRecoveryItem } from './recovery-reconciliation';
 
 describe('classifyRecoveryItem', () => {
@@ -306,7 +314,7 @@ describe('classifyRecoveryItem', () => {
         coverageComplete: true,
         absenceProven,
       }).state;
-    expect(classify(false, true)).toBe('PRESERVED');
+    expect(classify(false, true)).toBe('REJECTED_NO_COMMIT');
     expect(classify(false, false)).toBe('INCONCLUSIVE');
     expect(classify(true, true)).toBe('DIVERGENT');
   });
@@ -335,7 +343,7 @@ describe('classifyRecoveryItem', () => {
           coverageComplete: true,
           absenceProven: false,
         }).state;
-      expect(classify(false, terminal)).toBe('PRESERVED');
+      expect(classify(false, terminal)).toBe('LEGITIMATELY_REMOVED');
       expect(
         classify(false, { ...terminal, holderRef: 'another-holder' }),
       ).toBe('INCONCLUSIVE');
@@ -372,3 +380,148 @@ function record(eventType: string): SignedEvidenceRecord {
     signature: 'c2ln',
   };
 }
+
+describe('links to immutable financial effects', () => {
+  const key = Buffer.alloc(32, 7);
+  const holder = 'holder';
+  const intentKey = 'operation-key';
+  const requestHash = 'a'.repeat(64);
+  const hmac = (value: string) => hmacRecoveryReference(value, key);
+  const digest = (value: unknown) => hmac(canonicalJson(value));
+  const row = (
+    dataset: string,
+    data: Record<string, unknown>,
+  ): RecoverySnapshotRow => ({ dataset, rowRef: dataset, holder, data });
+  const posted = '2026-12-17T00:00:00.123456Z';
+  const receipt = {
+    id: 'effect-id',
+    accountId: 'account',
+    authorId: holder,
+    transactionId: 'movement',
+    action: 'correct',
+    reason: 'synthetic',
+    revision: '7',
+    createdAt: posted,
+  };
+  const reservation: SignedEvidenceRecord = {
+    ...record('INTENT_RESERVED'),
+    operationRef: `mvp.audit.confirm:${intentKey}`,
+    holderRef: hmac(holder),
+    requestDigest: hmac(requestHash),
+    previousRevision: undefined,
+    revision: undefined,
+    receiptDigest: undefined,
+    effectDigest: undefined,
+  };
+  const terminal: SignedEvidenceRecord = {
+    ...reservation,
+    eventId: 'terminal',
+    eventType: 'EFFECT_COMMITTED',
+    sequence: 2,
+    previousRevision: '6',
+    revision: '7',
+    receiptDigest: digest(receipt),
+    effectDigest: digest({
+      id: receipt.id,
+      accountId: receipt.accountId,
+      targetId: receipt.transactionId,
+      action: receipt.action,
+      previousRevision: '6',
+      revision: '7',
+    }),
+  };
+  const canonical = row('idempotency_keys', {
+    idempotency_key: intentKey,
+    response: receipt,
+    request_hash: requestHash,
+    user_id: holder,
+  });
+  const anchor = row('mvp_protected_receipt_anchors', {
+    intent: intentKey,
+    effect_id: receipt.id,
+    request_hash: requestHash,
+    terms: null,
+  });
+  const changed = row('mvp_movement_versions', {
+    id: receipt.id,
+    account_id: receipt.accountId,
+    transaction_id: receipt.transactionId,
+    mvp_write_key: intentKey,
+    mvp_revision: '7',
+    created_at: posted,
+    reason: receipt.reason,
+    action: receipt.action,
+  });
+  const assess = (
+    rows: RecoverySnapshotRow[],
+    events = [reservation, terminal],
+  ) =>
+    linkRecoveryEvents(events, rows, key, new Map()).map((link) => link.state);
+
+  it('corroborates a pre-binding audit receipt using its retained anchor and immutable revision', () => {
+    expect(assess([canonical, anchor, changed])).toEqual([
+      'PRESERVED',
+      'PRESERVED',
+    ]);
+    expect(assess([canonical, changed])).toEqual(['DIVERGENT', 'DIVERGENT']);
+    expect(
+      assess([
+        canonical,
+        anchor,
+        { ...changed, data: { ...changed.data, mvp_revision: '8' } },
+      ]),
+    ).toEqual(['DIVERGENT', 'DIVERGENT']);
+  });
+
+  it('blocks ambiguous terminals and multiple receipts for one effect', () => {
+    expect(
+      assess(
+        [canonical, anchor, changed],
+        [
+          reservation,
+          terminal,
+          { ...terminal, eventId: 'second-terminal', sequence: 3 },
+        ],
+      ),
+    ).toEqual(['DIVERGENT', 'DIVERGENT', 'DIVERGENT']);
+    expect(
+      assess([
+        canonical,
+        anchor,
+        changed,
+        {
+          ...canonical,
+          rowRef: 'duplicate',
+          data: { ...canonical.data, idempotency_key: 'other' },
+        },
+      ]),
+    ).toEqual(['DIVERGENT', 'DIVERGENT']);
+  });
+
+  it('requires durable closure and absence of receipts for a no-effect terminal', () => {
+    const closed: SignedEvidenceRecord = {
+      ...reservation,
+      eventId: 'closed',
+      eventType: 'INTENT_CLOSED_NO_EFFECT',
+      sequence: 2,
+    };
+    const intent = row('mvp_write_intents', {
+      intent_key: intentKey,
+      operation: 'mvp.audit.confirm',
+      request_hash: requestHash,
+      status: 'closed_no_effect',
+    });
+    expect(assess([intent], [reservation, closed])).toEqual([
+      'PRESERVED',
+      'PRESERVED',
+    ]);
+    expect(assess([], [reservation, closed])).toEqual([
+      'INCONCLUSIVE',
+      'INCONCLUSIVE',
+    ]);
+    expect(assess([intent, canonical], [reservation, closed])).toEqual([
+      'DIVERGENT',
+      'DIVERGENT',
+    ]);
+  });
+});

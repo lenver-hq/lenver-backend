@@ -147,6 +147,34 @@ describe('synthetic staging policy', () => {
     );
   });
 
+  it('maps the authorized SSL mode to explicit node-postgres TLS options', async () => {
+    enableLane();
+    setRuntimeUrls();
+    const verified = new DatabaseService();
+    const verifiedPool = verified as unknown as {
+      pool: { options: { ssl?: { rejectUnauthorized?: boolean } } };
+    };
+    expect(verifiedPool.pool.options.ssl).toEqual({ rejectUnauthorized: true });
+    await verified.onModuleDestroy();
+
+    process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET =
+      'postgresql://staging.example.test:5432/lenver?sslmode=require';
+    process.env.DATABASE_URL =
+      'postgresql://finance:finance-test@staging.example.test:5432/lenver?sslmode=require';
+    process.env.IDENTITY_DATABASE_URL =
+      'postgresql://identity:identity-test@staging.example.test:5432/lenver?sslmode=require';
+    process.env.PROOF_ISSUER_DATABASE_URL =
+      'postgresql://proof:proof-test@staging.example.test:5432/lenver?sslmode=require';
+    const encrypted = new DatabaseService();
+    const encryptedPool = encrypted as unknown as {
+      pool: { options: { ssl?: { rejectUnauthorized?: boolean } } };
+    };
+    expect(encryptedPool.pool.options.ssl).toEqual({
+      rejectUnauthorized: false,
+    });
+    await encrypted.onModuleDestroy();
+  });
+
   it('does not create a default PostgreSQL pool for the disabled deletion worker', async () => {
     enableLane();
     setRuntimeUrls();

@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 
 set -euo pipefail
+umask 077
+
+FOCUSED_V6B_ONLY=0
+if [[ "${1:-}" == "--v6b-schema-readiness" ]]; then
+  FOCUSED_V6B_ONLY=1
+elif [[ $# -gt 0 ]]; then
+  printf 'Usage: bash scripts/verify-compatibility.sh [--v6b-schema-readiness]\n' >&2
+  exit 2
+fi
 
 BACKEND_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IOS_ROOT="${LENVER_IOS_ROOT:-$(cd "${BACKEND_ROOT}/../lenver-ios" 2>/dev/null && pwd || true)}"
@@ -8,7 +17,6 @@ DOCS_ROOT="${LENVER_DOCS_ROOT:-$(cd "${BACKEND_ROOT}/../lenver-docs" 2>/dev/null
 TEMP_BASE="${TMPDIR:-/tmp}"
 TEMP_ROOT="$(mktemp -d "${TEMP_BASE%/}/lenver-compat.XXXXXX")"
 PGDATA="${TEMP_ROOT}/data"
-SOCKET_DIR="${TEMP_ROOT}/socket"
 DB_SUPERUSER="$(id -un)"
 CURRENT_STEP="initialization"
 HARNESS_STARTED_EPOCH="$(date +%s)"
@@ -31,9 +39,16 @@ fail() {
   exit 1
 }
 
-for command_name in node npm initdb pg_ctl psql pg_dump createdb python3 git xcodebuild xcrun diff; do
+for command_name in node initdb pg_ctl psql pg_dump createdb pg_isready python3 diff; do
   command -v "$command_name" >/dev/null 2>&1 || fail "$command_name is required."
 done
+if [[ "$FOCUSED_V6B_ONLY" != 1 ]]; then
+  for command_name in npm git xcodebuild xcrun; do
+    command -v "$command_name" >/dev/null 2>&1 || fail "$command_name is required."
+  done
+else
+  command -v openssl >/dev/null 2>&1 || fail "openssl is required."
+fi
 
 case "$TEMP_ROOT" in
   "${TEMP_BASE%/}/lenver-compat."*) ;;
@@ -62,9 +77,32 @@ run_step() {
   fi
 }
 
-cd "$BACKEND_ROOT"
-mkdir -p "$SOCKET_DIR"
+create_tls_ca() {
+  local prefix="$1" common_name="$2"
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 1 \
+    -subj "/CN=${common_name}" \
+    -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -out "${prefix}.pem" -keyout "${prefix}-key.pem" >/dev/null 2>&1
+}
 
+create_tls_server_certificate() {
+  local prefix="$1" ca_prefix="$2"
+  openssl req -new -newkey rsa:2048 -nodes -sha256 \
+    -subj '/CN=localhost' -keyout "${prefix}-key.pem" -out "${prefix}.csr" >/dev/null 2>&1
+  printf '%s\n' \
+    'basicConstraints=critical,CA:FALSE' \
+    'keyUsage=critical,digitalSignature,keyEncipherment' \
+    'extendedKeyUsage=serverAuth' \
+    'subjectAltName=DNS:localhost' >"${prefix}.ext"
+  openssl x509 -req -in "${prefix}.csr" -CA "${ca_prefix}.pem" \
+    -CAkey "${ca_prefix}-key.pem" -CAcreateserial -out "${prefix}.pem" \
+    -days 1 -sha256 -extfile "${prefix}.ext" >/dev/null 2>&1
+  chmod 600 "${prefix}-key.pem" "${prefix}.pem"
+}
+
+cd "$BACKEND_ROOT"
+if [[ "$FOCUSED_V6B_ONLY" != 1 ]]; then
 CURRENT_STEP="backend unit tests"
 run_step "$CURRENT_STEP" npm test -- --runInBand
 CURRENT_STEP="backend production build"
@@ -150,8 +188,9 @@ if [[ "${VALIDATE_NODE24_DOCKER:-0}" == "1" ]]; then
   [[ "$DOCKER_NODE_VERSION" == v24.* ]] || fail "Expected Node.js 24 in the Docker image, found $DOCKER_NODE_VERSION."
   DOCKER_NODE24_STATUS="passed"
 fi
+fi
 
-SCHEMA_VERSION="$(node -p "require('./dist/common/database/schema-compatibility').COMPATIBILITY_SCHEMA_VERSION")"
+SCHEMA_VERSION="$(node -e "const s=require('fs').readFileSync('src/common/database/schema-compatibility.ts','utf8');process.stdout.write(s.match(/COMPATIBILITY_SCHEMA_VERSION = '([^']+)'/)[1])")"
 [[ "$SCHEMA_VERSION" == "20261205_v6a_coordinated_deletion" ]] || fail "Unexpected API schema compatibility version: $SCHEMA_VERSION"
 
 CURRENT_STEP="starting isolated PostgreSQL"
@@ -160,7 +199,20 @@ initdb --no-locale --encoding=UTF8 --auth-local=trust --auth-host=trust --userna
   cat "${TEMP_ROOT}/initdb.log" >&2
   fail "Could not initialize the disposable PostgreSQL cluster."
 }
-pg_ctl -D "$PGDATA" -l "${TEMP_ROOT}/postgres.log" -o "-c listen_addresses=127.0.0.1 -p ${PGPORT} -k ${SOCKET_DIR}" --wait start >"${TEMP_ROOT}/pg-start.log" 2>&1 || {
+PG_OPTIONS="-c listen_addresses=localhost -c unix_socket_directories='' -p ${PGPORT} -c max_connections=32 -c shared_buffers=32MB -c work_mem=4MB"
+if [[ "$FOCUSED_V6B_ONLY" == 1 ]]; then
+  TRUSTED_CA_PREFIX="${TEMP_ROOT}/trusted-ca"
+  UNTRUSTED_CA_PREFIX="${TEMP_ROOT}/untrusted-ca"
+  create_tls_ca "$TRUSTED_CA_PREFIX" 'Lenver V6B TLS trusted test CA'
+  create_tls_server_certificate "${TEMP_ROOT}/trusted-server" "$TRUSTED_CA_PREFIX"
+  create_tls_ca "$UNTRUSTED_CA_PREFIX" 'Lenver V6B TLS untrusted test CA'
+  create_tls_server_certificate "${TEMP_ROOT}/untrusted-server" "$UNTRUSTED_CA_PREFIX"
+  cp "${TEMP_ROOT}/trusted-server.pem" "${PGDATA}/server.crt"
+  cp "${TEMP_ROOT}/trusted-server-key.pem" "${PGDATA}/server.key"
+  chmod 600 "${PGDATA}/server.crt" "${PGDATA}/server.key"
+  PG_OPTIONS+=" -c ssl=on -c ssl_min_protocol_version=TLSv1.2"
+fi
+pg_ctl -D "$PGDATA" -l "${TEMP_ROOT}/postgres.log" -o "$PG_OPTIONS" --wait start >"${TEMP_ROOT}/pg-start.log" 2>&1 || {
   cat "${TEMP_ROOT}/pg-start.log" >&2
   cat "${TEMP_ROOT}/postgres.log" >&2
   fail "Could not start the disposable PostgreSQL cluster."
@@ -169,11 +221,11 @@ pg_ctl -D "$PGDATA" -l "${TEMP_ROOT}/postgres.log" -o "-c listen_addresses=127.0
 psql_db() {
   local database="$1"
   shift
-  psql -X --no-password -v ON_ERROR_STOP=1 -h "$SOCKET_DIR" -p "$PGPORT" -U "$DB_SUPERUSER" -d "$database" "$@"
+  psql -X --no-password -v ON_ERROR_STOP=1 -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" -d "$database" "$@"
 }
 
 create_db() {
-  createdb -h "$SOCKET_DIR" -p "$PGPORT" -U "$DB_SUPERUSER" "$1"
+  createdb -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" "$1"
 }
 
 POSTGRES_VERSION="$(psql_db postgres -Atc 'SHOW server_version')"
@@ -281,14 +333,42 @@ for migration in \
   psql_db lenver_upgrade_test -f "$migration" >/dev/null
 done
 
+psql_db lenver_upgrade_test -f test/fixtures/compatibility/v6b-legacy-session-seed.sql >/dev/null
+psql_db postgres -c "CREATE ROLE schema_preflight_login LOGIN; GRANT lenver_finance TO schema_preflight_login;" >/dev/null
+createdb -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" \
+  --template=lenver_upgrade_test lenver_legacy_schema_test
+createdb -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" \
+  --template=lenver_upgrade_test lenver_partial_schema_test
+psql_db lenver_partial_schema_test -f migrations/20261217_v6b_recovery_epoch.sql >/dev/null
+
+for migration in \
+  migrations/20261217_v6b_recovery_epoch.sql \
+  migrations/20261217_v6b_recovery_reopen.sql; do
+  psql_db lenver_bootstrap_test -f "$migration" >/dev/null
+  psql_db lenver_upgrade_test -f "$migration" >/dev/null
+done
+
+CURRENT_STEP="historical receipt and effect preservation after V6B migrations"
+psql_db lenver_upgrade_test -f test/fixtures/compatibility/v6b-legacy-receipt-preserved.sql >/dev/null
+printf 'PASS: V6B epoch and reopen migrations preserve the upgraded historical effect and receipt.\n'
+psql_db lenver_upgrade_test -f test/fixtures/compatibility/v6b-legacy-authority-invalidated.sql >/dev/null
+printf 'PASS: V6B epoch migration invalidates the active pre-upgrade session.\n'
+
+CURRENT_STEP="old, partial and complete V6B schema preflight"
+TEST_RECOVERY_SCHEMA_OLD_DATABASE_URL="postgresql://schema_preflight_login@127.0.0.1:${PGPORT}/lenver_legacy_schema_test" \
+TEST_RECOVERY_SCHEMA_EPOCH_ONLY_DATABASE_URL="postgresql://schema_preflight_login@127.0.0.1:${PGPORT}/lenver_partial_schema_test" \
+TEST_RECOVERY_SCHEMA_COMPLETE_DATABASE_URL="postgresql://schema_preflight_login@127.0.0.1:${PGPORT}/lenver_upgrade_test" \
+  run_step "$CURRENT_STEP" node_modules/.bin/jest --config ./test/jest-integration.json \
+    --runInBand --runTestsByPath test/recovery-schema-preflight.integration-spec.ts
+
 CURRENT_STEP="clean and upgraded schema structural comparison"
 run_step "clean schema catalog dump" pg_dump \
   --schema-only --no-owner --no-privileges --schema=public \
-  -h "$SOCKET_DIR" -p "$PGPORT" -U "$DB_SUPERUSER" \
+  -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" \
   --file="${TEMP_ROOT}/clean-schema.sql" lenver_bootstrap_test
 run_step "upgraded schema catalog dump" pg_dump \
   --schema-only --no-owner --no-privileges --schema=public \
-  -h "$SOCKET_DIR" -p "$PGPORT" -U "$DB_SUPERUSER" \
+  -h localhost -p "$PGPORT" -U "$DB_SUPERUSER" \
   --file="${TEMP_ROOT}/upgraded-schema.sql" lenver_upgrade_test
 sed -E '/^\\(un)?restrict [[:alnum:]]+$/d' "${TEMP_ROOT}/clean-schema.sql" >"${TEMP_ROOT}/clean-schema-normalized.sql"
 sed -E '/^\\(un)?restrict [[:alnum:]]+$/d' "${TEMP_ROOT}/upgraded-schema.sql" >"${TEMP_ROOT}/upgraded-schema-normalized.sql"
@@ -305,15 +385,59 @@ UPGRADED_SCHEMA_SHA256="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(o
 SCHEMA_PARITY_STATUS="passed"
 printf 'PASS: clean and upgraded catalogs match exactly (%s); %s\n' "$CLEAN_SCHEMA_SHA256" "$CLEAN_SCHEMA_OBJECT_COUNTS"
 
-CURRENT_STEP="existing PostgreSQL integration suite"
-create_db lenver_compatibility_test
-TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_compatibility_test" \
-  run_step "$CURRENT_STEP" npm run test:integration
+if [[ "$FOCUSED_V6B_ONLY" == 1 ]]; then
+  CURRENT_STEP="normal HTTP composition and synthetic recovery lane"
+  run_step "$CURRENT_STEP" node ./node_modules/jest/bin/jest.js \
+    --config ./test/jest-e2e.json --runInBand \
+    --runTestsByPath test/recovery-composition.e2e-spec.ts \
+    --cacheDirectory "${TEMP_ROOT}/jest-cache"
 
-CURRENT_STEP="upgraded-schema API and readiness integration"
-TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_upgrade_test" \
-  run_step "$CURRENT_STEP" npm run test:compatibility-upgrade
-UPGRADED_INTEGRATION_STATUS="passed"
+  run_tls_case() {
+    local expectation="$1" connection_url="$2"
+    CURRENT_STEP="PostgreSQL pool TLS ${expectation}"
+    TEST_TLS_DATABASE_URL="$connection_url" \
+    TEST_TLS_EXPECTATION="$expectation" \
+    NODE_EXTRA_CA_CERTS="${TRUSTED_CA_PREFIX}.pem" \
+      run_step "$CURRENT_STEP" node ./node_modules/jest/bin/jest.js \
+        --config ./test/jest-integration.json --runInBand \
+        --runTestsByPath test/database-pool-tls.integration-spec.ts \
+        --cacheDirectory "${TEMP_ROOT}/jest-cache"
+  }
+
+  TLS_MATCHING_URL="postgresql://${DB_SUPERUSER}@localhost:${PGPORT}/postgres?sslmode=verify-full"
+  TLS_MISMATCHED_HOST_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/postgres?sslmode=verify-full"
+  run_tls_case accept "$TLS_MATCHING_URL"
+  run_tls_case reject "$TLS_MISMATCHED_HOST_URL"
+
+  pg_ctl -D "$PGDATA" --mode=fast --wait stop >/dev/null
+  cp "${TEMP_ROOT}/untrusted-server.pem" "${PGDATA}/server.crt"
+  cp "${TEMP_ROOT}/untrusted-server-key.pem" "${PGDATA}/server.key"
+  chmod 600 "${PGDATA}/server.crt" "${PGDATA}/server.key"
+  pg_ctl -D "$PGDATA" -l "${TEMP_ROOT}/postgres.log" -o "$PG_OPTIONS" --wait start \
+    >"${TEMP_ROOT}/pg-untrusted-start.log" 2>&1 || {
+    cat "${TEMP_ROOT}/pg-untrusted-start.log" >&2
+    cat "${TEMP_ROOT}/postgres.log" >&2
+    fail "Could not restart disposable PostgreSQL with the untrusted certificate."
+  }
+  psql_db postgres -Atc 'SELECT 1' >/dev/null
+  run_tls_case reject "$TLS_MATCHING_URL"
+
+  printf 'PASS: focused V6B schema, readiness, synthetic lane and TLS validation completed.\n'
+else
+  CURRENT_STEP="existing PostgreSQL integration suite"
+  create_db lenver_compatibility_test
+  TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_compatibility_test" \
+    run_step "$CURRENT_STEP" npm run test:integration
+
+  CURRENT_STEP="upgraded-schema API and readiness integration"
+  TEST_DATABASE_URL="postgresql://${DB_SUPERUSER}@127.0.0.1:${PGPORT}/lenver_upgrade_test" \
+    run_step "$CURRENT_STEP" npm run test:compatibility-upgrade
+  UPGRADED_INTEGRATION_STATUS="passed"
+fi
+
+if [[ "$FOCUSED_V6B_ONLY" == 1 ]]; then
+  exit 0
+fi
 
 CURRENT_STEP="compatibility provenance manifest"
 COMPATIBILITY_SCHEMA_VERSION="$SCHEMA_VERSION" \
@@ -391,6 +515,8 @@ const migrationNames = [
   'migrations/20261207_v6b_local_writer_hardening.sql',
   'migrations/20261207_v6b_finance_sql_boundary.sql',
   'migrations/20261207_v6b_identity_sql_boundary.sql',
+  'migrations/20261217_v6b_recovery_epoch.sql',
+  'migrations/20261217_v6b_recovery_reopen.sql',
 ];
 const manifest = {
   formatVersion: 1,
@@ -442,7 +568,7 @@ const manifest = {
     docs: repository(docs),
   },
   fileSha256: {
-    backend: hashFiles(backend, ['Dockerfile', 'package-lock.json', 'db.sql', 'openapi.yaml', 'scripts/verify-compatibility.sh', 'src/app.controller.ts', 'src/app.controller.spec.ts', 'src/common/database/database.service.ts', 'src/common/database/schema-compatibility.ts', 'test/app.e2e-spec.ts', 'test/compatibility-upgrade.spec.ts', 'test/jest-upgrade.json', 'test/fixtures/compatibility/legacy-data.sql', 'test/fixtures/compatibility/bootstrap-invariants.sql', 'test/fixtures/compatibility/missing-schema-marker.sql', 'test/fixtures/compatibility/upgrade-account.sql', 'test/fixtures/compatibility/upgrade-assertions.sql', 'test/fixtures/compatibility/restricted-runtime.sql']),
+    backend: hashFiles(backend, ['Dockerfile', 'package-lock.json', 'db.sql', 'openapi.yaml', 'scripts/verify-compatibility.sh', 'scripts/device-development.sh', 'src/app.controller.ts', 'src/app.controller.spec.ts', 'src/common/database/database.service.ts', 'src/common/database/schema-compatibility.ts', 'test/app.e2e-spec.ts', 'test/recovery-composition.e2e-spec.ts', 'test/database-pool-tls.integration-spec.ts', 'test/recovery-schema-preflight.integration-spec.ts', 'test/compatibility-upgrade.spec.ts', 'test/jest-upgrade.json', 'test/fixtures/compatibility/legacy-data.sql', 'test/fixtures/compatibility/bootstrap-invariants.sql', 'test/fixtures/compatibility/missing-schema-marker.sql', 'test/fixtures/compatibility/upgrade-account.sql', 'test/fixtures/compatibility/upgrade-assertions.sql', 'test/fixtures/compatibility/v6b-legacy-receipt-preserved.sql', 'test/fixtures/compatibility/v6b-legacy-session-seed.sql', 'test/fixtures/compatibility/v6b-legacy-authority-invalidated.sql', 'test/fixtures/compatibility/restricted-runtime.sql']),
     recovery: hashFiles(backend, [
       'src/modules/recovery/recovery-admission.ts',
       'src/modules/recovery/recovery-evidence.ts',

@@ -1,7 +1,7 @@
 import { recoveryWriterEvidenceStub } from '../src/modules/recovery/recovery-writer-evidence.spec-helper';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createHmac } from 'crypto';
 import request from 'supertest';
 import { App } from 'supertest/types';
@@ -41,7 +41,7 @@ describe('Apple linking API (e2e)', () => {
       7,
     ).toString('base64url');
 
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const module = await createHistoricalTestingModule({ imports: [AppModule] })
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(recoveryWriterEvidenceStub())
       .overrideProvider(DatabaseService)

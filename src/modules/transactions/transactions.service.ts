@@ -1,3 +1,4 @@
+import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
 import { lookupMvpReceipt } from '../accounts/mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
@@ -104,7 +105,7 @@ export class TransactionsService {
       const client = await this.db.getClient();
       let committed = false;
       try {
-        await client.query('BEGIN');
+        await beginAuthorizedTransaction(client);
         await client.query("SET LOCAL lock_timeout = '3s'");
         await authorizeFinancialWrite(client, userId, principal);
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
@@ -308,7 +309,7 @@ export class TransactionsService {
       let committed = false;
 
       try {
-        await client.query('BEGIN');
+        await beginAuthorizedTransaction(client);
         await authorizeFinancialWrite(client, userId, principal);
 
         await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [

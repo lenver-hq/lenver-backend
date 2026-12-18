@@ -1,6 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
@@ -77,7 +77,7 @@ describeWithDatabase('I1-A account (HTTP and PostgreSQL)', () => {
       undefined,
       financialWriterKey,
     );
-    const module = await Test.createTestingModule({
+    const module = await createHistoricalTestingModule({
       imports: [AppModule],
     })
       .overrideProvider(RecoveryWriterEvidenceService)

@@ -1,6 +1,18 @@
+import {
+  beginAuthorizedTransaction,
+  recoveryEpochContext,
+} from './recovery-epoch-context';
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { readFileSync } from 'node:fs';
+import { checkServerIdentity } from 'node:tls';
 import { COMPATIBILITY_SCHEMA_VERSION } from './schema-compatibility';
-import { Pool, QueryResult, QueryResultRow } from 'pg';
+import {
+  Pool,
+  QueryResult,
+  QueryResultRow,
+  type PoolClient,
+  type PoolConfig,
+} from 'pg';
 import {
   assertSyntheticStagingDatabaseConnection,
   syntheticStagingRequested,
@@ -39,8 +51,43 @@ export class DatabaseService implements OnModuleDestroy {
   }
 
   private createPool(connectionString?: string): Pool {
+    const connectionUrl = connectionString
+      ? new URL(connectionString)
+      : undefined;
+    const sslMode = connectionUrl?.searchParams.get('sslmode');
+    const tlsHostname = connectionUrl?.hostname.replace(/^\[|\]$/g, '');
+    let poolConnectionString = connectionString;
+    let ssl: PoolConfig['ssl'];
+    if (sslMode === 'verify-full' && connectionUrl) {
+      const rootCertificate = connectionUrl.searchParams.get('sslrootcert');
+      const clientCertificate = connectionUrl.searchParams.get('sslcert');
+      const clientKey = connectionUrl.searchParams.get('sslkey');
+      ssl = {
+        rejectUnauthorized: true,
+        checkServerIdentity: (
+          _servername: string,
+          certificate: Parameters<typeof checkServerIdentity>[1],
+        ) => checkServerIdentity(tlsHostname ?? '', certificate),
+        ...(rootCertificate ? { ca: readFileSync(rootCertificate) } : {}),
+        ...(clientCertificate ? { cert: readFileSync(clientCertificate) } : {}),
+        ...(clientKey ? { key: readFileSync(clientKey) } : {}),
+      };
+      for (const parameter of [
+        'sslmode',
+        'sslrootcert',
+        'sslcert',
+        'sslkey',
+        'ssl',
+      ]) {
+        connectionUrl.searchParams.delete(parameter);
+      }
+      poolConnectionString = connectionUrl.toString();
+    } else if (sslMode === 'require') {
+      ssl = { rejectUnauthorized: false };
+    }
     return new Pool({
-      connectionString,
+      connectionString: poolConnectionString,
+      ...(ssl ? { ssl } : {}),
       connectionTimeoutMillis: 5_000,
     });
   }
@@ -49,7 +96,9 @@ export class DatabaseService implements OnModuleDestroy {
     text: string,
     params?: unknown[],
   ): Promise<QueryResult<T>> {
-    return this.requirePool().query(text, params);
+    if (!recoveryEpochContext.getStore())
+      return this.requirePool().query(text, params);
+    return this.scopedQuery<T>(text, params);
   }
 
   async queryWithTimeout<T extends QueryResultRow = QueryResultRow>(
@@ -66,24 +115,36 @@ export class DatabaseService implements OnModuleDestroy {
       );
     }
 
+    return this.scopedQuery<T>(text, undefined, timeoutMilliseconds);
+  }
+
+  private async scopedQuery<T extends QueryResultRow>(
+    text: string,
+    params?: unknown[],
+    timeoutMilliseconds?: number,
+  ): Promise<QueryResult<T>> {
     const client = await this.requirePool().connect();
+    let discard = false;
     try {
-      await client.query('BEGIN');
-      await client.query("SELECT set_config('statement_timeout', $1, true)", [
-        `${timeoutMilliseconds}ms`,
-      ]);
-      const result = await client.query<T>(text);
+      await beginAuthorizedTransaction(client);
+      if (timeoutMilliseconds !== undefined)
+        await client.query("SELECT set_config('statement_timeout', $1, true)", [
+          `${timeoutMilliseconds}ms`,
+        ]);
+      const result = await client.query<T>(text, params);
       await client.query('COMMIT');
       return result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await client.query('ROLLBACK').catch(() => {
+        discard = true;
+      });
       throw error;
     } finally {
-      client.release();
+      client.release(discard || undefined);
     }
   }
 
-  async getClient() {
+  async getClient(): Promise<PoolClient> {
     return this.requirePool().connect();
   }
 
@@ -98,9 +159,28 @@ export class DatabaseService implements OnModuleDestroy {
       environment: string;
       version: string;
       valid: boolean;
+      recoveryCapable: boolean;
     }>(
       `SELECT public.lenver_contextual_environment() AS environment,
          (SELECT version FROM public.lenver_schema_version WHERE singleton) AS version,
+         to_regclass('public.recovery_epoch_projection') IS NOT NULL
+           AND to_regclass('public.recovery_blocked_holders') IS NOT NULL
+           AND to_regprocedure('public.bind_recovery_epoch(text,text,text,text)') IS NOT NULL
+           AND to_regprocedure('public.current_bound_recovery_epoch()') IS NOT NULL
+           AND to_regprocedure('public.require_recovery_epoch()') IS NOT NULL
+           AND to_regprocedure('public.stamp_session_recovery_epoch()') IS NOT NULL
+           AND to_regprocedure('public.reapply_recovery_epoch(bigint,text,text,text,jsonb,uuid[],uuid[])') IS NOT NULL
+           AND to_regprocedure('public.release_recovery_marker(text,text,text,text,text)') IS NOT NULL
+           AND to_regprocedure('public.recovery_marker_released(text,text,text,text,text)') IS NOT NULL
+           AND to_regprocedure('public.rearm_recovery_marker(text,text,text,text)') IS NOT NULL
+           AND to_regprocedure('public.invalidate_recovery_release()') IS NOT NULL
+           AND EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('public.recovery_epoch_projection')
+             AND attname = 'release_digest' AND NOT attisdropped)
+           AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid = to_regclass('public.recovery_epoch_projection')
+             AND tgname = 'invalidate_recovery_release' AND NOT tgisinternal)
+           AND EXISTS (SELECT FROM pg_roles WHERE rolname = 'lenver_recovery_release_operator' AND NOT rolcanlogin)
+           AND EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'public.refresh_sessions'::regclass
+             AND attname = 'authority_epoch' AND NOT attisdropped) AS "recoveryCapable",
          NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
            AND r.rolcanlogin AND session_user = current_user
            AND EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid
@@ -166,6 +246,9 @@ export class DatabaseService implements OnModuleDestroy {
            AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
              'public.apply_attested_identity_command(text,uuid,text,jsonb,text,bigint,bytea)'
            ), 'EXECUTE'), false) = ('${role}' = 'lenver_identity')
+           AND COALESCE(has_function_privilege(r.oid, to_regprocedure(
+             'public.recovery_marker_released(text,text,text,text,text)'
+           ), 'EXECUTE'), false) = ('${role}' = 'lenver_finance')
            AND has_function_privilege(r.oid, 'public.claim_mvp_write_intent(uuid,uuid,text,uuid,text,uuid,text,text[],jsonb)', 'EXECUTE')
              = ('${role}' = 'lenver_finance')
            AND has_function_privilege(r.oid, 'public.list_mvp_write_intents(uuid,uuid,text)', 'EXECUTE')
@@ -175,7 +258,8 @@ export class DatabaseService implements OnModuleDestroy {
                'public.apply_account_deletion_worker_step(uuid,uuid,text,bigint,bigint,text,bytea)', 'EXECUTE')
              AND has_function_privilege(r.oid, 'public.lenver_contextual_environment()', 'EXECUTE')
              AND (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
-               AND p.prosecdef AND has_function_privilege(r.oid, p.oid, 'EXECUTE')) = 2
+               AND p.prosecdef AND has_function_privilege(r.oid, p.oid, 'EXECUTE')) =
+               CASE WHEN to_regprocedure('public.bind_recovery_epoch(text,text,text,text)') IS NULL THEN 2 ELSE 3 END
              AND NOT has_any_column_privilege(r.oid, 'public.deletion_worker_evidence_key', 'SELECT,INSERT,UPDATE')
              AND NOT has_table_privilege(r.oid, 'public.deletion_worker_evidence_key', 'DELETE,TRUNCATE')
              AND NOT has_any_column_privilege(r.oid, 'public.account_deletion_requests', 'SELECT,INSERT,UPDATE')
@@ -191,7 +275,11 @@ export class DatabaseService implements OnModuleDestroy {
       1500,
     );
     const record = result.rows[0];
-    if (!record?.valid || record.version !== COMPATIBILITY_SCHEMA_VERSION) {
+    if (
+      !record?.valid ||
+      !record.recoveryCapable ||
+      record.version !== COMPATIBILITY_SCHEMA_VERSION
+    ) {
       throw new Error('Database authority is not ready');
     }
     return record.environment;

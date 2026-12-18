@@ -1,3 +1,6 @@
+import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import { isRecoveryEpoch } from '../recovery/recovery-epoch';
+import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
   ConflictException,
@@ -80,6 +83,7 @@ interface JwtPayload {
   jti: unknown;
   auth_method?: unknown;
   sid?: unknown;
+  authority_epoch?: unknown;
 }
 
 interface AuthIdentityRow {
@@ -621,11 +625,13 @@ export class AuthService {
     db: Pick<IdentityDatabaseService, 'query'>,
     hash: string,
   ) {
+    const epoch = recoveryEpochContext.getStore()?.epoch;
     const result = await db.query<RefreshSessionRow>(
       `SELECT user_id, auth_identity_id, family_id, family_expires_at, revoked_at,
               clock_timestamp() >= LEAST(expires_at, family_expires_at) AS expired
-       FROM public.refresh_sessions WHERE token_hash = $1`,
-      [hash],
+       FROM public.refresh_sessions WHERE token_hash = $1
+       ${epoch ? 'AND authority_epoch = $2::bigint' : ''}`,
+      epoch ? [hash, epoch] : [hash],
     );
     return result.rows[0];
   }
@@ -844,7 +850,7 @@ export class AuthService {
       let discard = false;
       let retryDeadlock = false;
       try {
-        await client.query('BEGIN');
+        await beginAuthorizedTransaction(client);
         await lockHolder(client, userId);
         const result = await work(client);
         await client.query('COMMIT');
@@ -930,6 +936,9 @@ export class AuthService {
         authMethod: payload.auth_method,
         familyId: payload.sid,
         expiresAt: payload.exp * 1_000,
+        ...(isRecoveryEpoch(payload.authority_epoch) && {
+          authorityEpoch: payload.authority_epoch,
+        }),
       };
     } catch {
       throw new UnauthorizedException();
@@ -946,7 +955,7 @@ export class AuthService {
     let transactionOpen = false;
 
     try {
-      await client.query('BEGIN');
+      await beginAuthorizedTransaction(client);
       transactionOpen = true;
       await client.query(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
@@ -1039,7 +1048,7 @@ export class AuthService {
     let transactionOpen = false;
 
     try {
-      await client.query('BEGIN');
+      await beginAuthorizedTransaction(client);
       transactionOpen = true;
       await client.query(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
@@ -1133,6 +1142,7 @@ export class AuthService {
       jti: randomUUID(),
       auth_method: authMethod,
       sid: familyId,
+      authority_epoch: recoveryEpochContext.getStore()?.epoch,
     });
     const signature = createHmac('sha256', this.config.jwtSecret)
       .update(`${header}.${payload}`)

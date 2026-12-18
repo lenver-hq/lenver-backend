@@ -1,3 +1,4 @@
+import { RecoveryEpochInterceptor } from './modules/recovery/recovery-epoch.interceptor';
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { TransactionsModule } from './modules/transactions/transactions.module';
@@ -25,6 +26,7 @@ import { RecoveryModule } from './modules/recovery/recovery.module';
       provide: APP_INTERCEPTOR,
       useClass: ErrorLoggingInterceptor,
     },
+    { provide: APP_INTERCEPTOR, useClass: RecoveryEpochInterceptor },
   ],
 })
 export class AppModule implements NestModule {

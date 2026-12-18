@@ -1,6 +1,6 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { Test } from '@nestjs/testing';
+import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { createHash, randomBytes, randomUUID, scryptSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { Pool } from 'pg';
@@ -200,7 +200,7 @@ describeWithDatabase('pre-binding recovery receipt migration replay', () => {
       [financialWriterKey],
     );
     writerFixture = createRecoveryWriterFixture(undefined, financialWriterKey);
-    const module = await Test.createTestingModule({ imports: [AppModule] })
+    const module = await createHistoricalTestingModule({ imports: [AppModule] })
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(writerFixture.evidence)
       .compile();

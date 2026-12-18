@@ -1,3 +1,8 @@
+import { RecoveryEpochService } from '../recovery/recovery-epoch';
+import {
+  assertRecoveryFenceActive,
+  beginAuthorizedTransaction,
+} from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
   ForbiddenException,
@@ -24,7 +29,7 @@ import {
 import { DeletionReauthenticationDto } from './deletion.dto';
 import { syntheticStagingRequested } from '../../common/synthetic-staging';
 
-type DeletionStatus = {
+export type DeletionStatus = {
   requestId: string;
   status: 'accepted' | 'processing' | 'partial' | 'completed';
   dataStatus: 'pending' | 'complete';
@@ -38,7 +43,7 @@ type DeletionStatus = {
 const MAX_DEADLOCK_ATTEMPTS = 3;
 const SYNTHETIC_BACKUP_WINDOW_MILLISECONDS = 7 * 24 * 60 * 60 * 1000;
 
-type DeletionAcceptanceWitness = {
+export type DeletionAcceptanceWitness = {
   holder_id: string;
   provider_required: boolean;
   result: DeletionStatus | null;
@@ -85,6 +90,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     private readonly recoveryAdmission: RecoveryAdmissionService,
     private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
     private readonly deletionWorker: DeletionWorkerDatabaseService = db as unknown as DeletionWorkerDatabaseService,
+    private readonly epochs?: RecoveryEpochService,
   ) {}
 
   onModuleInit(): void {
@@ -301,8 +307,15 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
   ): Promise<DeletionStatus> {
     const lookupHash = this.hashLookupProof(lookupProof);
     const witness = await this.acceptanceWitness(requestId, lookupHash);
-    if (!witness?.result) throw new ForbiddenException('Request unavailable');
-    return this.confirmAcceptance(witness, witness.result);
+    const result = witness?.result;
+    if (
+      !result ||
+      (await this.recoveryEvidence.isDeletionStatusExpired(witness.holder_id))
+    )
+      throw new ForbiddenException('Request unavailable');
+    if (result.status === 'completed' && result.providerStatus === 'simulated')
+      return { ...result, status: 'partial', completedAt: null };
+    return result;
   }
 
   private async acceptanceWitness(requestId: string, lookupHash: string) {
@@ -423,27 +436,33 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     try {
       if (!(await this.recoveryAdmission.isWriterCovered('deletions.worker')))
         return;
-      let afterRequestId: string | null = null;
-      for (;;) {
-        const { rows }: { rows: { request_id: string | null }[] } =
-          await this.db.query<{ request_id: string | null }>(
-            'SELECT public.next_account_deletion($1) AS request_id',
-            [afterRequestId],
-          );
-        const requestId = rows[0]?.request_id;
-        if (!requestId || requestId === afterRequestId) break;
-        afterRequestId = requestId;
-        if (await this.processCandidate(requestId)) return;
-      }
-      if (
-        await this.recoveryAdmission.isWriterCovered('deletions.status-expiry')
-      )
-        await this.expireStatuses();
+      if (!this.epochs) return;
+      await this.epochs.withCurrent(() => {
+        assertRecoveryFenceActive();
+        return this.processQueue();
+      });
     } catch {
       this.logger.warn('Deletion queue check unavailable');
     } finally {
       this.running = false;
     }
+  }
+
+  private async processQueue(): Promise<void> {
+    let afterRequestId: string | null = null;
+    for (;;) {
+      const { rows }: { rows: { request_id: string | null }[] } =
+        await this.db.query<{ request_id: string | null }>(
+          'SELECT public.next_account_deletion($1) AS request_id',
+          [afterRequestId],
+        );
+      const requestId = rows[0]?.request_id;
+      if (!requestId || requestId === afterRequestId) break;
+      afterRequestId = requestId;
+      if (await this.processCandidate(requestId)) return;
+    }
+    if (await this.recoveryAdmission.isWriterCovered('deletions.status-expiry'))
+      await this.expireStatuses();
   }
 
   private async processCandidate(requestId: string): Promise<boolean> {
@@ -609,7 +628,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
   ): Promise<Date | null> {
     const client = await this.deletionWorker.getClient();
     try {
-      await client.query('BEGIN');
+      await beginAuthorizedTransaction(client);
       const {
         rows: [{ binding }],
       } = await client.query<{ binding: string }>(

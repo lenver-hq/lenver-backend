@@ -707,6 +707,7 @@ describeWithDatabase(
         const admission = {
           isWriterCovered,
           isRouteAdmitted: (route: string) => isWriterCovered(route),
+          isSyntheticLaneRequested: () => false,
         };
         const httpModule = await createHistoricalTestingModule({
           controllers: [MvpTransactionsController, TransactionsController],
@@ -987,6 +988,7 @@ describeWithDatabase(
       const admission = {
         isWriterCovered,
         isRouteAdmitted: (route: string) => isWriterCovered(route),
+        isSyntheticLaneRequested: () => false,
       };
       let httpApp: INestApplication<App> | undefined;
 
@@ -1326,6 +1328,7 @@ describeWithDatabase(
       const admission = {
         isWriterCovered,
         isRouteAdmitted: (route: string) => isWriterCovered(route),
+        isSyntheticLaneRequested: () => false,
       };
       let httpApp: INestApplication<App> | undefined;
 

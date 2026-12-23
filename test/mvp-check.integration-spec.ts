@@ -2458,10 +2458,11 @@ describeWithDatabase('I2 balance checks (HTTP and PostgreSQL)', () => {
        FROM (VALUES ('2026-03-08'::date, 'America/New_York'), ('2026-11-01', 'America/New_York'),
          ('2026-11-01', 'America/Havana'), ('2018-11-04', 'America/Sao_Paulo')) AS days(day, zone)`,
     );
+    // IANA tzdata 2026f keeps Havana at UTC-04 on 2026-11-01.
     expect(rows).toEqual([
       { hours: 23, start: '2026-03-08 05:00' },
       { hours: 25, start: '2026-11-01 04:00' },
-      { hours: 25, start: '2026-11-01 04:00' },
+      { hours: 24, start: '2026-11-01 04:00' },
       { hours: 23, start: '2018-11-04 03:00' },
     ]);
   });

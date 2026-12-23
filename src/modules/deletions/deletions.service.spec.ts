@@ -2,10 +2,48 @@ import {
   IdentityDatabaseService,
   ProofIssuerDatabaseService,
 } from '../../common/database/database.service';
+import type { RecoveryEpoch } from '../../common/database/recovery-epoch-context';
 import { RecoveryAdmissionService } from '../recovery/recovery-admission';
+import {
+  isRecoveryEpoch,
+  type RecoveryEpochService,
+} from '../recovery/recovery-epoch';
 import type { DeletionWorkerStep } from '../recovery/recovery-writer-evidence';
 import { recoveryWriterEvidenceStub } from '../recovery/recovery-writer-evidence.spec-helper';
 import { DeletionsService } from './deletions.service';
+
+const activeRecoveryEpoch: RecoveryEpoch = {
+  epoch: '1',
+  sourceGeneration: '1:1',
+  schemaMarker: 'lenver-v6b-test',
+  replayDigest: 'a'.repeat(64),
+  evidenceDigest: 'b'.repeat(64),
+};
+
+function recoveryEpochIsValid(current: RecoveryEpoch | undefined): boolean {
+  return (
+    current !== undefined &&
+    isRecoveryEpoch(current.epoch) &&
+    typeof current.sourceGeneration === 'string' &&
+    /^\d+:\d+$/.test(current.sourceGeneration) &&
+    typeof current.schemaMarker === 'string' &&
+    current.schemaMarker.length > 0 &&
+    /^[a-f0-9]{64}$/.test(current.replayDigest) &&
+    /^[a-f0-9]{64}$/.test(current.evidenceDigest)
+  );
+}
+
+function recoveryEpochServiceDouble(
+  current: RecoveryEpoch | undefined = activeRecoveryEpoch,
+): RecoveryEpochService {
+  return {
+    withCurrent: jest.fn(async (work: () => Promise<unknown>) => {
+      if (!recoveryEpochIsValid(current))
+        throw new Error('Recovery epoch is unavailable or invalid');
+      return work();
+    }),
+  } as unknown as RecoveryEpochService;
+}
 
 describe('DeletionsService', () => {
   function stubWorkerStep(service: DeletionsService) {
@@ -60,6 +98,7 @@ describe('DeletionsService', () => {
         { eventType: 'DELETION_ACCEPTED' },
         { eventType: 'SESSION_REVOKED' },
       ]) as never;
+    const epochs = recoveryEpochServiceDouble();
     const service = new DeletionsService(
       { query } as unknown as IdentityDatabaseService,
       {} as ProofIssuerDatabaseService,
@@ -68,6 +107,8 @@ describe('DeletionsService', () => {
         isWriterCovered: jest.fn().mockResolvedValue(true),
       } as unknown as RecoveryAdmissionService,
       recoveryEvidence,
+      undefined,
+      epochs,
     );
 
     const apply = stubWorkerStep(service).mockImplementation(async (step) => {
@@ -97,6 +138,7 @@ describe('DeletionsService', () => {
     expect(recoveryEvidence.recordDeletionEvent).toHaveBeenCalledWith(
       expect.objectContaining({ eventType: 'DELETION_DATA_PURGED' }),
     );
+    expect(epochs.withCurrent).toHaveBeenCalledTimes(1);
   });
 
   it('purges Apple-backed local data and leaves provider revocation pending', async () => {
@@ -135,6 +177,7 @@ describe('DeletionsService', () => {
         { eventType: 'DELETION_ACCEPTED' },
         { eventType: 'SESSION_REVOKED' },
       ]) as never;
+    const epochs = recoveryEpochServiceDouble();
     const service = new DeletionsService(
       { query } as unknown as IdentityDatabaseService,
       {} as ProofIssuerDatabaseService,
@@ -143,6 +186,8 @@ describe('DeletionsService', () => {
         isWriterCovered: jest.fn().mockResolvedValue(true),
       } as unknown as RecoveryAdmissionService,
       recoveryEvidence,
+      undefined,
+      epochs,
     );
 
     const apply = stubWorkerStep(service).mockImplementation(async (step) => {
@@ -166,6 +211,7 @@ describe('DeletionsService', () => {
         }),
       }),
     );
+    expect(epochs.withCurrent).toHaveBeenCalledTimes(1);
   });
 
   it('records status expiry before and after the retention purge', async () => {
@@ -191,6 +237,7 @@ describe('DeletionsService', () => {
     recoveryEvidence.readDeletionEvents = jest
       .fn()
       .mockResolvedValue([{ eventType: 'DELETION_DATA_PURGED' }]) as never;
+    const epochs = recoveryEpochServiceDouble();
     const service = new DeletionsService(
       { query } as unknown as IdentityDatabaseService,
       {} as ProofIssuerDatabaseService,
@@ -199,6 +246,8 @@ describe('DeletionsService', () => {
         isWriterCovered: jest.fn().mockResolvedValue(true),
       } as unknown as RecoveryAdmissionService,
       recoveryEvidence,
+      undefined,
+      epochs,
     );
 
     const apply = stubWorkerStep(service).mockImplementation(async (step) =>
@@ -220,6 +269,7 @@ describe('DeletionsService', () => {
       2,
       expect.objectContaining({ eventType: 'DELETION_STATUS_EXPIRED' }),
     );
+    expect(epochs.withCurrent).toHaveBeenCalledTimes(1);
   });
 
   it('retries request acceptance after a deadlock using the original request identity', async () => {
@@ -320,5 +370,45 @@ describe('DeletionsService', () => {
 
     expect(query).not.toHaveBeenCalled();
     service.onModuleDestroy();
+  });
+
+  it('keeps the deletion worker quiescent when the recovery epoch is absent or invalid', async () => {
+    const admission = {
+      isWriterCovered: jest.fn().mockResolvedValue(true),
+    } as unknown as RecoveryAdmissionService;
+
+    const absentEpochQuery = jest.fn();
+    const absentEpochService = new DeletionsService(
+      { query: absentEpochQuery } as unknown as IdentityDatabaseService,
+      {} as ProofIssuerDatabaseService,
+      {} as never,
+      admission,
+      recoveryWriterEvidenceStub(),
+    );
+    await (
+      absentEpochService as unknown as { processOne: () => Promise<void> }
+    ).processOne();
+
+    const invalidEpochQuery = jest.fn();
+    const invalidEpochs = recoveryEpochServiceDouble({
+      ...activeRecoveryEpoch,
+      epoch: '0',
+    });
+    const invalidEpochService = new DeletionsService(
+      { query: invalidEpochQuery } as unknown as IdentityDatabaseService,
+      {} as ProofIssuerDatabaseService,
+      {} as never,
+      admission,
+      recoveryWriterEvidenceStub(),
+      undefined,
+      invalidEpochs,
+    );
+    await (
+      invalidEpochService as unknown as { processOne: () => Promise<void> }
+    ).processOne();
+
+    expect(absentEpochQuery).not.toHaveBeenCalled();
+    expect(invalidEpochs.withCurrent).toHaveBeenCalledTimes(1);
+    expect(invalidEpochQuery).not.toHaveBeenCalled();
   });
 });

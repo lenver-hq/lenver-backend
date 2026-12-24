@@ -73,7 +73,7 @@ Implementation integration, local validation, Product acceptance, and operationa
 
 When `LENVER_SYNTHETIC_STAGING=1`, protected routes use a separate, signed
 admission profile. Missing, expired, mismatched, or invalid evidence keeps the
-service from starting; the profile never falls back to global admission. The
+lane closed; it never falls back to global admission. The
 global recovery inventory remains 39 required / 38 integrated, and this profile
 does not claim independent J/K custody or completion of D09 drills.
 
@@ -92,6 +92,22 @@ credentials. In a production runtime, Render must supply its service ID,
 external hostname and Git commit. Startup rejects a configured
 staging/production service or database collision before opening database
 connections; the provider baseline still requires external verification.
+
+The packaged runtime composes its file-backed evidence store only while that
+signed admission is current and the store contains the matching signed
+`COVERAGE_SEAL`. Configure `LENVER_SYNTHETIC_STAGING_EVIDENCE_PATH`,
+`LENVER_SYNTHETIC_STAGING_TRUSTED_HEAD_PATH`,
+`LENVER_SYNTHETIC_STAGING_PINNED_HEAD_PATH`,
+`LENVER_SYNTHETIC_STAGING_EVIDENCE_PUBLIC_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_EVIDENCE_PRIVATE_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_PIN_PUBLIC_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_PIN_PRIVATE_KEY_PATH`, and the existing
+`LENVER_RECOVERY_REFERENCE_HMAC_KEY_PATH`. The evidence, trusted-head, and
+pinned-head files must live in separate directories. Private key files must
+not grant group or other access. This local store is disposable synthetic-lane
+evidence; it is not an independent production custody provider and does not
+close the J/K custody gate. Keep these lane keys separate from admission and
+independent J/K custody keys.
 
 The signed Ed25519 document binds the staging and production service IDs and
 hostnames, backend and iOS commits, database IDs and target digests, current

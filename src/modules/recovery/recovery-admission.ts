@@ -360,20 +360,25 @@ export class RecoveryAdmissionService {
     route: string,
     work: () => Promise<T>,
   ): Promise<T> {
-    const lane = this.syntheticLane;
-    const key = this.syntheticAdmissionPublicKey;
     if (
       !this.syntheticLaneRequested ||
-      !lane ||
-      !key ||
       (!SYNTHETIC_STAGING_WRITERS.includes(route) &&
         !SYNTHETIC_STAGING_QUERY_ROUTES.includes(route))
     )
       throw new Error('Synthetic recovery authority is unavailable');
-    const authorization = await this.readSyntheticAuthorization(lane, key);
-    if (!authorization)
+    const epoch = await this.currentSyntheticEpoch();
+    if (!epoch)
       throw new Error('Synthetic recovery authorization is unavailable');
-    const epoch: RecoveryEpoch = {
+    return recoveryEpochContext.run(Object.freeze(epoch), work);
+  }
+
+  async currentSyntheticEpoch(): Promise<RecoveryEpoch | undefined> {
+    const lane = this.syntheticLane;
+    const key = this.syntheticAdmissionPublicKey;
+    if (!this.syntheticLaneRequested || !lane || !key) return undefined;
+    const authorization = await this.readSyntheticAuthorization(lane, key);
+    if (!authorization) return undefined;
+    return {
       epoch: authorization.recoveryEpoch,
       sourceGeneration: authorization.sourceGeneration,
       schemaMarker: authorization.schemaMarker,
@@ -384,7 +389,6 @@ export class RecoveryAdmissionService {
       recoveryBindingDigest: digestDocument(authorization),
       fenceActive: () => Date.now() < Date.parse(authorization.expiresAt),
     };
-    return recoveryEpochContext.run(Object.freeze(epoch), work);
   }
 
   private async isSyntheticLaneOpen(): Promise<boolean> {
@@ -432,77 +436,9 @@ export async function createDefaultRecoveryAdmission(
   store: RecoveryEvidenceReader | null,
   epochs: RecoveryEpochService,
 ): Promise<RecoveryAdmissionService> {
-  if (syntheticStagingRequested()) {
-    const authorizationPath =
-      process.env.LENVER_SYNTHETIC_STAGING_ADMISSION_PATH;
-    const publicKeyPath =
-      process.env.LENVER_SYNTHETIC_STAGING_ADMISSION_PUBLIC_KEY_PATH;
-    const environmentId =
-      process.env.LENVER_SYNTHETIC_STAGING_ENVIRONMENT_ID;
-    const serviceId = process.env.RENDER_SERVICE_ID;
-    const serviceHostname = process.env.RENDER_EXTERNAL_HOSTNAME;
-    const productionServiceId =
-      process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID;
-    const productionHostname =
-      process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST;
-    const backendCommit = process.env.RENDER_GIT_COMMIT;
-    const iosCommit = process.env.LENVER_SYNTHETIC_STAGING_IOS_COMMIT;
-    const databaseId = process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID;
-    const productionDatabaseId =
-      process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID;
-    const databaseTarget =
-      process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET;
-    const productionDatabaseTarget =
-      process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET;
-    const syntheticEmails = process.env.LENVER_SYNTHETIC_STAGING_EMAILS;
-    if (
-      !syntheticStagingEnabled() ||
-      !authorizationPath ||
-      !publicKeyPath ||
-      !environmentId ||
-      !serviceId ||
-      !serviceHostname ||
-      !productionServiceId ||
-      !productionHostname ||
-      !backendCommit ||
-      !iosCommit ||
-      !databaseId ||
-      !productionDatabaseId ||
-      !databaseTarget ||
-      !productionDatabaseTarget ||
-      !syntheticEmails
-    ) {
-      return new RecoveryAdmissionService(undefined, undefined, true);
-    }
-    try {
-      const publicKey = await readFile(publicKeyPath, 'utf8');
-      return new RecoveryAdmissionService(
-        undefined,
-        {
-          authorizationPath,
-          publicKey,
-          environmentId,
-          serviceId,
-          productionServiceId,
-          serviceHostname,
-          productionHostname,
-          backendCommit,
-          iosCommit,
-          databaseId,
-          productionDatabaseId,
-          databaseTarget,
-          productionDatabaseTarget,
-          syntheticEmails,
-          currentProvenance: provenance,
-          productionRuntime: process.env.NODE_ENV === 'production',
-          stagingEnabled: syntheticStagingEnabled(),
-        },
-        true,
-      );
-    } catch {
-      return new RecoveryAdmissionService(undefined, undefined, true);
-    }
-  }
+  const syntheticLaneAdmission =
+    await createDefaultSyntheticLaneAdmission(provenance);
+  if (syntheticLaneAdmission) return syntheticLaneAdmission;
 
   const recoveredRuntime = {
     epochs,
@@ -563,6 +499,80 @@ export async function createDefaultRecoveryAdmission(
     );
   } catch {
     return recoveredOnly();
+  }
+}
+
+export async function createDefaultSyntheticLaneAdmission(
+  provenance: () => Promise<PostgresRecoveryProvenance>,
+): Promise<RecoveryAdmissionService | undefined> {
+  if (!syntheticStagingRequested()) return undefined;
+
+  const authorizationPath = process.env.LENVER_SYNTHETIC_STAGING_ADMISSION_PATH;
+  const publicKeyPath =
+    process.env.LENVER_SYNTHETIC_STAGING_ADMISSION_PUBLIC_KEY_PATH;
+  const environmentId = process.env.LENVER_SYNTHETIC_STAGING_ENVIRONMENT_ID;
+  const serviceId = process.env.RENDER_SERVICE_ID;
+  const serviceHostname = process.env.RENDER_EXTERNAL_HOSTNAME;
+  const productionServiceId =
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_SERVICE_ID;
+  const productionHostname =
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_HOST;
+  const backendCommit = process.env.RENDER_GIT_COMMIT;
+  const iosCommit = process.env.LENVER_SYNTHETIC_STAGING_IOS_COMMIT;
+  const databaseId = process.env.LENVER_SYNTHETIC_STAGING_DATABASE_ID;
+  const productionDatabaseId =
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_ID;
+  const databaseTarget = process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET;
+  const productionDatabaseTarget =
+    process.env.LENVER_SYNTHETIC_STAGING_PRODUCTION_DATABASE_TARGET;
+  const syntheticEmails = process.env.LENVER_SYNTHETIC_STAGING_EMAILS;
+  if (
+    !syntheticStagingEnabled() ||
+    !authorizationPath ||
+    !publicKeyPath ||
+    !environmentId ||
+    !serviceId ||
+    !serviceHostname ||
+    !productionServiceId ||
+    !productionHostname ||
+    !backendCommit ||
+    !iosCommit ||
+    !databaseId ||
+    !productionDatabaseId ||
+    !databaseTarget ||
+    !productionDatabaseTarget ||
+    !syntheticEmails
+  ) {
+    return new RecoveryAdmissionService(undefined, undefined, true);
+  }
+
+  try {
+    const publicKey = await readFile(publicKeyPath, 'utf8');
+    return new RecoveryAdmissionService(
+      undefined,
+      {
+        authorizationPath,
+        publicKey,
+        environmentId,
+        serviceId,
+        productionServiceId,
+        serviceHostname,
+        productionHostname,
+        backendCommit,
+        iosCommit,
+        databaseId,
+        productionDatabaseId,
+        databaseTarget,
+        productionDatabaseTarget,
+        syntheticEmails,
+        currentProvenance: provenance,
+        productionRuntime: process.env.NODE_ENV === 'production',
+        stagingEnabled: syntheticStagingEnabled(),
+      },
+      true,
+    );
+  } catch {
+    return new RecoveryAdmissionService(undefined, undefined, true);
   }
 }
 

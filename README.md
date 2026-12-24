@@ -2,6 +2,8 @@
 
 The NestJS and PostgreSQL backend for Lenver, a personal finance project. The API uses authenticated, idempotent financial writes and explicit ownership checks.
 
+[Read the Lenver case study](https://github.com/lenver-hq/lenver-docs/blob/main/case-studies/lenver/README.md)
+
 ## Hosted service
 
 **Base URL**
@@ -10,7 +12,10 @@ The NestJS and PostgreSQL backend for Lenver, a personal finance project. The AP
 https://fintech-api-87yw.onrender.com
 ```
 
-The existing Render hostname and the service identifier in the response are part of the current deployment. The examples below show the response format.
+The hosted examples preserve the Render hostname and response formats from
+the recorded deployment. They do not establish current operational availability
+or database readiness. Live service and dependency checks require separate
+verification.
 
 **Service status**
 
@@ -37,7 +42,7 @@ curl https://fintech-api-87yw.onrender.com/health
 }
 ```
 
-> The Render service may take a few seconds to respond after a period of inactivity.
+> Historically, the Render service could take a few seconds to respond after a period of inactivity.
 
 ## Current Scope
 

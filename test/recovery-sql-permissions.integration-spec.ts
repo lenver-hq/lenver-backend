@@ -1,7 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { Client, Pool } from 'pg';
+import { Client, Pool, type PoolClient } from 'pg';
 import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 import { DatabaseService } from '../src/common/database/database.service';
+import { digestDocument } from '../src/modules/recovery/recovery-evidence';
+import { recoveryReplayDigest } from '../src/modules/recovery/recovery-epoch-replay';
+import { readPostgresRecoveryProvenance } from '../src/modules/recovery/recovery-postgres-observer';
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from '../src/modules/recovery/recovery-writers';
 
 const ownerUrl = process.env.TEST_RECOVERY_SQL_DATABASE_URL;
 const describeWithDatabase = ownerUrl ? describe : describe.skip;
@@ -17,6 +21,15 @@ const retiredLogin = 'lenver_v1_test_runtime';
 describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
   let admin: Client;
   let owner: Client;
+  let evidenceFixture: ReturnType<typeof createRecoveryWriterFixture>;
+  let epochBinding:
+    | {
+        epoch: string;
+        sourceGeneration: string;
+        schemaMarker: string;
+        replayDigest: string;
+      }
+    | undefined;
   const runtimePasswords = new Map(
     [...runtimeLogins, retiredLogin].map((login) => [
       login,
@@ -34,6 +47,32 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
 
   function connectAs(role: string) {
     return new Client({ connectionString: connectionString(role) });
+  }
+
+  async function bindRecoveryEpoch(client: Client | PoolClient) {
+    if (!epochBinding) throw new Error('Synthetic recovery epoch unavailable');
+    await client.query('SELECT public.bind_recovery_epoch($1,$2,$3,$4)', [
+      epochBinding.epoch,
+      epochBinding.sourceGeneration,
+      epochBinding.schemaMarker,
+      epochBinding.replayDigest,
+    ]);
+  }
+
+  async function expectRuntimeDenied(
+    client: Client,
+    statement: string,
+    values: unknown[] = [],
+  ) {
+    await client.query('BEGIN');
+    try {
+      await bindRecoveryEpoch(client);
+      await expect(client.query(statement, values)).rejects.toMatchObject({
+        code: '42501',
+      });
+    } finally {
+      await client.query('ROLLBACK');
+    }
   }
 
   beforeAll(async () => {
@@ -57,9 +96,79 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
     for (const [login, password] of runtimePasswords) {
       await owner.query(`ALTER ROLE ${login} PASSWORD '${password}'`);
     }
+    const financialWriterKey = randomBytes(32);
+    await owner.query(
+      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
+      [financialWriterKey],
+    );
+    evidenceFixture = createRecoveryWriterFixture(
+      undefined,
+      financialWriterKey,
+    );
+    const provenance = await readPostgresRecoveryProvenance(owner);
+    const seal = await evidenceFixture.append({
+      ...provenance,
+      eventId: randomUUID(),
+      eventType: 'COVERAGE_SEAL',
+      writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+      occurredAt: new Date().toISOString(),
+    });
+    const replayPlan = {
+      tombstones: [],
+      blockedHolders: [],
+      revokedAppleMethods: [],
+    };
+    const previousEpoch = await owner.query<{ epoch: string }>(
+      'SELECT epoch::text FROM public.recovery_epoch_projection WHERE singleton',
+    );
+    const epoch = previousEpoch.rows.length
+      ? (BigInt(previousEpoch.rows[0].epoch) + 1n).toString()
+      : '41';
+    const replayDigest = recoveryReplayDigest(
+      {
+        epoch,
+        sourceGeneration: provenance.sourceGeneration,
+        schemaMarker: provenance.schemaMarker,
+      },
+      { evidenceDigest: seal.digest, ...replayPlan },
+    );
+    await owner.query(
+      'SELECT public.reapply_recovery_epoch($1,$2,$3,$4,$5,$6,$7)',
+      [
+        epoch,
+        provenance.sourceGeneration,
+        provenance.schemaMarker,
+        replayDigest,
+        '[]',
+        [],
+        [],
+      ],
+    );
+    const releaseDigest = digestDocument({
+      kind: 'synthetic-recovery-sql-epoch-release',
+      epoch,
+      sourceGeneration: provenance.sourceGeneration,
+      schemaMarker: provenance.schemaMarker,
+      replayDigest,
+      evidenceDigest: seal.digest,
+    });
+    await owner.query('SELECT public.release_recovery_marker($1,$2,$3,$4,$5)', [
+      epoch,
+      provenance.sourceGeneration,
+      provenance.schemaMarker,
+      replayDigest,
+      releaseDigest,
+    ]);
+    epochBinding = {
+      epoch,
+      sourceGeneration: provenance.sourceGeneration,
+      schemaMarker: provenance.schemaMarker,
+      replayDigest,
+    };
   });
 
   afterAll(async () => {
+    await evidenceFixture?.close();
     await owner?.query(`DROP ROLE IF EXISTS ${retiredLogin}`);
     await Promise.all([owner?.end(), admin?.end()]);
   });
@@ -166,9 +275,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
           'SELECT public.acknowledge_account_deletion_status_expiry(ARRAY[$1::uuid])',
           "SELECT public.defer_account_deletion($1, 'processing_unavailable')",
         ]) {
-          await expect(runtime.query(sql, [requestId])).rejects.toMatchObject({
-            code: '42501',
-          });
+          await expectRuntimeDenied(runtime, sql, [requestId]);
         }
         await expect(
           runtime.query(
@@ -180,18 +287,16 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
             'SELECT key_bytes FROM public.financial_writer_evidence_key',
           ),
         ).rejects.toMatchObject({ code: '42501' });
-        await expect(
-          runtime.query(
-            'SELECT public.insert_authorized_transaction($1,$2,$3,$4,NULL,NULL,NULL,NULL,NULL)',
-            [`transactions.create:${requestId}`, requestId, '0'.repeat(64), {}],
-          ),
-        ).rejects.toMatchObject({ code: '42501' });
-        await expect(
-          runtime.query(
-            "SELECT public.apply_account_deletion_worker_step($1,$1,'purge',NULL,NULL,NULL,NULL)",
-            [requestId],
-          ),
-        ).rejects.toMatchObject({ code: '42501' });
+        await expectRuntimeDenied(
+          runtime,
+          'SELECT public.insert_authorized_transaction($1,$2,$3,$4,NULL,NULL,NULL,NULL,NULL)',
+          [`transactions.create:${requestId}`, requestId, '0'.repeat(64), {}],
+        );
+        await expectRuntimeDenied(
+          runtime,
+          "SELECT public.apply_account_deletion_worker_step($1,$1,'purge',NULL,NULL,NULL,NULL)",
+          [requestId],
+        );
       } finally {
         await runtime.end();
       }
@@ -253,6 +358,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
         principal: 'deletion_worker_login',
         routines: [
           'apply_account_deletion_worker_step',
+          'bind_recovery_epoch',
           'lenver_contextual_environment',
         ],
       },
@@ -262,6 +368,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
           'apply_attested_finance_command',
           'apply_attested_mvp_intent_terminal',
           'apply_mvp_contextual_authorization',
+          'bind_recovery_epoch',
           'claim_mvp_write_intent',
           'insert_authorized_transaction',
           'inspect_mvp_intent_reservation',
@@ -272,6 +379,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
           'lenver_session_authority',
           'list_mvp_write_intents',
           'recover_mvp_contextual_receipt',
+          'recovery_marker_released',
           'reserve_attested_mvp_write_intent',
         ],
       },
@@ -283,6 +391,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
           'account_deletion_status',
           'account_deletion_worker_witness',
           'apply_attested_identity_command',
+          'bind_recovery_epoch',
           'expired_account_deletion_status_candidates',
           'lenver_contextual_environment',
           'lenver_identity_suppression_refs',
@@ -296,6 +405,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
       {
         principal: 'proof_issuer_login',
         routines: [
+          'bind_recovery_epoch',
           'issue_attested_contextual_proof',
           'latest_account_deletion_proof',
           'lenver_contextual_environment',
@@ -327,11 +437,12 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
     const holder = randomUUID();
     const account = randomUUID();
     const family = randomUUID();
-    const writerKey = randomBytes(32);
     const operator = await owner.query<{ pid: number }>(
       'SELECT pg_backend_pid() AS pid',
     );
     const operatorPid = operator.rows[0].pid;
+    await owner.query('BEGIN');
+    await bindRecoveryEpoch(owner);
     await owner.query(
       'INSERT INTO public.users(id, email, password_hash, email_verified_at) VALUES ($1, $2, $3, now())',
       [holder, `${holder}@example.test`, 'synthetic-fixture-hash'],
@@ -342,11 +453,8 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
        VALUES (gen_random_uuid(),$1,$2,$3,now()+interval '1 day',now()+interval '1 day')`,
       [holder, family, randomUUID()],
     );
-    await owner.query(
-      'INSERT INTO public.financial_writer_evidence_key(key_bytes) VALUES ($1)',
-      [writerKey],
-    );
-    const fixture = createRecoveryWriterFixture(undefined, writerKey);
+    await owner.query('COMMIT');
+    const fixture = evidenceFixture;
     const financePool = new Pool({
       connectionString: connectionString('finance_login'),
     });
@@ -362,6 +470,7 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
         await client.connect();
       }
       await finance.query('BEGIN');
+      await bindRecoveryEpoch(finance);
       const key = randomUUID();
       const operationRef = `accounts.create.v2:${key}`;
       const hash = '0'.repeat(64);
@@ -399,9 +508,12 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
       const separate = connectAs('finance_login');
       try {
         await separate.connect();
+        await separate.query('BEGIN');
+        await bindRecoveryEpoch(separate);
         await expect(separate.query(sql, request)).rejects.toMatchObject({
           code: '42501',
         });
+        await separate.query('ROLLBACK');
       } finally {
         await separate.end();
       }
@@ -463,7 +575,6 @@ describeWithDatabase('J/K direct SQL inventory and local quiescence', () => {
       try {
         finance.release(true);
         await financePool.end();
-        await fixture.close();
         await Promise.all(
           [...runtimeConnections, ...newConnections].map((client) =>
             client.end(),

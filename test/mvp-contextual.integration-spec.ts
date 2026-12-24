@@ -14,9 +14,22 @@ import {
   IdentityDatabaseService,
   ProofIssuerDatabaseService,
 } from '../src/common/database/database.service';
+import {
+  recoveryEpochContext,
+  type RecoveryEpoch,
+} from '../src/common/database/recovery-epoch-context';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AuthResponse } from '../src/modules/auth/auth.types';
+import { digestDocument } from '../src/modules/recovery/recovery-evidence';
+import {
+  RECOVERY_EPOCH_AUTHORITY,
+  RecoveryEpochService,
+  type RecoveryEpochAuthority,
+} from '../src/modules/recovery/recovery-epoch';
+import { recoveryReplayDigest } from '../src/modules/recovery/recovery-epoch-replay';
+import { readPostgresRecoveryProvenance } from '../src/modules/recovery/recovery-postgres-observer';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from '../src/modules/recovery/recovery-writers';
 import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const ownerUrl = process.env.TEST_CONTEXTUAL_DATABASE_URL;
@@ -36,6 +49,7 @@ describeWithDatabase(
     let app: INestApplication<App>;
     let owner: Pool;
     let recoveryFixture: ReturnType<typeof createRecoveryWriterFixture>;
+    let activeEpoch: RecoveryEpoch | undefined;
     let origin: string;
     let fixtureNumber = 0;
     let authorizationResponseLossTested = false;
@@ -155,6 +169,12 @@ describeWithDatabase(
           'utf8',
         ),
       );
+      await owner.query(
+        readFileSync('migrations/20261217_v6b_recovery_epoch.sql', 'utf8'),
+      );
+      await owner.query(
+        readFileSync('migrations/20261217_v6b_recovery_reopen.sql', 'utf8'),
+      );
       let financialWriterKey = (
         await owner.query<{ key_bytes: Buffer }>(
           'SELECT key_bytes FROM public.financial_writer_evidence_key WHERE singleton',
@@ -171,9 +191,87 @@ describeWithDatabase(
         undefined,
         financialWriterKey,
       );
+      const provenance = await readPostgresRecoveryProvenance(owner);
+      const seal = await recoveryFixture.append({
+        ...provenance,
+        eventId: randomUUID(),
+        eventType: 'COVERAGE_SEAL',
+        writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+        occurredAt: new Date().toISOString(),
+      });
+      const replayPlan = {
+        tombstones: [],
+        blockedHolders: [],
+        revokedAppleMethods: [],
+      };
+      const epochBase = {
+        epoch: '41',
+        sourceGeneration: provenance.sourceGeneration,
+        schemaMarker: provenance.schemaMarker,
+      };
+      const replayDigest = recoveryReplayDigest(epochBase, {
+        evidenceDigest: seal.digest,
+        ...replayPlan,
+      });
+      await owner.query(
+        'SELECT public.reapply_recovery_epoch($1,$2,$3,$4,$5,$6,$7)',
+        [
+          epochBase.epoch,
+          provenance.sourceGeneration,
+          provenance.schemaMarker,
+          replayDigest,
+          '[]',
+          [],
+          [],
+        ],
+      );
+      const releaseDigest = digestDocument({
+        kind: 'synthetic-contextual-epoch-release',
+        ...epochBase,
+        replayDigest,
+        evidenceDigest: seal.digest,
+      });
+      await owner.query(
+        'SELECT public.release_recovery_marker($1,$2,$3,$4,$5)',
+        [
+          epochBase.epoch,
+          provenance.sourceGeneration,
+          provenance.schemaMarker,
+          replayDigest,
+          releaseDigest,
+        ],
+      );
+      activeEpoch = {
+        ...epochBase,
+        replayDigest,
+        evidenceDigest: seal.digest,
+        recoveryBindingDigest: digestDocument({
+          kind: 'synthetic-contextual-epoch-binding',
+          ...epochBase,
+          replayDigest,
+          evidenceDigest: seal.digest,
+          releaseDigest,
+        }),
+        sealSequence: seal.sequence,
+        fenceActive: () => true,
+      };
+      const epochAuthority: RecoveryEpochAuthority = {
+        async withCurrent(work) {
+          const current = activeEpoch;
+          if (!current)
+            throw new Error('Synthetic recovery epoch is not released');
+          return recoveryEpochContext.run(current, () => work(current));
+        },
+      };
       const module = await createHistoricalTestingModule({
         imports: [AppModule],
       })
+        .overrideProvider(RECOVERY_EPOCH_AUTHORITY)
+        .useValue(epochAuthority)
+        .overrideProvider(RecoveryEpochService)
+        .useValue(
+          new RecoveryEpochService(epochAuthority, recoveryFixture.evidence),
+        )
         .overrideProvider(RecoveryWriterEvidenceService)
         .useValue(recoveryFixture.evidence)
         .overrideProvider(AppleTokenService)
@@ -1523,13 +1621,17 @@ describeWithDatabase(
         'UPDATE public.lenver_environment SET reconciliation_required = true WHERE singleton',
       );
       try {
+        // The AuthGuard fails closed during the epoch bind before the write-intent
+        // service can return its more specific reconciliation response.
         await f
           .post('/mvp/transactions/reserve', key)
           .send(terms)
           .expect(503)
           .expect(({ body }) =>
             expect(body).toMatchObject({
-              code: 'RESTORE_RECONCILIATION_REQUIRED',
+              error: 'Service Unavailable',
+              message: 'Session authority temporarily unavailable',
+              statusCode: 503,
             }),
           );
         await f
@@ -1538,7 +1640,9 @@ describeWithDatabase(
           .expect(503)
           .expect(({ body }) =>
             expect(body).toMatchObject({
-              code: 'RESTORE_RECONCILIATION_REQUIRED',
+              error: 'Service Unavailable',
+              message: 'Session authority temporarily unavailable',
+              statusCode: 503,
             }),
           );
         expect(
@@ -1556,7 +1660,9 @@ describeWithDatabase(
           .expect(503)
           .expect(({ body }) =>
             expect(body).toMatchObject({
-              code: 'RESTORE_RECONCILIATION_REQUIRED',
+              error: 'Service Unavailable',
+              message: 'Session authority temporarily unavailable',
+              statusCode: 503,
             }),
           );
         for (const response of [
@@ -1568,7 +1674,9 @@ describeWithDatabase(
         ]) {
           await response.expect(503).expect(({ body }) =>
             expect(body).toMatchObject({
-              code: 'RESTORE_RECONCILIATION_REQUIRED',
+              error: 'Service Unavailable',
+              message: 'Session authority temporarily unavailable',
+              statusCode: 503,
             }),
           );
         }

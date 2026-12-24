@@ -54,7 +54,7 @@ The API provides:
 - Atomic persistence of transaction and idempotency records
 - Structured request and error logging
 - Request correlation through `X-Request-Id`
-- Docker-based local environment
+- Docker-based local environment with separate dependency, build, and runtime stages
 - [OpenAPI 3.1 contract](./openapi.yaml) for the current public API
 
 The published source includes the I1–I5 MVP account endpoints for a BRL opening balance, revisioned history, dated balance checks, retroactive expense recovery, and audited corrections. V6-A adds coordinated account deletion for synthetic local use; deletion routes and the simulated provider step remain disabled in production until the V6-B restore reconciliation and earlier promotion gates pass. See the [OpenAPI contract](./openapi.yaml) for the endpoints in your checkout. Deployment, legacy-data adoption, and operation against a live database require separate verification.
@@ -69,11 +69,32 @@ Implementation integration, local validation, Product acceptance, and operationa
 
 [Backend PR #13](https://github.com/lenver-hq/lenver-backend/pull/13) and [iOS PR #15](https://github.com/lenver-hq/lenver-ios/pull/15) are merged into `main`. The squash commits preserve the reviewed source trees. This is source consolidation only. V6-B remains at 38/39 writer categories; independent J/K custody, active-lane writer/job disposition and both current D09 restore drills remain open. See the [engineering verification record](https://github.com/lenver-hq/lenver-docs/blob/main/architecture/eng01/delivery-and-verification.md) for scoped test outcomes and limitations. Integrated acceptance, legacy adoption and deployment retain separate gates.
 
+### Local runtime qualification · 24 December 2026
+
+Candidate `2b6d9cd` includes the file-backed synthetic evidence store in the
+runtime composition. The preserved local qualification covered the matching
+source changes and a disposable synthetic image. Independent compilation
+reproduced the runtime files; the incremental build metadata differed in its
+path list. This evidence does not qualify a deployed service or an independent
+custody provider.
+
+In the isolated fixture, the three database authorities negotiated TLS 1.3.
+The signed admission and matching coverage seal were required. Missing, invalid,
+or expired admission returned 503; restoring valid admission returned readiness
+200. A mismatched coverage seal was rejected before startup. The financial MVP
+route rejected unauthenticated access. No live provider or production deployment
+was verified.
+
+V6B remains 38/39 and D09 0/2. Active-lane writer/job disposition, independent
+J/K custody, restore drills and operational approval remain open. The earlier
+multi-stage Docker change alone did not qualify the final runtime. Staging
+activation and promotion retain separate approval gates.
+
 ### Disposable synthetic lane admission
 
 When `LENVER_SYNTHETIC_STAGING=1`, protected routes use a separate, signed
 admission profile. Missing, expired, mismatched, or invalid evidence keeps the
-service from starting; the profile never falls back to global admission. The
+lane closed; it never falls back to global admission. The
 global recovery inventory remains 39 required / 38 integrated, and this profile
 does not claim independent J/K custody or completion of D09 drills.
 
@@ -92,6 +113,22 @@ credentials. In a production runtime, Render must supply its service ID,
 external hostname and Git commit. Startup rejects a configured
 staging/production service or database collision before opening database
 connections; the provider baseline still requires external verification.
+
+The packaged runtime composes its file-backed evidence store only while that
+signed admission is current and the store contains the matching signed
+`COVERAGE_SEAL`. Configure `LENVER_SYNTHETIC_STAGING_EVIDENCE_PATH`,
+`LENVER_SYNTHETIC_STAGING_TRUSTED_HEAD_PATH`,
+`LENVER_SYNTHETIC_STAGING_PINNED_HEAD_PATH`,
+`LENVER_SYNTHETIC_STAGING_EVIDENCE_PUBLIC_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_EVIDENCE_PRIVATE_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_PIN_PUBLIC_KEY_PATH`,
+`LENVER_SYNTHETIC_STAGING_PIN_PRIVATE_KEY_PATH`, and the existing
+`LENVER_RECOVERY_REFERENCE_HMAC_KEY_PATH`. The evidence, trusted-head, and
+pinned-head files must live in separate directories. Private key files must
+not grant group or other access. This local store is disposable synthetic-lane
+evidence; it is not an independent production custody provider and does not
+close the J/K custody gate. Keep these lane keys separate from admission and
+independent J/K custody keys.
 
 The signed Ed25519 document binds the staging and production service IDs and
 hostnames, backend and iOS commits, database IDs and target digests, current

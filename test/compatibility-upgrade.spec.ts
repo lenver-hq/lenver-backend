@@ -6,13 +6,26 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import {
+  recoveryEpochContext,
+  type RecoveryEpoch,
+} from '../src/common/database/recovery-epoch-context';
+import {
   DatabaseService,
   IdentityDatabaseService,
 } from '../src/common/database/database.service';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import type { AuthResponse } from '../src/modules/auth/auth.types';
 import { IdentityEmailDelivery } from '../src/modules/auth/identity-email-delivery';
+import { digestDocument } from '../src/modules/recovery/recovery-evidence';
+import {
+  RECOVERY_EPOCH_AUTHORITY,
+  RecoveryEpochService,
+  type RecoveryEpochAuthority,
+} from '../src/modules/recovery/recovery-epoch';
+import { recoveryReplayDigest } from '../src/modules/recovery/recovery-epoch-replay';
+import { readPostgresRecoveryProvenance } from '../src/modules/recovery/recovery-postgres-observer';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from '../src/modules/recovery/recovery-writers';
 import { createRecoveryWriterFixture } from './recovery-writer.fixture';
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -24,7 +37,72 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
   let database: DatabaseService;
   let identity: IdentityDatabaseService;
   let writerFixture: ReturnType<typeof createRecoveryWriterFixture>;
+  let activeEpoch: RecoveryEpoch | undefined;
   let verificationCode: string;
+
+  async function releaseSyntheticEpoch() {
+    const provenance = await readPostgresRecoveryProvenance(pool);
+    const seal = await writerFixture.append({
+      ...provenance,
+      eventId: randomUUID(),
+      eventType: 'COVERAGE_SEAL',
+      writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+      occurredAt: new Date().toISOString(),
+    });
+    const replayPlan = {
+      tombstones: [],
+      blockedHolders: [],
+      revokedAppleMethods: [],
+    };
+    const epochBase = {
+      epoch: '41',
+      sourceGeneration: provenance.sourceGeneration,
+      schemaMarker: provenance.schemaMarker,
+    };
+    const replayDigest = recoveryReplayDigest(epochBase, {
+      evidenceDigest: seal.digest,
+      ...replayPlan,
+    });
+    await pool.query(
+      'SELECT public.reapply_recovery_epoch($1,$2,$3,$4,$5,$6,$7)',
+      [
+        epochBase.epoch,
+        provenance.sourceGeneration,
+        provenance.schemaMarker,
+        replayDigest,
+        '[]',
+        [],
+        [],
+      ],
+    );
+    const releaseDigest = digestDocument({
+      kind: 'synthetic-compatibility-epoch-release',
+      ...epochBase,
+      replayDigest,
+      evidenceDigest: seal.digest,
+    });
+    await pool.query('SELECT public.release_recovery_marker($1,$2,$3,$4,$5)', [
+      epochBase.epoch,
+      provenance.sourceGeneration,
+      provenance.schemaMarker,
+      replayDigest,
+      releaseDigest,
+    ]);
+    activeEpoch = {
+      ...epochBase,
+      replayDigest,
+      evidenceDigest: seal.digest,
+      recoveryBindingDigest: digestDocument({
+        kind: 'synthetic-compatibility-epoch-binding',
+        ...epochBase,
+        replayDigest,
+        evidenceDigest: seal.digest,
+        releaseDigest,
+      }),
+      sealSequence: seal.sequence,
+      fenceActive: () => true,
+    };
+  }
 
   beforeAll(async () => {
     if (!databaseUrl) return;
@@ -76,10 +154,24 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
       [writerKey],
     );
     writerFixture = createRecoveryWriterFixture(undefined, writerKey);
+    const epochAuthority: RecoveryEpochAuthority = {
+      async withCurrent(work) {
+        const current = activeEpoch;
+        if (!current)
+          throw new Error('Synthetic recovery epoch is not released');
+        return recoveryEpochContext.run(current, () => work(current));
+      },
+    };
 
     const module = await createHistoricalTestingModule({
       imports: [AppModule],
     })
+      .overrideProvider(RECOVERY_EPOCH_AUTHORITY)
+      .useValue(epochAuthority)
+      .overrideProvider(RecoveryEpochService)
+      .useValue(
+        new RecoveryEpochService(epochAuthority, writerFixture.evidence),
+      )
       .overrideProvider(RecoveryWriterEvidenceService)
       .useValue(writerFixture.evidence)
       .overrideProvider(IdentityEmailDelivery)
@@ -141,6 +233,24 @@ describeWithDatabase('V1 upgraded schema under the restricted runtime', () => {
         'UPDATE public.lenver_schema_version SET version = version',
       ),
     ).rejects.toMatchObject({ code: '42501' });
+    await releaseSyntheticEpoch();
+    const released = await pool.query<{
+      epoch: string;
+      replay_digest: string;
+      reconciliation_required: boolean;
+    }>(
+      `SELECT p.epoch::text, p.replay_digest, e.reconciliation_required
+       FROM public.recovery_epoch_projection p
+       CROSS JOIN public.lenver_environment e
+       WHERE p.singleton AND e.singleton`,
+    );
+    expect(released.rows).toEqual([
+      {
+        epoch: '41',
+        replay_digest: activeEpoch?.replayDigest,
+        reconciliation_required: false,
+      },
+    ]);
   });
 
   it('applies PostgreSQL statement_timeout to a slow read', async () => {

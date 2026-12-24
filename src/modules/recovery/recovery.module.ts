@@ -1,7 +1,14 @@
 import { recoveryReleaseParameters } from './recovery-reopen';
-import { createPublicKey } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createPrivateKey, createPublicKey, type KeyObject } from 'node:crypto';
+import { open, readFile } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { RECOVERY_CUSTODY, VerifiedRecoveryCustody } from './recovery-custody';
+import {
+  LocalRecoveryEvidenceStore,
+  keyIdFor,
+  type RecoveryEvidenceStore,
+} from './recovery-evidence';
 import {
   CustodyRecoveryEpochAuthority,
   RECOVERY_FENCE,
@@ -17,19 +24,31 @@ import { DatabaseModule } from '../../common/database/database.module';
 import {
   RecoveryAdmissionService,
   createDefaultRecoveryAdmission,
+  createDefaultSyntheticLaneAdmission,
 } from './recovery-admission';
 import { RecoveryAdmissionGuard } from './recovery-admission.guard';
 import { PostgresRecoveryProvenanceObserver } from './recovery-postgres-observer';
+import type { PostgresRecoveryProvenance } from './recovery-postgres-observer';
 import {
   RecoveryWriterEvidenceService,
   createDefaultRecoveryWriterEvidence,
 } from './recovery-writer-evidence';
+import { REQUIRED_RECOVERY_WRITER_DIGEST } from './recovery-writers';
+
+export const RECOVERY_EVIDENCE_STORE = Symbol('RECOVERY_EVIDENCE_STORE');
 
 @Module({
   imports: [DatabaseModule],
   providers: [
     { provide: RECOVERY_CUSTODY, useValue: null },
     { provide: RECOVERY_FENCE, useValue: null },
+    // The local store is only an evidence writer for a valid disposable lane.
+    {
+      provide: RECOVERY_EVIDENCE_STORE,
+      inject: [PostgresRecoveryProvenanceObserver],
+      useFactory: (observer: PostgresRecoveryProvenanceObserver) =>
+        createDefaultSyntheticRecoveryEvidenceStore(() => observer.observe()),
+    },
     {
       provide: RECOVERY_EPOCH_AUTHORITY,
       inject: [
@@ -103,7 +122,7 @@ import {
       useFactory: (
         observer: PostgresRecoveryProvenanceObserver,
         database: DatabaseService,
-        custody: VerifiedRecoveryCustody | null,
+        store: RecoveryEvidenceStore | null,
       ): Promise<RecoveryWriterEvidenceService> =>
         createDefaultRecoveryWriterEvidence(
           (client) => observer.observe(client),
@@ -151,12 +170,12 @@ import {
               throw new ConflictException({ code: 'IDEMPOTENCY_CONFLICT' });
             return Boolean(receipt);
           },
-          custody,
+          store,
         ),
       inject: [
         PostgresRecoveryProvenanceObserver,
         DatabaseService,
-        RECOVERY_CUSTODY,
+        RECOVERY_EVIDENCE_STORE,
       ],
     },
     RecoveryAdmissionGuard,
@@ -169,3 +188,105 @@ import {
   ],
 })
 export class RecoveryModule {}
+
+export async function createDefaultSyntheticRecoveryEvidenceStore(
+  provenance: () => Promise<PostgresRecoveryProvenance>,
+): Promise<RecoveryEvidenceStore | null> {
+  if (process.env.LENVER_SYNTHETIC_STAGING === undefined) return null;
+
+  try {
+    const admission = await createDefaultSyntheticLaneAdmission(provenance);
+    if (!admission) return null;
+    const activeEpoch = await admission.currentSyntheticEpoch();
+    if (!activeEpoch) return null;
+
+    const environmentId = process.env.LENVER_SYNTHETIC_STAGING_ENVIRONMENT_ID;
+    const evidencePath = process.env.LENVER_SYNTHETIC_STAGING_EVIDENCE_PATH;
+    const trustedHeadPath =
+      process.env.LENVER_SYNTHETIC_STAGING_TRUSTED_HEAD_PATH;
+    const pinnedHeadPath =
+      process.env.LENVER_SYNTHETIC_STAGING_PINNED_HEAD_PATH;
+    const evidencePublicKeyPath =
+      process.env.LENVER_SYNTHETIC_STAGING_EVIDENCE_PUBLIC_KEY_PATH;
+    const evidencePrivateKeyPath =
+      process.env.LENVER_SYNTHETIC_STAGING_EVIDENCE_PRIVATE_KEY_PATH;
+    const pinnedHeadPublicKeyPath =
+      process.env.LENVER_SYNTHETIC_STAGING_PIN_PUBLIC_KEY_PATH;
+    const pinnedHeadPrivateKeyPath =
+      process.env.LENVER_SYNTHETIC_STAGING_PIN_PRIVATE_KEY_PATH;
+    if (
+      !environmentId ||
+      !evidencePath ||
+      !trustedHeadPath ||
+      !pinnedHeadPath ||
+      !evidencePublicKeyPath ||
+      !evidencePrivateKeyPath ||
+      !pinnedHeadPublicKeyPath ||
+      !pinnedHeadPrivateKeyPath
+    )
+      return null;
+    const paths = [
+      evidencePath,
+      trustedHeadPath,
+      pinnedHeadPath,
+      evidencePublicKeyPath,
+      evidencePrivateKeyPath,
+      pinnedHeadPublicKeyPath,
+      pinnedHeadPrivateKeyPath,
+    ];
+    if (paths.some((path) => !isAbsolute(path))) return null;
+
+    const [publicKey, privateKey, pinnedHeadPublicKey, pinnedHeadPrivateKey] =
+      await Promise.all([
+        readConfiguredRecoveryKey(evidencePublicKeyPath, false),
+        readConfiguredRecoveryKey(evidencePrivateKeyPath, true),
+        readConfiguredRecoveryKey(pinnedHeadPublicKeyPath, false),
+        readConfiguredRecoveryKey(pinnedHeadPrivateKeyPath, true),
+      ]);
+    const store = new LocalRecoveryEvidenceStore({
+      evidencePath,
+      trustedHeadPath,
+      pinnedHeadPath,
+      environmentId,
+      publicKey,
+      privateKey,
+      pinnedHeadPublicKey,
+      pinnedHeadPrivateKey,
+    });
+    const records = await store.readVerifiedRecords();
+    return records.some(
+      (record) =>
+        record.digest === activeEpoch.evidenceDigest &&
+        record.eventType === 'COVERAGE_SEAL' &&
+        record.writerCoverageDigest === REQUIRED_RECOVERY_WRITER_DIGEST &&
+        record.sourceGeneration === activeEpoch.sourceGeneration &&
+        record.schemaMarker === activeEpoch.schemaMarker,
+    )
+      ? store
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readConfiguredRecoveryKey(
+  path: string,
+  privateKey: boolean,
+): Promise<KeyObject> {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await file.stat();
+    if (
+      !info.isFile() ||
+      info.size > 16 * 1024 ||
+      (privateKey && (info.mode & 0o077) !== 0)
+    )
+      throw new Error('Recovery key file is invalid');
+    const pem = await file.readFile({ encoding: 'utf8' });
+    const key = privateKey ? createPrivateKey(pem) : createPublicKey(pem);
+    keyIdFor(privateKey ? createPublicKey(key) : key);
+    return key;
+  } finally {
+    await file.close();
+  }
+}

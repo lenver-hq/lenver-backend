@@ -152,9 +152,37 @@ describe('synthetic staging policy', () => {
     setRuntimeUrls();
     const verified = new DatabaseService();
     const verifiedPool = verified as unknown as {
-      pool: { options: { ssl?: { rejectUnauthorized?: boolean } } };
+      pool: {
+        options: {
+          ssl?: {
+            rejectUnauthorized?: boolean;
+            checkServerIdentity?: (
+              servername: string,
+              certificate: { subjectaltname: string },
+            ) => Error | undefined;
+          };
+        };
+      };
     };
-    expect(verifiedPool.pool.options.ssl).toEqual({ rejectUnauthorized: true });
+    const verifiedSsl = verifiedPool.pool.options.ssl;
+    expect(verifiedSsl).toEqual(
+      expect.objectContaining({
+        rejectUnauthorized: true,
+        checkServerIdentity: expect.any(Function),
+      }),
+    );
+    expect(
+      verifiedSsl?.checkServerIdentity?.('staging.example.test', {
+        subjectaltname: 'DNS:staging.example.test',
+      }),
+    ).toBeUndefined();
+    expect(
+      verifiedSsl?.checkServerIdentity?.('staging.example.test', {
+        subjectaltname: 'DNS:incompatible.example.test',
+      }),
+    ).toEqual(
+      expect.objectContaining({ code: 'ERR_TLS_CERT_ALTNAME_INVALID' }),
+    );
     await verified.onModuleDestroy();
 
     process.env.LENVER_SYNTHETIC_STAGING_DATABASE_TARGET =

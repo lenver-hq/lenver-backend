@@ -1188,11 +1188,16 @@ paths:
     post:
       summary: Durably reserve reviewed OFX import terms
       description: >
-        Validates the preview and review against the current account revision, then
-        stores the holder, account, original key, document digest, preview token,
-        normalized row decisions and that revision before financial effects. Repeating
-        the same request returns the original reservation without extending its fixed
-        window. The OFX text is validated but is not persisted in the reservation.
+        Revalidates the preview, row decisions and candidates against the current
+        account revision on every call before returning or creating the durable
+        reservation. It stores the holder, account, original key, document digest,
+        preview token, normalized row decisions and validated revision before financial
+        effects; the OFX text is not persisted. Repeating the same request while its
+        preview remains current returns the original reservation without extending its
+        fixed window. A conflict does not establish absence of a committed effect. Keep
+        the original key and recover through GET /mvp/ofx-imports/intents or POST
+        /mvp/ofx-imports/receipt; a still-reserved intent can be closed without the
+        original document through POST /mvp/intents/close.
       operationId: reserveMvpOfxImport
       security: [{ bearerAuth: [] }]
       parameters:

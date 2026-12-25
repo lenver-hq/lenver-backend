@@ -46,6 +46,16 @@ curl https://fintech-api-87yw.onrender.com/health
 
 ## Current Scope
 
+The OFX import endpoints support a limited XML banking profile for one BRL
+checking account. Preview, reservation, confirmation, and receipt recovery are
+documented in the [OpenAPI contract](./openapi.yaml). Confirmation commits the
+batch and receipt atomically. A durable reservation can be recovered or closed
+without retaining the source file. Reimported FITIDs are recognized and manual
+matches require an explicit link. The [iOS PR #25](https://github.com/lenver-hq/lenver-ios/pull/25)
+final report records a passing integrated simulator journey against a disposable
+local PostgreSQL backend. Physical-device, manual VoiceOver, and TestFlight
+gates remain open.
+
 The API provides:
 
 - Transaction creation with PostgreSQL persistence

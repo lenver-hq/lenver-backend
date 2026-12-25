@@ -14,6 +14,8 @@ export const RECOVERY_INVENTORY_DATASETS = {
   accounts: ['accounts', 'categories', 'mvp_accounts'],
   financial_effects: [
     'transactions',
+    'mvp_ofx_sources',
+    'mvp_ofx_identities',
     'mvp_balance_checks',
     'mvp_expense_recoveries',
     'mvp_movement_versions',

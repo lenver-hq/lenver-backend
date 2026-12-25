@@ -60,6 +60,8 @@ for (const table of [
 ])
   project(table);
 project('mvp_accounts', ['account_id']);
+project('mvp_ofx_sources', ['user_id', 'account_id']);
+project('mvp_ofx_identities', ['user_id', 'account_id', 'identity']);
 project('mvp_check_replacements', ['original_id']);
 project('mvp_check_resolution_events', ['account_id', 'check_id', 'revision']);
 project('mvp_check_resolution_state', ['account_id', 'check_id']);

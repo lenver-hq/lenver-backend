@@ -343,7 +343,8 @@ psql_db lenver_partial_schema_test -f migrations/20261217_v6b_recovery_epoch.sql
 
 for migration in \
   migrations/20261217_v6b_recovery_epoch.sql \
-  migrations/20261217_v6b_recovery_reopen.sql; do
+  migrations/20261217_v6b_recovery_reopen.sql \
+  migrations/20261225_mvp_ofx_imports.sql; do
   psql_db lenver_bootstrap_test -f "$migration" >/dev/null
   psql_db lenver_upgrade_test -f "$migration" >/dev/null
 done
@@ -517,6 +518,7 @@ const migrationNames = [
   'migrations/20261207_v6b_identity_sql_boundary.sql',
   'migrations/20261217_v6b_recovery_epoch.sql',
   'migrations/20261217_v6b_recovery_reopen.sql',
+  'migrations/20261225_mvp_ofx_imports.sql',
 ];
 const manifest = {
   formatVersion: 1,

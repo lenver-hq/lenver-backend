@@ -22,6 +22,7 @@ export type RecoverySnapshotRow = {
 const financialOperations = new Set([
   'mvp.account.open',
   'mvp.transactions.register',
+  'mvp.ofx.confirm',
   'mvp.check.confirm',
   'mvp.recovery.confirm',
   'mvp.audit.confirm',
@@ -435,6 +436,12 @@ export function linkRecoveryEvents(
           ['mvp_movement_versions', 'mvp_write_key'],
           ['mvp_base_versions', 'write_key'],
           ['mvp_attribution_versions', 'write_key'],
+          ...(operation === 'mvp.ofx.confirm'
+            ? [
+                ['mvp_ofx_identities', 'batch_key'],
+                ['transactions', 'mvp_ofx_batch_key'],
+              ]
+            : []),
         ].flatMap(([dataset, field]) => scoped(find(dataset, field, id)));
         if (
           receipts.length > 1 ||
@@ -467,6 +474,23 @@ export function linkRecoveryEvents(
           return result('CONFIRMED_LOST');
         }
         const response = object(receipt.data.response);
+        if (operation === 'mvp.ofx.confirm') {
+          const match =
+            intent &&
+            anchors.length === 0 &&
+            ofxBatchEffect(
+              id,
+              response,
+              intent,
+              receipt,
+              financialEffects,
+              find,
+            );
+          if (!match || match.rows.some((row) => !sameHolder(row)))
+            return result('DIVERGENT');
+          for (const row of match.rows) add(row);
+          return effect(match.requestHash, match.proof, match.receipt);
+        }
         const anchoredAudit =
           operation === 'mvp.audit.confirm' &&
           [
@@ -865,6 +889,179 @@ type FindRows = (
   field: string,
   value: unknown,
 ) => RecoverySnapshotRow[];
+
+function ofxBatchEffect(
+  batchId: string,
+  stored: Fields,
+  intent: RecoverySnapshotRow,
+  parent: RecoverySnapshotRow,
+  effects: RecoverySnapshotRow[],
+  find: (
+    dataset: string,
+    field: string,
+    value: unknown,
+  ) => RecoverySnapshotRow[],
+) {
+  const receipt = object(stored.receipt);
+  const proof = object(stored.proof);
+  const accountId = intent.data.target_id;
+  const requestHash = parent.data.request_hash;
+  const validRevision = (value: unknown): value is string =>
+    typeof value === 'string' && /^[1-9]\d{0,18}$/.test(value);
+  if (
+    typeof accountId !== 'string' ||
+    typeof requestHash !== 'string' ||
+    intent.data.status !== 'committed' ||
+    intent.data.request_hash !== requestHash ||
+    receipt.id !== batchId ||
+    receipt.accountId !== accountId ||
+    !validRevision(receipt.previousRevision) ||
+    !validRevision(receipt.revision) ||
+    object(intent.data.terms).previousRevision !== receipt.previousRevision ||
+    !instant(receipt.confirmedAt) ||
+    !Array.isArray(receipt.items) ||
+    !receipt.items.length ||
+    receipt.items.length > 100 ||
+    !Array.isArray(proof.effects)
+  )
+    return;
+
+  const rows: RecoverySnapshotRow[] = [];
+  if (proof.effects.length) {
+    const [source, extra] = find(
+      'mvp_ofx_sources',
+      'account_id',
+      accountId,
+    ).filter((row) => row.holder === parent.holder);
+    if (!source || extra || source.data.source_digest !== proof.sourceDigest)
+      return;
+    rows.push(source);
+  } else if (proof.sourceDigest !== null) return;
+
+  let revision = BigInt(receipt.previousRevision);
+  let proofIndex = 0;
+  let matchedEffects = 0;
+  for (const [index, value] of receipt.items.entries()) {
+    const item = object(value);
+    if (item.row !== index + 1) return;
+    if (item.status === 'ignored' || item.status === 'ineligible') {
+      if (
+        typeof item.reason !== 'string' ||
+        'movementId' in item ||
+        'revision' in item
+      )
+        return;
+      continue;
+    }
+    if (
+      !['imported', 'linked'].includes(String(item.status)) ||
+      item.revision !== String(++revision)
+    )
+      return;
+    const witness = object(proof.effects[proofIndex++]);
+    const [identity, extraIdentity] = effects.filter(
+      (row) =>
+        row.dataset === 'mvp_ofx_identities' &&
+        row.data.source_row === String(item.row),
+    );
+    if (
+      !identity ||
+      extraIdentity ||
+      witness.row !== item.row ||
+      identity.data.account_id !== accountId ||
+      identity.data.identity !== witness.identity ||
+      identity.data.fingerprint !== witness.fingerprint ||
+      identity.data.child_key !== witness.childKey ||
+      identity.data.movement_id !== item.movementId ||
+      String(identity.data.revision) !== item.revision
+    )
+      return;
+    const [movement, extraMovement] = find(
+      'transactions',
+      'id',
+      item.movementId,
+    ).filter(
+      (row) =>
+        row.holder === parent.holder && row.data.account_id === accountId,
+    );
+    if (!movement || extraMovement) return;
+    rows.push(identity, movement);
+    matchedEffects++;
+    if (item.status === 'linked') {
+      if (
+        witness.childKey !== null ||
+        witness.childReceipt !== null ||
+        movement.data.mvp_ofx_batch_key !== null ||
+        movement.data.mvp_recovery_id !== null
+      )
+        return;
+      continue;
+    }
+    if (typeof witness.childKey !== 'string') return;
+    const [child, extraChild] = find(
+      'idempotency_keys',
+      'idempotency_key',
+      witness.childKey,
+    ).filter((row) => row.holder === parent.holder);
+    const [childIntent, extraIntent] = find(
+      'mvp_write_intents',
+      'intent_key',
+      witness.childKey,
+    ).filter((row) => row.holder === parent.holder);
+    const individual = object(witness.childReceipt);
+    if (
+      !child ||
+      extraChild ||
+      !childIntent ||
+      extraIntent ||
+      childIntent.data.operation !== 'mvp.ofx.movement' ||
+      childIntent.data.status !== 'committed' ||
+      childIntent.data.target_id !== accountId ||
+      childIntent.data.environment !== intent.data.environment ||
+      childIntent.data.request_hash !== child.data.request_hash ||
+      object(childIntent.data.terms).batchId !== batchId ||
+      object(childIntent.data.terms).row !== item.row ||
+      canonicalJson(child.data.response) !== canonicalJson(individual) ||
+      individual.id !== item.movementId ||
+      individual.batchId !== batchId ||
+      individual.revision !== item.revision ||
+      individual.accountId !== accountId ||
+      (individual.description ?? null) !== movement.data.description ||
+      (individual.occurrenceDay ?? null) !== movement.data.occurrence_day ||
+      (individual.occurrenceZone ?? null) !== movement.data.occurrence_zone ||
+      (individual.occurrenceDay === null
+        ? timestamp(individual.occurredAt) !==
+          timestamp(movement.data.occurred_at)
+        : individual.occurredAt !== null) ||
+      timestamp(individual.occurrenceStart) !==
+        timestamp(movement.data.occurred_at) ||
+      (individual.occurrenceEnd === null
+        ? movement.data.latest_occurrence_at !== null
+        : timestamp(individual.occurrenceEnd) !==
+          timestamp(movement.data.latest_occurrence_at)) ||
+      !correspondingFields(movement.data, individual, {
+        type: 'type',
+        currency: 'currency',
+        amountMinor: 'amount_minor',
+        createdAt: 'created_at',
+      }) ||
+      String(movement.data.mvp_revision) !== item.revision ||
+      movement.data.mvp_ofx_batch_key !== batchId ||
+      movement.data.mvp_write_key !== witness.childKey ||
+      !effects.includes(movement)
+    )
+      return;
+    rows.push(child, childIntent);
+    matchedEffects++;
+  }
+  if (
+    proofIndex !== proof.effects.length ||
+    matchedEffects !== effects.length ||
+    String(revision) !== receipt.revision
+  )
+    return;
+  return { rows, requestHash, proof, receipt };
+}
 
 function financialEffect(
   operation: string,

@@ -50,6 +50,7 @@ const migrations = [
     '20261207_v6b_local_writer_hardening',
     '20261207_v6b_finance_sql_boundary',
     '20261207_v6b_identity_sql_boundary',
+    '20261225_mvp_ofx_imports',
   ].map((name) => `migrations/${name}.sql`),
 ].map((path) => readFileSync(path, 'utf8'));
 

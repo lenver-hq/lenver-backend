@@ -74,6 +74,14 @@ test('OFX operations require financial authentication and use explicit request a
   );
 });
 
+test('OFX reservation revalidates revision and describes conflict recovery', () => {
+  const description = spec.paths['/mvp/ofx-imports/reserve'].post.description;
+  assert.match(description, /current account revision on every call/);
+  assert.match(description, /conflict does not establish absence of a committed effect/i);
+  assert.match(description, /keep the original key and recover through/i);
+  assert.match(description, /closed without the original document/i);
+});
+
 test('OFX review requires a movement target exclusively for link decisions', () => {
   assert.ok(
     validate('OfxConfirmationRequest', {

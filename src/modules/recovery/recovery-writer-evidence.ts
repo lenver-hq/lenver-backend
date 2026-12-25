@@ -80,6 +80,7 @@ const keyedOperations = [
   'mvp.check.confirm',
   'mvp.recovery.confirm',
   'mvp.transactions.register',
+  'mvp.ofx.confirm',
   'transactions.create',
   'auth.logout',
   'auth.password_change',

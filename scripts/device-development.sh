@@ -234,6 +234,7 @@ start() {
         migrations/20261207_v6b_identity_sql_boundary.sql \
         migrations/20261217_v6b_recovery_epoch.sql \
         migrations/20261217_v6b_recovery_reopen.sql \
+        migrations/20261225_mvp_ofx_imports.sql \
         ; do
         # Each source file has its own transaction delimiters.
         sed -E '/^[[:space:]]*(BEGIN|COMMIT);[[:space:]]*$/d' "$BACKEND_DIR/$migration"

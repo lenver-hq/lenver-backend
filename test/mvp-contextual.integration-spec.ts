@@ -2,7 +2,12 @@ import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { createHistoricalTestingModule } from './historical-epoch.fixture';
 import { readFileSync } from 'node:fs';
 import { NestExpressApplication } from '@nestjs/platform-express';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import {
+  createHash,
+  generateKeyPairSync,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto';
 import { Pool } from 'pg';
 import request from 'supertest';
 import { tap } from 'rxjs';
@@ -20,7 +25,13 @@ import {
 } from '../src/common/database/recovery-epoch-context';
 import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AuthResponse } from '../src/modules/auth/auth.types';
+import {
+  linkRecoveryEvents,
+  type RecoverySnapshotRow,
+} from '../src/modules/recovery/recovery-event-links';
 import { digestDocument } from '../src/modules/recovery/recovery-evidence';
+import { inventoryReferenceKeyId } from '../src/modules/recovery/recovery-inventory';
+import { capturePostgresRecoveryInventory } from '../src/modules/recovery/recovery-postgres-inventory';
 import {
   RECOVERY_EPOCH_AUTHORITY,
   RecoveryEpochService,
@@ -128,6 +139,19 @@ describeWithDatabase(
           'utf8',
         ),
       );
+      await owner.query(
+        readFileSync(
+          'migrations/20261206_v6b_identity_method_witness.sql',
+          'utf8',
+        ),
+      );
+      for (const migration of [
+        '20261206_v6b_deletion_proof_witness.sql',
+        '20261206_v6b_deletion_acceptance_witness.sql',
+        '20261207_v6b_deletion_worker_recovery.sql',
+      ]) {
+        await owner.query(readFileSync(`migrations/${migration}`, 'utf8'));
+      }
       const barrier = await owner.query<{ installed: boolean }>(
         `SELECT to_regclass('public.financial_writer_evidence_key') IS NOT NULL AS installed`,
       );
@@ -139,12 +163,6 @@ describeWithDatabase(
           ),
         );
       }
-      await owner.query(
-        readFileSync(
-          'migrations/20261206_v6b_identity_method_witness.sql',
-          'utf8',
-        ),
-      );
       await owner.query(
         readFileSync(
           'migrations/20261207_v6b_contextual_writer_barrier.sql',
@@ -174,6 +192,9 @@ describeWithDatabase(
       );
       await owner.query(
         readFileSync('migrations/20261217_v6b_recovery_reopen.sql', 'utf8'),
+      );
+      await owner.query(
+        readFileSync('migrations/20261225_mvp_ofx_imports.sql', 'utf8'),
       );
       let financialWriterKey = (
         await owner.query<{ key_bytes: Buffer }>(
@@ -930,6 +951,713 @@ describeWithDatabase(
           )
         ).revision,
       ).toBe('6');
+    });
+
+    function statement(
+      rows: Array<[string, string, string, string]>,
+      bank = 'OFX-SYNTHETIC-BANK',
+    ) {
+      return `<?xml version="1.0" encoding="UTF-8"?>
+        <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>
+        <CURDEF>BRL</CURDEF><BANKACCTFROM><BANKID>${bank}</BANKID>
+        <ACCTID>OFX-SYNTHETIC-ACCOUNT</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>
+        <BANKTRANLIST>${rows
+          .map(
+            ([fitid, type, amount, when]) =>
+              `<STMTTRN><TRNTYPE>${type}</TRNTYPE><DTPOSTED>${when}</DTPOSTED>
+          <TRNAMT>${amount}</TRNAMT><FITID>${fitid}</FITID><NAME>Synthetic sample</NAME></STMTTRN>`,
+          )
+          .join('')}</BANKTRANLIST>
+        <LEDGERBAL><BALAMT>9999.99</BALAMT></LEDGERBAL>
+        </STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+    }
+
+    async function ofxState(f: Awaited<ReturnType<typeof register>>) {
+      const {
+        rows: [state],
+      } = await owner.query(
+        `SELECT revision::text, base_minor::text,
+          (SELECT count(*)::int FROM public.transactions WHERE user_id = $1) AS movements,
+          (SELECT count(*)::int FROM public.mvp_ofx_identities WHERE user_id = $1) AS identities,
+          (SELECT count(*)::int FROM public.mvp_ofx_sources WHERE user_id = $1) AS sources,
+          (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id = $1) AS receipts,
+          (SELECT count(*)::int FROM public.mvp_write_intents WHERE holder = $1) AS intents
+         FROM public.mvp_accounts WHERE user_id = $1`,
+        [f.principalId],
+      );
+      return state as Record<string, number | string>;
+    }
+
+    it('OFX reviews manual matches, preserves distinct FITIDs, coverage and check originals, and reconciles the batch', async () => {
+      const f = await register();
+      const other = await register();
+      const manualKey = randomUUID();
+      const manual = {
+        accountId: f.accountId,
+        type: 'expense',
+        currency: 'BRL',
+        amountMinor: '1850',
+        description: 'Manual synthetic sample',
+        occurredAt: '2026-01-02T11:00:00Z',
+        expectedRevision: '1',
+        clientMutationId: randomUUID(),
+      };
+      await f
+        .post('/mvp/transactions/reserve', manualKey)
+        .send(manual)
+        .expect(200);
+      const originalManual = await f
+        .post('/mvp/transactions', manualKey)
+        .send(manual)
+        .expect(201);
+      const checkTerms = {
+        accountId: f.accountId,
+        observedMinor: '8000',
+        referenceAt,
+      };
+      await f.post('/mvp/check-previews').send(checkTerms).expect(200);
+      const check = { ...checkTerms, expectedRevision: '2' };
+      const checkKey = randomUUID();
+      await f.post('/mvp/checks/reserve', checkKey).send(check).expect(200);
+      await f.post('/mvp/checks', checkKey).send(check).expect(201);
+      const checks = async () =>
+        (
+          await owner.query(
+            'SELECT to_jsonb(c) AS row FROM public.mvp_balance_checks c WHERE user_id = $1',
+            [f.principalId],
+          )
+        ).rows;
+      const originalChecks = await checks();
+
+      const rows: Array<[string, string, string, string]> = [
+        ['OFX-SYNTHETIC-001', 'DEBIT', '-18.50', '20260102110000[0:GMT]'],
+        [
+          'OFX-SYNTHETIC-002',
+          'DEBIT',
+          '-9.00',
+          '20260103121500.123456[-3:BRT]',
+        ],
+        [
+          'OFX-SYNTHETIC-003',
+          'DEBIT',
+          '-9.00',
+          '20260103121500.123456[-3:BRT]',
+        ],
+        ['OFX-SYNTHETIC-004', 'CREDIT', '350', '20260104'],
+        ['OFX-SYNTHETIC-005', 'DEBIT', '-42.00', '20251228'],
+        ['OFX-SYNTHETIC-006', 'CREDIT', '5', '20260101'],
+        ['OFX-SYNTHETIC-007', 'CREDIT', '5', '20260102'],
+        ['OFX-SYNTHETIC-008', 'CREDIT', '5', '20260105111500'],
+        ['OFX-SYNTHETIC-009', 'CREDIT', '6', '20260106'],
+        ['OFX-SYNTHETIC-010', 'XFER', '3', '20260106'],
+      ];
+      const input = { accountId: f.accountId, ofx: statement(rows) };
+      const preview = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      expect(preview.headers['cache-control']).toBe('no-store');
+      expect(
+        preview.body.items.map((item: { status: string }) => item.status),
+      ).toEqual([
+        'review_required',
+        'eligible',
+        'eligible',
+        'eligible',
+        'ineligible',
+        'ineligible',
+        'ineligible',
+        'ineligible',
+        'eligible',
+        'ineligible',
+      ]);
+      expect(preview.body.items[0].candidates).toEqual([
+        expect.objectContaining({
+          id: originalManual.body.id,
+          description: manual.description,
+        }),
+      ]);
+      expect(
+        preview.body.items
+          .slice(4, 8)
+          .map((item: { reason: string }) => item.reason),
+      ).toEqual([
+        'before_coverage',
+        'insufficient_precision',
+        'insufficient_precision',
+        'insufficient_precision',
+      ]);
+      expect(preview.body.items[1].instant).toBe('2026-01-03T15:15:00.123456Z');
+      await other.post('/mvp/ofx-imports/preview').send(input).expect(404);
+      const body = {
+        ...input,
+        previewToken: preview.body.previewToken,
+        decisions: [
+          { row: 1, action: 'link', movementId: originalManual.body.id },
+          { row: 2, action: 'import' },
+          { row: 3, action: 'import' },
+          { row: 4, action: 'import' },
+          { row: 9, action: 'ignore' },
+        ],
+      };
+      const before = await ofxState(f);
+      await f
+        .post('/mvp/ofx-imports/confirm')
+        .send({ ...body, decisions: body.decisions.slice(1) })
+        .expect(409);
+      await f
+        .post('/mvp/ofx-imports/confirm')
+        .send({
+          ...body,
+          decisions: [
+            { ...body.decisions[0], movementId: randomUUID() },
+            ...body.decisions.slice(1),
+          ],
+        })
+        .expect(409);
+      expect(await ofxState(f)).toEqual(before);
+      const key = randomUUID();
+      await expect(
+        f
+          .post('/mvp/ofx-imports/confirm', key)
+          .set('X-V44-Response-Loss', '1')
+          .send(body)
+          .then(({ status }) => status),
+      ).rejects.toHaveProperty('code', 'ECONNRESET');
+      const original = await f
+        .post('/mvp/ofx-imports/receipt', key)
+        .send({ accountId: f.accountId })
+        .expect(200);
+      const receipt = original.body.receipt;
+      const terminal = await f
+        .post('/mvp/intents/close', key)
+        .send({ confirmed: true })
+        .expect(200);
+      expect(terminal.body.receipt).toEqual(receipt);
+      const pending = await http()
+        .get('/mvp/intents/pending')
+        .set('Authorization', `Bearer ${f.tokens.accessToken}`)
+        .expect(200);
+      expect(pending.body.intents).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: 'mvp.transactions.register',
+            intentKey: manualKey,
+          }),
+        ]),
+      );
+      expect(pending.body.intents).not.toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            operation: expect.stringMatching(/^mvp\.ofx\./),
+          }),
+        ]),
+      );
+      expect(receipt).toMatchObject({
+        id: key,
+        previousRevision: '3',
+        revision: '7',
+      });
+      expect(
+        receipt.items.map((item: { status: string }) => item.status),
+      ).toEqual([
+        'linked',
+        'imported',
+        'imported',
+        'imported',
+        'ineligible',
+        'ineligible',
+        'ineligible',
+        'ineligible',
+        'ignored',
+        'ineligible',
+      ]);
+      expect(receipt.items[1].movementId).not.toBe(receipt.items[2].movementId);
+      expect(receipt.items[0].movementId).toBe(originalManual.body.id);
+      expect(await checks()).toEqual(originalChecks);
+      expect(await ofxState(f)).toMatchObject({
+        revision: '7',
+        base_minor: '10000',
+        movements: 4,
+        identities: 4,
+        sources: 1,
+      });
+      await f
+        .post('/mvp/ofx-imports/confirm', key)
+        .send({ ...body, decisions: [...body.decisions].reverse() })
+        .expect(200, receipt);
+      await f
+        .post('/mvp/ofx-imports/confirm', key)
+        .send({ ...body, decisions: body.decisions.slice(1) })
+        .expect(409);
+      await other
+        .post('/mvp/ofx-imports/receipt', key)
+        .send({ accountId: f.accountId })
+        .expect(200, { receipt: null });
+      await f
+        .post('/mvp/transactions/receipt', manualKey)
+        .send(manual)
+        .expect(200, { receipt: originalManual.body });
+      await f
+        .post('/mvp/transactions', manualKey)
+        .send(manual)
+        .expect(201, originalManual.body);
+      const reimport = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      expect(
+        reimport.body.items
+          .slice(0, 4)
+          .map((item: { status: string }) => item.status),
+      ).toEqual(Array(4).fill('already_registered'));
+      const reimported = await f
+        .post('/mvp/ofx-imports/confirm')
+        .send({
+          ...input,
+          previewToken: reimport.body.previewToken,
+          decisions: [{ row: 9, action: 'ignore' }],
+        })
+        .expect(200);
+      expect(reimported.body.revision).toBe('7');
+
+      const changed = rows.map(
+        (row, index): [string, string, string, string] =>
+          index === 1 ? [row[0], row[1], '-9.01', row[3]] : row,
+      );
+      await f
+        .post('/mvp/ofx-imports/preview')
+        .send({ ...input, ofx: statement(changed) })
+        .expect(409);
+      await f
+        .post('/mvp/ofx-imports/preview')
+        .send({ ...input, ofx: statement(rows, 'OTHER-SYNTHETIC-BANK') })
+        .expect(409);
+      await f
+        .post('/mvp/ofx-imports/preview')
+        .send({ ...input, ofx: statement([...rows, rows[1]]) })
+        .expect(400);
+      const otherPreview = await other
+        .post('/mvp/ofx-imports/preview')
+        .send({ ...input, accountId: other.accountId })
+        .expect(200);
+      expect(otherPreview.body.items[1].status).toBe('eligible');
+
+      const batchEvents = (await recoveryFixture.readRecords()).filter(
+        (record) => record.operationRef === `mvp.ofx.confirm:${key}`,
+      );
+      const provenance = await readPostgresRecoveryProvenance(owner);
+      const seal = await recoveryFixture.append({
+        ...provenance,
+        occurredAt: new Date().toISOString(),
+        eventId: randomUUID(),
+        eventType: 'COVERAGE_SEAL',
+        writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+      });
+      const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+      const inventory = await capturePostgresRecoveryInventory({
+        pool: owner,
+        evidenceStore: { readVerifiedRecords: recoveryFixture.readRecords },
+        referenceKey: recoveryFixture.referenceKey,
+        privateKey,
+        publicKey,
+        side: 'reference',
+        cut: {
+          ...provenance,
+          environmentId: seal.environmentId,
+          restoreId: 'synthetic-ofx-restore',
+          schemaChecksum: digestDocument([
+            'synthetic',
+            '20261225_mvp_ofx_imports',
+          ]),
+          evidenceSequence: seal.sequence,
+          evidenceDigest: seal.digest,
+          referenceKeyId: inventoryReferenceKeyId(recoveryFixture.referenceKey),
+        },
+      });
+      const batchEventIds = new Set(batchEvents.map(({ eventId }) => eventId));
+      expect(
+        inventory.eventLinks
+          .filter(({ eventId }) => batchEventIds.has(eventId))
+          .map(({ state }) => state),
+      ).toEqual(['PRESERVED', 'PRESERVED']);
+
+      const snapshot: RecoverySnapshotRow[] = [];
+      const connection = await owner.connect();
+      try {
+        await connection.query("BEGIN READ ONLY; SET LOCAL TIME ZONE 'UTC'");
+        for (const [dataset, holder] of [
+          ['mvp_ofx_sources', 'user_id'],
+          ['mvp_ofx_identities', 'user_id'],
+          ['transactions', 'user_id'],
+          ['idempotency_keys', 'user_id'],
+          ['mvp_write_intents', 'holder'],
+        ]) {
+          const { rows: entries } = await connection.query<{
+            data: Record<string, unknown>;
+          }>(
+            `SELECT to_jsonb(r) || COALESCE((SELECT jsonb_object_agg(field, value::text)
+              FROM jsonb_each(to_jsonb(r)) AS entry(field, value)
+              WHERE jsonb_typeof(value) = 'number'), '{}'::jsonb) AS data
+             FROM public.${dataset} r WHERE ${holder} = $1`,
+            [f.principalId],
+          );
+          entries.forEach(({ data }) =>
+            snapshot.push({
+              dataset,
+              data,
+              holder: f.principalId,
+              rowRef: String(snapshot.length),
+            }),
+          );
+        }
+      } finally {
+        await connection.query('ROLLBACK');
+        connection.release();
+      }
+      const reconcile = (entries: RecoverySnapshotRow[]) =>
+        linkRecoveryEvents(
+          batchEvents,
+          entries,
+          recoveryFixture.referenceKey,
+          new Map(),
+        ).map(({ state }) => state);
+      expect(reconcile(snapshot)).toEqual(['PRESERVED', 'PRESERVED']);
+      const missingChild = snapshot.filter(
+        ({ dataset, data }) =>
+          dataset !== 'idempotency_keys' ||
+          (data.response as { id?: string }).id !== receipt.items[1].movementId,
+      );
+      expect(reconcile(missingChild)).toEqual(['DIVERGENT', 'DIVERGENT']);
+      expect(JSON.stringify(snapshot)).not.toMatch(
+        /OFX-SYNTHETIC-(BANK|ACCOUNT|002)/,
+      );
+      expect(JSON.stringify(batchEvents)).not.toContain('Synthetic sample');
+    });
+
+    it('OFX rolls back a failed multi-row commit and serializes same-key and competing confirmations', async () => {
+      const f = await register();
+      const ofx = statement([
+        ['OFX-SYNTHETIC-A', 'CREDIT', '10', '20260103'],
+        ['OFX-SYNTHETIC-B', 'DEBIT', '-2', '20260104'],
+      ]);
+      const input = { accountId: f.accountId, ofx };
+      const { body: preview } = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      const body = {
+        ...input,
+        previewToken: preview.previewToken,
+        decisions: [
+          { row: 1, action: 'import' },
+          { row: 2, action: 'import' },
+        ],
+      };
+      const before = await ofxState(f);
+      const key = randomUUID();
+      await owner.query(`
+        CREATE FUNCTION public.test_fail_ofx_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'Injected OFX rollback';
+        END $$;
+        CREATE CONSTRAINT TRIGGER test_fail_ofx_commit AFTER INSERT ON public.mvp_ofx_identities
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_row = 2)
+        EXECUTE FUNCTION public.test_fail_ofx_commit();
+      `);
+      try {
+        await f.post('/mvp/ofx-imports/confirm', key).send(body).expect(503);
+        expect(await ofxState(f)).toEqual({
+          ...before,
+          intents: Number(before.intents) + 1,
+        });
+        const pendingIntent = await owner.query<{ status: string }>(
+          'SELECT status FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2',
+          [f.principalId, key],
+        );
+        expect(pendingIntent.rows).toEqual([{ status: 'reserved' }]);
+        await f
+          .post('/mvp/ofx-imports/receipt', key)
+          .send({ accountId: f.accountId })
+          .expect(200, { receipt: null });
+      } finally {
+        await owner.query(
+          'DROP TRIGGER test_fail_ofx_commit ON public.mvp_ofx_identities; DROP FUNCTION public.test_fail_ofx_commit()',
+        );
+      }
+
+      const competing = randomUUID();
+      const responses = await Promise.all([
+        f.post('/mvp/ofx-imports/confirm', key).send(body),
+        f.post('/mvp/ofx-imports/confirm', key).send(body),
+        f.post('/mvp/ofx-imports/confirm', competing).send(body),
+      ]);
+      expect(responses.map((response) => response.status)).toEqual([
+        200, 200, 409,
+      ]);
+      expect(responses[0].body).toEqual(responses[1].body);
+      expect(await ofxState(f)).toEqual(
+        expect.objectContaining({
+          revision: '3',
+          movements: 2,
+          identities: 2,
+          sources: 1,
+          receipts: Number(before.receipts) + 3,
+          intents: Number(before.intents) + 3,
+        }),
+      );
+      const further = statement([
+        ['OFX-SYNTHETIC-C', 'CREDIT', '2', '20260104'],
+      ]);
+      const next = { ...input, ofx: further };
+      const { body: fresh } = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(next)
+        .expect(200);
+      const nextKey = randomUUID();
+      recoveryFixture.failNextConfirmationFor(`mvp.ofx.confirm:${nextKey}`);
+      await f
+        .post('/mvp/ofx-imports/confirm', nextKey)
+        .send({
+          ...next,
+          previewToken: fresh.previewToken,
+          decisions: [{ row: 1, action: 'import' }],
+        })
+        .expect(503);
+      const recovered = await f
+        .post('/mvp/ofx-imports/receipt', nextKey)
+        .send({ accountId: f.accountId })
+        .expect(200);
+      expect(recovered.body.receipt).toMatchObject({
+        id: nextKey,
+        revision: '4',
+      });
+      expect(await ofxState(f)).toMatchObject({
+        revision: '4',
+        movements: 3,
+        identities: 3,
+      });
+    });
+
+    it('keeps a rolled-back OFX reservation recoverable after a later account revision', async () => {
+      const f = await register();
+      const ofx = statement([
+        ['OFX-SYNTHETIC-ROLLBACK-A', 'CREDIT', '10', '20260103'],
+        ['OFX-SYNTHETIC-ROLLBACK-B', 'DEBIT', '-2', '20260104'],
+      ]);
+      const input = { accountId: f.accountId, ofx };
+      const { body: preview } = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      const body = {
+        ...input,
+        previewToken: preview.previewToken,
+        decisions: [
+          { row: 1, action: 'import' },
+          { row: 2, action: 'import' },
+        ],
+      };
+      const key = randomUUID();
+      await f
+        .post('/mvp/ofx-imports/reserve', key)
+        .send(body)
+        .expect(200)
+        .expect(({ body: response }) =>
+          expect(response.intent).toMatchObject({
+            intentKey: key,
+            operation: 'mvp.ofx.confirm',
+            status: 'reserved',
+          }),
+        );
+      await owner.query(`
+        CREATE FUNCTION public.test_fail_ofx_revision_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          RAISE EXCEPTION 'Injected OFX rollback before revision change';
+        END $$;
+        CREATE CONSTRAINT TRIGGER test_fail_ofx_revision_commit AFTER INSERT ON public.mvp_ofx_identities
+        DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.source_row = 2)
+        EXECUTE FUNCTION public.test_fail_ofx_revision_commit();
+      `);
+      try {
+        await f.post('/mvp/ofx-imports/confirm', key).send(body).expect(503);
+      } finally {
+        await owner.query(
+          'DROP TRIGGER test_fail_ofx_revision_commit ON public.mvp_ofx_identities; DROP FUNCTION public.test_fail_ofx_revision_commit()',
+        );
+      }
+
+      const movementKey = randomUUID();
+      const movement = {
+        accountId: f.accountId,
+        type: 'income',
+        amountMinor: '25',
+        currency: 'BRL',
+        occurredAt: '2026-01-03T09:00:00Z',
+        clientMutationId: randomUUID(),
+        expectedRevision: '1',
+      };
+      await f
+        .post('/mvp/transactions/reserve', movementKey)
+        .send(movement)
+        .expect(200);
+      await f
+        .post('/mvp/transactions', movementKey)
+        .send(movement)
+        .expect(201);
+      await f
+        .post('/mvp/ofx-imports/confirm', key)
+        .send(body)
+        .expect(409)
+        .expect(({ body: response }) =>
+          expect(response).toMatchObject({ code: 'OFX_PREVIEW_STALE' }),
+        );
+
+      const pending = await http()
+        .get('/mvp/ofx-imports/intents')
+        .set('Authorization', `Bearer ${f.tokens.accessToken}`)
+        .set('X-Forwarded-For', f.source)
+        .expect(200);
+      expect(pending.body.intents).toContainEqual(
+        expect.objectContaining({
+          intentKey: key,
+          status: 'reserved',
+          terms: expect.objectContaining({
+            documentHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+            previewToken: preview.previewToken,
+            previousRevision: '1',
+          }),
+        }),
+      );
+      expect(JSON.stringify(pending.body)).not.toContain(ofx);
+      expect(await ofxState(f)).toMatchObject({
+        revision: '2',
+        movements: 1,
+        identities: 0,
+        sources: 0,
+      });
+      await f
+        .post('/mvp/intents/close', key)
+        .send({ confirmed: true })
+        .expect(200)
+        .expect(({ body: response }) =>
+          expect(response).toMatchObject({ status: 'closed_no_effect' }),
+        );
+    });
+
+    it('recovers and closes a lost OFX reservation without the original file', async () => {
+      const f = await register();
+      const input = {
+        accountId: f.accountId,
+        ofx: statement([
+          ['OFX-SYNTHETIC-CLOSE', 'CREDIT', '3', '20260103'],
+        ]),
+      };
+      const { body: preview } = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      const body = {
+        ...input,
+        previewToken: preview.previewToken,
+        decisions: [{ row: 1, action: 'import' }],
+      };
+      const key = randomUUID();
+      await expect(
+        f
+          .post('/mvp/ofx-imports/reserve', key)
+          .set('X-V44-Response-Loss', '1')
+          .send(body),
+      ).rejects.toHaveProperty('code', 'ECONNRESET');
+
+      const pending = await http()
+        .get('/mvp/ofx-imports/intents')
+        .set('Authorization', `Bearer ${f.tokens.accessToken}`)
+        .set('X-Forwarded-For', f.source)
+        .expect(200);
+      expect(pending.body.intents).toContainEqual(
+        expect.objectContaining({
+          intentKey: key,
+          operation: 'mvp.ofx.confirm',
+          status: 'reserved',
+          terms: expect.objectContaining({
+            documentHash: expect.stringMatching(/^[a-f0-9]{64}$/),
+            previousRevision: '1',
+          }),
+        }),
+      );
+      expect(JSON.stringify(pending.body)).not.toContain(input.ofx);
+
+      await f
+        .post('/mvp/intents/close', key)
+        .send({ confirmed: true })
+        .expect(200)
+        .expect(({ body: response }) =>
+          expect(response).toMatchObject({
+            status: 'closed_no_effect',
+            receipt: null,
+          }),
+        );
+      const stored = await owner.query<{ status: string }>(
+        'SELECT status FROM public.mvp_write_intents WHERE holder=$1 AND intent_key=$2',
+        [f.principalId, key],
+      );
+      expect(stored.rows).toEqual([{ status: 'closed_no_effect' }]);
+      expect(await ofxState(f)).toMatchObject({
+        revision: '1',
+        movements: 0,
+        identities: 0,
+        sources: 0,
+      });
+    });
+
+    it('rejects resubmission of a definitively closed OFX intent', async () => {
+      const f = await register();
+      const input = {
+        accountId: f.accountId,
+        ofx: statement([
+          ['OFX-SYNTHETIC-CLOSED-RETRY', 'DEBIT', '-4', '20260103'],
+        ]),
+      };
+      const { body: preview } = await f
+        .post('/mvp/ofx-imports/preview')
+        .send(input)
+        .expect(200);
+      const body = {
+        ...input,
+        previewToken: preview.previewToken,
+        decisions: [{ row: 1, action: 'import' }],
+      };
+      const key = randomUUID();
+      await f.post('/mvp/ofx-imports/reserve', key).send(body).expect(200);
+      await f
+        .post('/mvp/intents/close', key)
+        .send({ confirmed: true })
+        .expect(200)
+        .expect(({ body: response }) =>
+          expect(response).toMatchObject({ status: 'closed_no_effect' }),
+        );
+      await f
+        .post('/mvp/ofx-imports/confirm', key)
+        .send(body)
+        .expect(409)
+        .expect(({ body: response }) =>
+          expect(response).toMatchObject({ code: 'INTENT_CLOSED_NO_EFFECT' }),
+        );
+      expect(await ofxState(f)).toMatchObject({
+        revision: '1',
+        movements: 0,
+        identities: 0,
+        sources: 0,
+      });
+      expect(
+        (
+          await owner.query(
+            'SELECT 1 FROM public.idempotency_keys WHERE user_id=$1 AND idempotency_key=$2',
+            [f.principalId, key],
+          )
+        ).rowCount,
+      ).toBe(0);
     });
 
     it('materializes compatible historical receipts without changing their effects', async () => {

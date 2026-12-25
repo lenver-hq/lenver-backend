@@ -1110,6 +1110,170 @@ paths:
           $ref: '#/components/responses/MvpConflict'
         '503':
           $ref: '#/components/responses/MvpUnavailable'
+  /mvp/ofx-imports/preview:
+    post:
+      summary: Preview a user-supplied OFX statement
+      description: >
+        Reads the current personal BRL account, coverage and candidate manual movements.
+        No financial effects are committed. The token binds the exact OFX text, current
+        account revision and server review. A same-day match proposes a link and does
+        not establish identity or ownership. Keep the token and document only for the
+        pending review. OFX fields are user declarations.
+      operationId: previewMvpOfxImport
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfxPreviewRequest' }
+      responses:
+        '200':
+          description: Current preview and review candidates.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfxPreview' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OfxConflict' }
+        '413': { description: Request exceeds the transport body limit. }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/ofx-imports/confirm:
+    post:
+      summary: Confirm explicitly reviewed OFX decisions
+      description: >
+        New clients may reserve these exact terms at /mvp/ofx-imports/reserve before
+        submission. For compatibility, this endpoint creates the same durable
+        reservation when an older client submits directly. The reservation stores a
+        document digest, preview token, normalized decisions and the account revision
+        observed when the reservation was validated, not the OFX text.
+        A client can recover unresolved OFX reservations from /mvp/ofx-imports/intents
+        and close one without sending the original document.
+        Submit one decision for each eligible or review_required row. An import decision
+        on a row with candidates explicitly declares it distinct. A link names one listed
+        candidate, which may be used only once per batch. An ignore has no financial
+        effect and does not consume the identity. Already registered rows and ineligible
+        rows cannot receive a decision. The server rechecks the complete preview before
+        a fresh commit. A stale preview, source mismatch, conflicting FITID or invalid
+        review rejects the entire command. The same key and terms replay the original
+        receipt even after the revision changes. Decision ordering is immaterial.
+      operationId: confirmMvpOfxImport
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfxConfirmationRequest' }
+      responses:
+        '200':
+          description: Original or newly committed receipt.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OfxImportReceipt' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/OfxConflict' }
+        '413': { description: Request exceeds the transport body limit. }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/ofx-imports/reserve:
+    post:
+      summary: Durably reserve reviewed OFX import terms
+      description: >
+        Validates the preview and review against the current account revision, then
+        stores the holder, account, original key, document digest, preview token,
+        normalized row decisions and that revision before financial effects. Repeating
+        the same request returns the original reservation without extending its fixed
+        window. The OFX text is validated but is not persisted in the reservation.
+      operationId: reserveMvpOfxImport
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfxConfirmationRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/MvpIntentReservation' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/MvpConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/ofx-imports/intents:
+    get:
+      summary: Recover the holder's OFX import intents
+      description: >
+        Returns unacknowledged OFX batch intents for the authenticated holder and
+        environment. Each item includes the key, account, status and frozen terms;
+        the original OFX text is not returned. A reserved intent can be definitively
+        closed without the file through POST /mvp/intents/close with its key.
+      operationId: listMvpOfxImportIntents
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current unacknowledged OFX import intents.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [intents]
+                properties:
+                  intents:
+                    type: array
+                    items: { $ref: '#/components/schemas/MvpPendingIntent' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
+  /mvp/ofx-imports/receipt:
+    post:
+      summary: Recover the original OFX batch receipt
+      description: >
+        Send the account and original key under the same holder and environment. The
+        OFX document is unnecessary. A null result is unresolved. It does not prove
+        rejection or authorize starting a different intent. This operation may complete
+        recovery evidence for an already committed batch and creates no financial effects.
+      operationId: lookupMvpOfxImportReceipt
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/AuditIntentKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OfxAccountRequest' }
+      responses:
+        '200':
+          description: The authorized original receipt or an unresolved outcome.
+          headers:
+            Cache-Control: { schema: { type: string, const: no-store } }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt]
+                additionalProperties: false
+                properties:
+                  receipt:
+                    oneOf:
+                      - $ref: '#/components/schemas/OfxImportReceipt'
+                      - type: 'null'
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/OfxConflict' }
+        '503': { $ref: '#/components/responses/MvpUnavailable' }
   /v1/auth/register:
     post:
       summary: Register with email and password
@@ -1899,6 +2063,157 @@ components:
         type: string
         format: uuid
   schemas:
+    OfxAccountRequest:
+      type: object
+      required: [accountId]
+      additionalProperties: false
+      properties:
+        accountId: { type: string, format: uuid }
+    OfxDocument:
+      type: string
+      maxLength: 65536
+      description: >
+        At most 65536 UTF-8 bytes and 100 rows. Supports the XML OFX banking
+        response profile with a single BRL checking account. Only positive CREDIT
+        and negative DEBIT with 1 to 999999999 cents can produce movements.
+        Corrections, repeated FITIDs, malformed inputs and other account profiles
+        are rejected. For a timed entry the profile requires an explicit numeric
+        offset. A day-only entry is preserved as a civil day in the account zone
+        and is eligible only if the entire interval is unambiguous.
+    OfxPreviewToken:
+      type: string
+      pattern: '^ofx\.preview:[a-f0-9]{64}$'
+    OfxPreviewRequest:
+      type: object
+      additionalProperties: false
+      required: [accountId, ofx]
+      properties:
+        accountId: { type: string, format: uuid }
+        ofx: { $ref: '#/components/schemas/OfxDocument' }
+    OfxConfirmationRequest:
+      type: object
+      additionalProperties: false
+      required: [accountId, ofx, previewToken, decisions]
+      properties:
+        accountId: { type: string, format: uuid }
+        ofx: { $ref: '#/components/schemas/OfxDocument' }
+        previewToken: { $ref: '#/components/schemas/OfxPreviewToken' }
+        decisions:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [row, action]
+            properties:
+              row: { type: integer, minimum: 1, maximum: 100 }
+              action: { type: string, enum: [import, link, ignore] }
+              movementId: { type: string, format: uuid }
+            if:
+              properties:
+                action: { const: link }
+            then:
+              required: [movementId]
+            else:
+              not:
+                required: [movementId]
+    OfxRevision:
+      type: string
+      pattern: '^[1-9][0-9]{0,18}$'
+    OfxIneligibleReason:
+      type: string
+      enum: [unsupported_movement, insufficient_precision, before_coverage, future_occurrence, too_many_candidates]
+    OfxPreview:
+      type: object
+      required: [accountId, revision, referenceZone, previewToken, source, items]
+      properties:
+        accountId: { type: string, format: uuid }
+        revision: { $ref: '#/components/schemas/OfxRevision' }
+        referenceZone: { type: string }
+        previewToken: { $ref: '#/components/schemas/OfxPreviewToken' }
+        source: { const: user_provided_ofx }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            required: [row, type, amountMinor, description, day, instant, status, reason, candidates]
+            properties:
+              row: { type: integer, minimum: 1, maximum: 100 }
+              type: { enum: [income, expense, null] }
+              amountMinor: { type: string, pattern: '^(0|[1-9][0-9]{0,11})$' }
+              description: { type: [string, 'null'] }
+              day: { type: [string, 'null'], format: date }
+              instant: { type: [string, 'null'], format: date-time }
+              status: { enum: [eligible, review_required, already_registered, ineligible] }
+              reason:
+                oneOf:
+                  - type: 'null'
+                  - const: already_registered
+                  - $ref: '#/components/schemas/OfxIneligibleReason'
+              candidates:
+                type: array
+                maxItems: 20
+                items:
+                  type: object
+                  required: [id, description, amountMinor, day, occurredAt]
+                  properties:
+                    id: { type: string, format: uuid }
+                    description: { type: [string, 'null'] }
+                    amountMinor: { type: string, pattern: '^[1-9][0-9]{0,8}$' }
+                    day: { type: [string, 'null'], format: date }
+                    occurredAt: { type: [string, 'null'], format: date-time }
+    OfxImportReceipt:
+      type: object
+      additionalProperties: false
+      required: [id, accountId, previousRevision, revision, confirmedAt, items]
+      properties:
+        id: { type: string, format: uuid }
+        accountId: { type: string, format: uuid }
+        previousRevision: { $ref: '#/components/schemas/OfxRevision' }
+        revision: { $ref: '#/components/schemas/OfxRevision' }
+        confirmedAt: { type: string, format: date-time }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items: { $ref: '#/components/schemas/OfxImportResultItem' }
+    OfxImportResultItem:
+      type: object
+      required: [row, status]
+      additionalProperties: false
+      properties:
+        row: { type: integer, minimum: 1, maximum: 100 }
+        status: { enum: [imported, linked, ignored, ineligible] }
+        movementId: { type: string, format: uuid }
+        revision: { $ref: '#/components/schemas/OfxRevision' }
+        reason:
+          oneOf:
+            - enum: [already_registered, user_ignored]
+            - $ref: '#/components/schemas/OfxIneligibleReason'
+      if:
+        properties:
+          status: { enum: [imported, linked] }
+      then:
+        required: [movementId, revision]
+        not:
+          required: [reason]
+      else:
+        required: [reason]
+        not:
+          anyOf:
+            - required: [movementId]
+            - required: [revision]
+        if:
+          properties:
+            status: { const: ignored }
+        then:
+          properties:
+            reason: { enum: [already_registered, user_ignored] }
+        else:
+          properties:
+            reason: { $ref: '#/components/schemas/OfxIneligibleReason' }
     DeletionReauthentication:
       oneOf:
         - type: object
@@ -1972,7 +2287,7 @@ components:
         error: { type: string, const: Conflict, description: Present for legacy idempotency conflicts. }
     MvpIntentOperation:
       type: string
-      enum: [mvp.account.open, mvp.transactions.register, mvp.check.confirm, mvp.recovery.confirm, mvp.audit.confirm, transactions.create]
+      enum: [mvp.account.open, mvp.transactions.register, mvp.check.confirm, mvp.recovery.confirm, mvp.audit.confirm, mvp.ofx.confirm, mvp.ofx.movement, transactions.create]
     MvpIntentConfirmation:
       type: object
       additionalProperties: false
@@ -1986,7 +2301,7 @@ components:
         intentKey: { type: string, format: uuid }
         operation: { $ref: '#/components/schemas/MvpIntentOperation' }
         targetId: { type: [string, 'null'], format: uuid }
-        terms: { type: object, description: Immutable validated terms for this operation. }
+        terms: { type: object, description: Immutable validated terms for this operation. OFX reservations retain a document digest, preview token, validated account revision and row decisions, not the document text. }
         status: { $ref: '#/components/schemas/MvpIntentStatus' }
         reservedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time, description: Fixed server-calculated end of the 30-day resubmission window. }
@@ -2955,8 +3270,25 @@ components:
           type: string
           const: ACCOUNT_LINK_REQUIRED
   responses:
+    OfxConflict:
+      description: The key, source, FITID, preview, coverage state or explicit decision conflicts.
+      content:
+        application/json:
+          schema:
+            allOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - type: object
+                required: [code]
+                properties:
+                  statusCode: { const: 409 }
+                  code:
+                    enum: [IDEMPOTENCY_CONFLICT, OFX_SOURCE_CONFLICT, OFX_FITID_CONFLICT,
+                      OFX_PREVIEW_STALE, OFX_BASE_UNAVAILABLE, OFX_REVIEW_REQUIRED,
+                      OFX_REVIEW_INVALID, EQUIVALENT_INTENT_PENDING, INTENT_CLOSED_NO_EFFECT]
     MvpIntentReservation:
       description: Current durable intent state. Reserved authorizes execution; committed indicates an existing effect whose canonical receipt must be replayed or looked up; closed_no_effect is terminal and forbids execution. Repeating the same holder, key and terms returns the current state without extending its fixed window.
+      headers:
+        Cache-Control: { schema: { type: string, const: no-store } }
       content:
         application/json:
           schema:

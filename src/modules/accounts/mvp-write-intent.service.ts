@@ -24,6 +24,8 @@ export type MvpIntentOperation =
   | 'mvp.check.confirm'
   | 'mvp.recovery.confirm'
   | 'mvp.audit.confirm'
+  | 'mvp.ofx.confirm'
+  | 'mvp.ofx.movement'
   | 'transactions.create';
 
 export interface MvpIntentTerms {
@@ -226,11 +228,33 @@ export class MvpWriteIntentService {
   }
 
   async list(principal: AuthPrincipal): Promise<MvpPendingIntent[]> {
+    const intents = await this.listAll(principal);
+    // Existing clients can only restore their known single-operation intents.
+    return intents.filter(
+      (intent) =>
+        intent.operation !== 'mvp.ofx.confirm' &&
+        intent.operation !== 'mvp.ofx.movement',
+    );
+  }
+
+  async listForOperation(
+    principal: AuthPrincipal,
+    operation: MvpIntentOperation,
+  ): Promise<MvpPendingIntent[]> {
+    return (await this.listAll(principal)).filter(
+      (intent) => intent.operation === operation,
+    );
+  }
+
+  private async listAll(principal: AuthPrincipal): Promise<MvpPendingIntent[]> {
     try {
-      const result = await this.db.query<{ intent: MvpPendingIntent }>(
-        `SELECT public.list_mvp_write_intents($1,$2,$3) AS intent`,
-        [principal.userId, this.family(principal), this.method(principal)],
-      );
+      const result = await this.db.query<{
+        intent: MvpPendingIntent;
+      }>(`SELECT public.list_mvp_write_intents($1,$2,$3) AS intent`, [
+        principal.userId,
+        this.family(principal),
+        this.method(principal),
+      ]);
       return result.rows.map(({ intent }) => intent);
     } catch (error) {
       throw this.mapError(error);
@@ -350,6 +374,29 @@ export class MvpWriteIntentService {
       throw this.mapError(error);
     } finally {
       client.release();
+    }
+    if (
+      command === 'close' &&
+      operationRef.startsWith('mvp.ofx.confirm:') &&
+      outcome.status === 'committed'
+    ) {
+      const stored = outcome.receipt as {
+        proof?: object;
+        receipt?: object;
+      } | null;
+      if (!stored?.receipt || !stored.proof) {
+        throw new ServiceUnavailableException(
+          'The canonical OFX receipt is unavailable',
+        );
+      }
+      await this.recoveryEvidence.confirm(
+        operationRef,
+        principal.userId,
+        requestHash,
+        stored.proof,
+        stored.receipt,
+      );
+      return { ...outcome, receipt: stored.receipt };
     }
     if (command === 'acknowledge') {
       await this.recoveryEvidence.confirm(

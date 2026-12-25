@@ -117,6 +117,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       'migrations/20261207_v6b_identity_sql_boundary.sql',
       'migrations/20261217_v6b_recovery_epoch.sql',
       'migrations/20261217_v6b_recovery_reopen.sql',
+      'migrations/20261225_mvp_ofx_imports.sql',
     ]) {
       await pool.query(readFileSync(file, 'utf8'));
     }
@@ -846,6 +847,166 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
     }
   });
 
+  it('coordinates holder deletion with imported and manually linked OFX movements', async () => {
+    const user = await holder();
+    const token = user.bearer().token;
+    const postAs = (path: string, key = randomUUID()) =>
+      request(app.getHttpServer())
+        .post(path)
+        .set('Authorization', `Bearer ${token}`)
+        .set('X-Forwarded-For', `192.0.2.${++ip}`)
+        .set('Idempotency-Key', key);
+
+    const openingKey = randomUUID();
+    const opening = {
+      baseMinor: '10000',
+      coverageStart: '2026-01-01T00:00:00Z',
+      referenceZone: 'UTC',
+    };
+    await postAs('/mvp/account/reserve', openingKey)
+      .send(opening)
+      .expect(200);
+    const opened = await postAs('/mvp/account', openingKey)
+      .send(opening)
+      .expect(201);
+    const accountId = opened.body.account.id as string;
+
+    const manualKey = randomUUID();
+    const manual = {
+      accountId,
+      type: 'expense',
+      amountMinor: '500',
+      currency: 'BRL',
+      description: 'Synthetic movement for OFX link',
+      occurredAt: '2026-01-03T12:00:00Z',
+      clientMutationId: randomUUID(),
+      expectedRevision: '1',
+    };
+    await postAs('/mvp/transactions/reserve', manualKey)
+      .send(manual)
+      .expect(200);
+    const manualReceipt = await postAs('/mvp/transactions', manualKey)
+      .send(manual)
+      .expect(201);
+
+    const ofx = `<?xml version="1.0" encoding="UTF-8"?>
+      <OFX><BANKMSGSRSV1><STMTTRNRS><STMTRS>
+      <CURDEF>BRL</CURDEF><BANKACCTFROM><BANKID>DELETE-SYNTHETIC-BANK</BANKID>
+      <ACCTID>DELETE-SYNTHETIC-ACCOUNT</ACCTID><ACCTTYPE>CHECKING</ACCTTYPE></BANKACCTFROM>
+      <BANKTRANLIST>
+        <STMTTRN><TRNTYPE>DEBIT</TRNTYPE><DTPOSTED>20260103</DTPOSTED>
+          <TRNAMT>-5.00</TRNAMT><FITID>DELETE-SYNTHETIC-LINK</FITID><NAME>Linked synthetic</NAME></STMTTRN>
+        <STMTTRN><TRNTYPE>CREDIT</TRNTYPE><DTPOSTED>20260104</DTPOSTED>
+          <TRNAMT>2.50</TRNAMT><FITID>DELETE-SYNTHETIC-IMPORT</FITID><NAME>Imported synthetic</NAME></STMTTRN>
+      </BANKTRANLIST><LEDGERBAL><BALAMT>100.00</BALAMT></LEDGERBAL>
+      </STMTRS></STMTTRNRS></BANKMSGSRSV1></OFX>`;
+    const input = { accountId, ofx };
+    const preview = await postAs('/mvp/ofx-imports/preview')
+      .send(input)
+      .expect(200);
+    expect(preview.body.items[0].candidates).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: manualReceipt.body.id }),
+      ]),
+    );
+    const importKey = randomUUID();
+    const imported = await postAs('/mvp/ofx-imports/confirm', importKey)
+      .send({
+        ...input,
+        previewToken: preview.body.previewToken,
+        decisions: [
+          {
+            row: 1,
+            action: 'link',
+            movementId: manualReceipt.body.id,
+          },
+          { row: 2, action: 'import' },
+        ],
+      })
+      .expect(200);
+    expect(imported.body.items.map((item: { status: string }) => item.status))
+      .toEqual(['linked', 'imported']);
+    expect(imported.body.items[0].movementId).toBe(manualReceipt.body.id);
+
+    const beforeDeletion = await pool.query<{
+      movements: number;
+      identities: number;
+      sources: number;
+    }>(
+      `SELECT (SELECT count(*)::int FROM public.transactions WHERE user_id=$1) AS movements,
+              (SELECT count(*)::int FROM public.mvp_ofx_identities WHERE user_id=$1) AS identities,
+              (SELECT count(*)::int FROM public.mvp_ofx_sources WHERE user_id=$1) AS sources`,
+      [user.userId],
+    );
+    expect(beforeDeletion.rows[0]).toEqual({
+      movements: 2,
+      identities: 2,
+      sources: 1,
+    });
+
+    const requestId = randomUUID();
+    const lookupProof = randomBytes(32).toString('base64url');
+    const proofId = (await reauthenticate(token, requestId).expect(201)).body
+      .proofId as string;
+    await accept(token, requestId, proofId, lookupProof).expect(202);
+
+    const admission = app.get(RecoveryAdmissionService);
+    const coverage = jest
+      .spyOn(admission, 'isWriterCovered')
+      .mockImplementation(async (writer) => writer === 'deletions.worker');
+    try {
+      const worker = app.get(DeletionsService) as unknown as {
+        processOne(): Promise<void>;
+      };
+      await worker.processOne();
+    } finally {
+      coverage.mockRestore();
+    }
+
+    const witness = await pool.query<{
+      status: string;
+      data_status: string;
+      holder_present: boolean;
+      remaining_data: number;
+      tombstone_completed: boolean;
+    }>(
+      `SELECT status, data_status, holder_present, remaining_data::int,
+              tombstone_completed
+       FROM public.account_deletion_worker_witness($1)`,
+      [requestId],
+    );
+    expect(witness.rows).toEqual([
+      {
+        status: 'completed',
+        data_status: 'complete',
+        holder_present: false,
+        remaining_data: 0,
+        tombstone_completed: true,
+      },
+    ]);
+    const remaining = await pool.query<{
+      movements: number;
+      identities: number;
+      sources: number;
+      receipts: number;
+      intents: number;
+    }>(
+      `SELECT (SELECT count(*)::int FROM public.transactions WHERE user_id=$1) AS movements,
+              (SELECT count(*)::int FROM public.mvp_ofx_identities WHERE user_id=$1) AS identities,
+              (SELECT count(*)::int FROM public.mvp_ofx_sources WHERE user_id=$1) AS sources,
+              (SELECT count(*)::int FROM public.idempotency_keys WHERE user_id=$1) AS receipts,
+              (SELECT count(*)::int FROM public.mvp_write_intents WHERE holder=$1) AS intents`,
+      [user.userId],
+    );
+    expect(remaining.rows[0]).toEqual({
+      movements: 0,
+      identities: 0,
+      sources: 0,
+      receipts: 0,
+      intents: 0,
+    });
+  });
+
   it('rejects worker steps without a current attestation for the same transaction and scope', async () => {
     const user = await holder();
     const requestId = randomUUID();
@@ -922,9 +1083,15 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       data_status: 'pending',
       attempts: 0,
     });
+    const operationRef = evidence.evidence.operationReference(
+      'deletions.accept',
+      [user.userId, requestId],
+    );
     expect(
       (await evidence.readRecords()).some(
-        (record) => record.eventType === 'DELETION_PURGE_PREPARED',
+        (record) =>
+          record.operationRef === operationRef &&
+          record.eventType === 'DELETION_PURGE_PREPARED',
       ),
     ).toBe(false);
   });

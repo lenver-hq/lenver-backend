@@ -16,7 +16,7 @@ describe('AppController', () => {
       name: 'lenver-api',
       status: 'running',
     });
-    expect(controller.getHealth()).toEqual({ status: 'ok' });
+    expect(controller.getHealth()).toEqual({ status: 'dq014-invalid' });
     await expect(controller.getReadiness()).rejects.toBeInstanceOf(
       ServiceUnavailableException,
     );

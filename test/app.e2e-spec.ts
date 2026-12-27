@@ -16,6 +16,7 @@ import {
 } from './../src/common/database/recovery-epoch-context';
 import { AuthGuard } from './../src/modules/auth/auth.guard';
 import { RecoveryAdmissionService } from './../src/modules/recovery/recovery-admission';
+import { SYNTHETIC_STAGING_QUERY_ROUTES } from './../src/modules/recovery/recovery-writers';
 
 interface StoredIdempotencyResult {
   requestHash: string;
@@ -36,6 +37,7 @@ describe('Application contract (e2e)', () => {
   };
   const idempotencyKey = '00000000-0000-4000-8000-000000000004';
   const idempotencyResults = new Map<string, StoredIdempotencyResult>();
+  const authorityEpoch = jest.fn(() => recoveryEpochContext.getStore()?.epoch);
   const recoveryAdmission = {
     isOpen: jest.fn().mockResolvedValue(true),
     isSyntheticLaneRequested: jest.fn().mockReturnValue(false),
@@ -134,7 +136,7 @@ describe('Application contract (e2e)', () => {
             authMethod: 'password',
             familyId: userId,
             expiresAt: Date.now() + 900_000,
-            authorityEpoch: recoveryEpochContext.getStore()?.epoch,
+            authorityEpoch: authorityEpoch(),
           };
           return true;
         },
@@ -158,6 +160,7 @@ describe('Application contract (e2e)', () => {
 
   beforeEach(() => {
     idempotencyResults.clear();
+    recoveryAdmission.withSyntheticEpoch.mockClear();
     query.mockClear();
     queryWithTimeout.mockClear();
     release.mockClear();
@@ -345,7 +348,10 @@ describe('Application contract (e2e)', () => {
     expect(getClient).not.toHaveBeenCalled();
   });
 
-  it('runs a protected synthetic lane route inside its authorized epoch', async () => {
+  const pendingPath = '/mvp/intents/pending';
+  const pendingRoute = `GET ${pendingPath}`;
+
+  function authorizeSyntheticRequest(principalEpoch: string) {
     const epoch: RecoveryEpoch = {
       epoch: '17',
       sourceGeneration: '987654321:1',
@@ -353,19 +359,43 @@ describe('Application contract (e2e)', () => {
       replayDigest: 'a'.repeat(64),
       evidenceDigest: 'b'.repeat(64),
     };
-    recoveryAdmission.isSyntheticLaneRequested.mockReturnValue(true);
-    recoveryAdmission.withSyntheticEpoch.mockImplementation(
+    expect(SYNTHETIC_STAGING_QUERY_ROUTES).toContain(pendingRoute);
+    authorityEpoch.mockReturnValueOnce(principalEpoch);
+    recoveryAdmission.isSyntheticLaneRequested.mockReturnValueOnce(true);
+    recoveryAdmission.withSyntheticEpoch.mockImplementationOnce(
       (route: string, work: () => Promise<unknown>) => {
-        expect(route).toBe('GET /accounts');
+        expect(route).toBe(pendingRoute);
         return recoveryEpochContext.run(epoch, work);
       },
     );
+  }
 
-    await request(app.getHttpServer()).get('/accounts').expect(200, []);
+  it('runs a protected synthetic lane route inside its authorized epoch', async () => {
+    authorizeSyntheticRequest('17');
+    query.mockImplementationOnce(() => {
+      expect(recoveryEpochContext.getStore()?.epoch).toBe('17');
+      return Promise.resolve({ rows: [] });
+    });
+
+    await request(app.getHttpServer())
+      .get(pendingPath)
+      .expect(200, { intents: [] });
+    expect(query).toHaveBeenCalledTimes(1);
     expect(recoveryAdmission.withSyntheticEpoch).toHaveBeenCalledWith(
-      'GET /accounts',
+      pendingRoute,
       expect.any(Function),
     );
+  });
+
+  it('rejects a protected synthetic lane request with a different authority epoch', async () => {
+    authorizeSyntheticRequest('16');
+
+    await request(app.getHttpServer()).get(pendingPath).expect(401);
+    expect(recoveryAdmission.withSyntheticEpoch).toHaveBeenCalledWith(
+      pendingRoute,
+      expect.any(Function),
+    );
+    expect(query).not.toHaveBeenCalled();
   });
 
   afterAll(async () => {

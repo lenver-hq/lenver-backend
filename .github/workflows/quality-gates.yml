@@ -172,7 +172,7 @@ jobs:
             fi
             exit 1
           fi
-          cat > "$TMPDIR/dq014-app-e2e-results.cjs" <<'PROCESSOR'
+          cat > "$TMPDIR/dq014-e2e-results.cjs" <<'PROCESSOR'
           const { writeFileSync } = require('node:fs');
           const { join } = require('node:path');
 
@@ -191,6 +191,7 @@ jobs:
             ['Application contract (e2e) returns 400 for an invalid clientMutationId UUID', 'DQ014-E2E-APP-012'],
             ['Application contract (e2e) returns 400 for a non-positive amount and invalid timestamp', 'DQ014-E2E-APP-013'],
             ['Application contract (e2e) runs a protected synthetic lane route inside its authorized epoch', 'DQ014-E2E-APP-014'],
+            ['Application contract (e2e) rejects a protected synthetic lane request with a different authority epoch', 'DQ014-E2E-APP-015'],
           ]);
 
           module.exports = (results) => {
@@ -198,29 +199,33 @@ jobs:
             for (const suite of results.testResults ?? []) {
               for (const assertion of suite.testResults ?? []) {
                 if (assertion.status !== 'failed') continue;
-                failed.add(markers.get(assertion.fullName) ?? 'DQ014-E2E-APP-UNMAPPED');
+                failed.add(markers.get(assertion.fullName) ?? 'DQ014-E2E-UNMAPPED');
               }
             }
             if (results.numRuntimeErrorTestSuites > 0 ||
                 (results.numFailedTestSuites > 0 && failed.size === 0)) {
-              failed.add('DQ014-E2E-APP-SUITE');
+              failed.add('DQ014-E2E-SUITE');
             }
             if (failed.size > 0) {
-              writeFileSync(join(process.env.TMPDIR, 'dq014-app-e2e.failed'), [...failed].sort().join('\n') + '\n');
+              writeFileSync(join(process.env.TMPDIR, 'dq014-e2e.failed'), [...failed].sort().join('\n') + '\n');
             }
             return results;
           };
           PROCESSOR
 
-          if ! stage 'Isolated app E2E tests' ./node_modules/.bin/jest \
-            --config ./test/jest-e2e.json --runTestsByPath test/app.e2e-spec.ts \
-            --runInBand --testResultsProcessor "$TMPDIR/dq014-app-e2e-results.cjs"; then
-            if [[ -f "$TMPDIR/dq014-app-e2e.failed" ]]; then
+          if ! stage 'Synthetic HTTP tests' ./node_modules/.bin/jest \
+            --config ./test/jest-e2e.json \
+            --runInBand --testResultsProcessor "$TMPDIR/dq014-e2e-results.cjs"; then
+            if [[ -f "$TMPDIR/dq014-e2e.failed" ]]; then
               while IFS= read -r marker; do
-                printf '%s: FAIL\n' "$marker"
-              done < "$TMPDIR/dq014-app-e2e.failed"
+                case "$marker" in
+                  DQ014-E2E-APP-00[1-9]|DQ014-E2E-APP-01[0-5]|DQ014-E2E-UNMAPPED|DQ014-E2E-SUITE)
+                    printf '%s: FAIL\n' "$marker" ;;
+                  *) echo 'DQ014-E2E-UNMAPPED: FAIL' ;;
+                esac
+              done < "$TMPDIR/dq014-e2e.failed"
             else
-              echo 'DQ014-E2E-APP-SUITE: FAIL'
+              echo 'DQ014-E2E-SUITE: FAIL'
             fi
             exit 1
           fi

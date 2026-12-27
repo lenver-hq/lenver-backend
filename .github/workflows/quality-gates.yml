@@ -102,11 +102,13 @@ jobs:
         timeout-minutes: 3
         run: |
           clean_home="$(mktemp -d "$RUNNER_TEMP/lenver-npm.XXXXXX")"
+          : > "$clean_home/user.npmrc"
+          : > "$clean_home/global.npmrc"
           node_bin="$(dirname "$(command -v node)")"
           if ! env -i HOME="$clean_home" PATH="$node_bin:/usr/bin:/bin" \
             npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund \
               --registry=https://registry.npmjs.org --fetch-retries=0 \
-              --userconfig=/dev/null --globalconfig=/dev/null >/dev/null 2>&1; then
+              --userconfig="$clean_home/user.npmrc" --globalconfig="$clean_home/global.npmrc" >/dev/null 2>&1; then
             echo 'Locked npm installation failed.'
             exit 1
           fi

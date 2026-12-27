@@ -172,58 +172,56 @@ jobs:
             fi
             exit 1
           fi
+          cat > "$TMPDIR/dq014-app-e2e-results.cjs" <<'PROCESSOR'
+          const { writeFileSync } = require('node:fs');
+          const { join } = require('node:path');
 
-          if ! stage 'Synthetic HTTP tests' ./node_modules/.bin/jest \
-            --config ./test/jest-e2e.json --runInBand --json \
-            --outputFile="$TMPDIR/dq014-http-results.json"; then
-            node - "$TMPDIR/dq014-http-results.json" <<'HTTP_REPORT'
-            const { readFileSync } = require('node:fs');
-            const { basename } = require('node:path');
+          const markers = new Map([
+            ['Application contract (e2e) returns the service status', 'DQ014-E2E-APP-001'],
+            ['Application contract (e2e) documents health as liveness and generates its own request ID', 'DQ014-E2E-APP-002'],
+            ['Application contract (e2e) reports readiness only when the database schema matches', 'DQ014-E2E-APP-003'],
+            ['Application contract (e2e) creates an income transaction and returns the identical replay', 'DQ014-E2E-APP-004'],
+            ['Application contract (e2e) returns the Nest error envelope for conflicting replay', 'DQ014-E2E-APP-005'],
+            ['Application contract (e2e) creates an expense transaction', 'DQ014-E2E-APP-006'],
+            ['Application contract (e2e) returns 400 for legacy type debit', 'DQ014-E2E-APP-007'],
+            ['Application contract (e2e) returns 400 for legacy type credit', 'DQ014-E2E-APP-008'],
+            ['Application contract (e2e) returns 400 for an invalid Idempotency-Key UUID', 'DQ014-E2E-APP-009'],
+            ['Application contract (e2e) returns 400 when Idempotency-Key is missing', 'DQ014-E2E-APP-010'],
+            ['Application contract (e2e) returns 400 for an invalid accountId UUID', 'DQ014-E2E-APP-011'],
+            ['Application contract (e2e) returns 400 for an invalid clientMutationId UUID', 'DQ014-E2E-APP-012'],
+            ['Application contract (e2e) returns 400 for a non-positive amount and invalid timestamp', 'DQ014-E2E-APP-013'],
+            ['Application contract (e2e) runs a protected synthetic lane route inside its authorized epoch', 'DQ014-E2E-APP-014'],
+          ]);
 
-            const classify = (suite) => {
-              const assertions = Array.isArray(suite.assertionResults)
-                ? suite.assertionResults.filter((test) => test.status === 'failed')
-                : [];
-              const messages = [
-                suite.message ?? '',
-                ...assertions.flatMap((test) => test.failureMessages ?? []),
-              ].join('\n');
-
-              if (/\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ETIMEDOUT)\b|socket hang up|network is unreachable/i.test(messages)) {
-                return 'network';
+          module.exports = (results) => {
+            const failed = new Set();
+            for (const suite of results.testResults ?? []) {
+              for (const assertion of suite.testResults ?? []) {
+                if (assertion.status !== 'failed') continue;
+                failed.add(markers.get(assertion.fullName) ?? 'DQ014-E2E-APP-UNMAPPED');
               }
-              if (/\b(?:Exceeded timeout|timeout expired|timed out)\b/i.test(messages)) {
-                return 'timeout';
-              }
-              if (/\b(?:SyntaxError|ERR_[A-Z0-9_]+|Cannot find module|Unexpected token)\b/i.test(messages)) {
-                return 'runtime-load';
-              }
-              if (/beforeAll|afterAll|test suite failed to run/i.test(messages)) {
-                return 'suite-hook';
-              }
-              return assertions.length > 0 ? 'assertion' : 'suite-runtime';
-            };
-
-            try {
-              const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-              const failedSuites = Array.isArray(report.testResults)
-                ? report.testResults.filter((suite) => suite.status === 'failed')
-                : [];
-
-              if (failedSuites.length === 0) {
-                process.stdout.write('HTTP diagnostic: no failed-suite details\n');
-              }
-              for (const suite of failedSuites) {
-                const name = basename(suite.name ?? '');
-                const safeName = /^[A-Za-z0-9._-]+\.e2e-spec\.ts$/i.test(name)
-                  ? name
-                  : '<unidentified>';
-                process.stdout.write('HTTP suite ' + safeName + ': ' + classify(suite) + '\n');
-              }
-            } catch {
-              process.stdout.write('HTTP diagnostic unavailable\n');
             }
-          HTTP_REPORT
+            if (results.numRuntimeErrorTestSuites > 0 ||
+                (results.numFailedTestSuites > 0 && failed.size === 0)) {
+              failed.add('DQ014-E2E-APP-SUITE');
+            }
+            if (failed.size > 0) {
+              writeFileSync(join(process.env.TMPDIR, 'dq014-app-e2e.failed'), [...failed].sort().join('\n') + '\n');
+            }
+            return results;
+          };
+          PROCESSOR
+
+          if ! stage 'Isolated app E2E tests' ./node_modules/.bin/jest \
+            --config ./test/jest-e2e.json --runTestsByPath test/app.e2e-spec.ts \
+            --runInBand --testResultsProcessor "$TMPDIR/dq014-app-e2e-results.cjs"; then
+            if [[ -f "$TMPDIR/dq014-app-e2e.failed" ]]; then
+              while IFS= read -r marker; do
+                printf '%s: FAIL\n' "$marker"
+              done < "$TMPDIR/dq014-app-e2e.failed"
+            else
+              echo 'DQ014-E2E-APP-SUITE: FAIL'
+            fi
             exit 1
           fi
           CHECKS

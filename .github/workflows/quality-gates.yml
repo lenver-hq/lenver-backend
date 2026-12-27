@@ -1,0 +1,174 @@
+name: Lenver backend quality gates
+
+on:
+  pull_request:
+    branches: [ci/dq014-backend-base]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-quality-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Build, lint and tests (backend)
+    if: ${{ toJSON(github.event.repository.private) == 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify pilot repository and selected base
+        env:
+          REPOSITORY: ${{ github.repository }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$REPOSITORY" != lenver-hq/lenver-backend || "$HEAD_REPOSITORY" != "$REPOSITORY" ]]; then
+            echo 'Pilot requires a branch in lenver-hq/lenver-backend.'
+            exit 1
+          fi
+          if [[ "$BASE_SHA" != a54423893fb829f68d7317f4feeba89c41ba8891 ]]; then
+            echo 'Pilot base differs from the selected backend revision.'
+            exit 1
+          fi
+
+      - name: Checkout the PR test merge commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Select Node.js 24.24.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+
+      - name: Record provenance and verify lockfile policy
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf 'base=%s\nhead=%s\nmerge=%s\nworkflow=%s\nrun=%s\nrunner=%s/%s\n' \
+            "$BASE_SHA" "$HEAD_SHA" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA" \
+            "$GITHUB_RUN_ID" "$RUNNER_OS" "$RUNNER_ARCH"
+          [[ "$(git log -1 --format=%H)" == "$GITHUB_SHA" ]]
+          [[ "$(node --version)" == v24.24.0 ]]
+          [[ "$(npm --version)" == 11.21.3 ]]
+          node --version
+          npm --version
+
+          if ! node >/dev/null 2>&1 <<'NODE'
+          const { existsSync, lstatSync, readFileSync } = require('node:fs');
+
+          for (const path of ['.npmrc', 'npm-shrinkwrap.json']) {
+            if (existsSync(path)) process.exit(1);
+          }
+          for (const path of ['package.json', 'package-lock.json']) {
+            if (!lstatSync(path).isFile()) process.exit(1);
+          }
+          const lock = JSON.parse(readFileSync('package-lock.json', 'utf8'));
+          if (lock.lockfileVersion !== 3 || !lock.packages?.['']) process.exit(1);
+
+          for (const [path, entry] of Object.entries(lock.packages)) {
+            if (!path) continue;
+            if (entry.link || !/^sha512-[A-Za-z0-9+/]+={0,2}$/.test(entry.integrity)) process.exit(1);
+            const url = new URL(entry.resolved);
+            if (url.origin !== 'https://registry.npmjs.org' || url.username || url.password) process.exit(1);
+          }
+          NODE
+          then
+            echo 'Lockfile policy failed.'
+            exit 1
+          fi
+          if ! sha256sum --check --status <<'HASHES'
+          628db2803f9d8baffc30a000a376967a8e5915731f598d64171b05932ef5bc41  package.json
+          61868bbfc7427d10caaaf89d32b6a67c8027da15ae03f5166655d8a68b2d8151  package-lock.json
+          HASHES
+          then
+            echo 'Package manifests differ from the selected backend revision.'
+            exit 1
+          fi
+
+          sha256sum package.json package-lock.json openapi.yaml
+          sha256sum migrations/*.sql | sha256sum | cut -d ' ' -f 1
+
+      - name: Install locked dependencies without lifecycle scripts
+        timeout-minutes: 3
+        run: |
+          clean_home="$(mktemp -d "$RUNNER_TEMP/lenver-npm.XXXXXX")"
+          node_bin="$(dirname "$(command -v node)")"
+          if ! env -i HOME="$clean_home" PATH="$node_bin:/usr/bin:/bin" \
+            npm ci --include=dev --include=optional --ignore-scripts --no-audit --no-fund \
+              --registry=https://registry.npmjs.org --fetch-retries=0 \
+              --userconfig=/dev/null --globalconfig=/dev/null >/dev/null 2>&1; then
+            echo 'Locked npm installation failed.'
+            exit 1
+          fi
+
+      - name: Build, lint and run synthetic tests with loopback only
+        run: |
+          clean_home="$(mktemp -d "$RUNNER_TEMP/lenver-checks.XXXXXX")"
+          node_bin="$(dirname "$(command -v node)")"
+          sudo -n /usr/bin/unshare --net /bin/bash -euo pipefail -c '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              /usr/bin/env -i HOME="$3" TMPDIR="$3" PATH="$4:/usr/bin:/bin" \
+              CI=true /bin/bash --noprofile --norc -euo pipefail -s
+          ' _ "$(id -u)" "$(id -g)" "$clean_home" "$node_bin" <<'CHECKS'
+          stage() {
+            local label="$1"
+            shift
+            if ! "$@" >/dev/null 2>&1; then
+              printf '%s: FAIL\n' "$label"
+              return 1
+            fi
+            printf '%s: PASS\n' "$label"
+          }
+
+          stage 'Jest native resolver' node -e "require('unrs-resolver')"
+          stage 'ESLint (pilot scope)' ./node_modules/.bin/eslint \
+            src/app.controller.ts src/app.controller.spec.ts
+          stage 'Backend build' ./node_modules/.bin/nest build
+          cat > "$TMPDIR/dq014-unit-results.cjs" <<'PROCESSOR'
+          const { realpathSync, writeFileSync } = require('node:fs');
+          const { join } = require('node:path');
+
+          module.exports = (results) => {
+            if (results.wasInterrupted || results.numRuntimeErrorTestSuites !== 0 ||
+                results.numFailedTestSuites !== 1 || results.numFailedTests !== 1) {
+              return results;
+            }
+
+            const target = join(realpathSync('.'), 'src/app.controller.spec.ts');
+            const suite = results.testResults.find((result) => result.testFilePath === target);
+            const assertion = suite?.testResults.find((test) =>
+              test.fullName === 'AppController keeps liveness independent from database readiness'
+            );
+            if (assertion?.status !== 'failed' || assertion.failureDetails?.length !== 1) {
+              return results;
+            }
+
+            const match = assertion.failureDetails[0]?.matcherResult;
+            if (match?.name === 'toEqual' && match.pass === false &&
+                match.actual?.status === 'ok' && match.expected?.status === 'dq014-invalid') {
+              writeFileSync(join(process.env.TMPDIR, 'dq014-health-assertion.failed'), '');
+            }
+            return results;
+          };
+          PROCESSOR
+
+          if ! stage 'Synthetic unit tests' ./node_modules/.bin/jest --runInBand \
+            --testResultsProcessor "$TMPDIR/dq014-unit-results.cjs"; then
+            if [[ -f "$TMPDIR/dq014-health-assertion.failed" ]]; then
+              echo 'DQ014-SYNTHETIC-HEALTH-ASSERTION: FAIL'
+            fi
+            exit 1
+          fi
+          stage 'Synthetic HTTP tests' ./node_modules/.bin/jest --config ./test/jest-e2e.json --runInBand
+          CHECKS

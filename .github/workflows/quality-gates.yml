@@ -172,5 +172,58 @@ jobs:
             fi
             exit 1
           fi
-          stage 'Synthetic HTTP tests' ./node_modules/.bin/jest --config ./test/jest-e2e.json --runInBand
+
+          if ! stage 'Synthetic HTTP tests' ./node_modules/.bin/jest \
+            --config ./test/jest-e2e.json --runInBand --json \
+            --outputFile="$TMPDIR/dq014-http-results.json"; then
+            node - "$TMPDIR/dq014-http-results.json" <<'HTTP_REPORT'
+            const { readFileSync } = require('node:fs');
+            const { basename } = require('node:path');
+
+            const classify = (suite) => {
+              const assertions = Array.isArray(suite.assertionResults)
+                ? suite.assertionResults.filter((test) => test.status === 'failed')
+                : [];
+              const messages = [
+                suite.message ?? '',
+                ...assertions.flatMap((test) => test.failureMessages ?? []),
+              ].join('\n');
+
+              if (/\b(?:ECONNREFUSED|ECONNRESET|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|ETIMEDOUT)\b|socket hang up|network is unreachable/i.test(messages)) {
+                return 'network';
+              }
+              if (/\b(?:Exceeded timeout|timeout expired|timed out)\b/i.test(messages)) {
+                return 'timeout';
+              }
+              if (/\b(?:SyntaxError|ERR_[A-Z0-9_]+|Cannot find module|Unexpected token)\b/i.test(messages)) {
+                return 'runtime-load';
+              }
+              if (/beforeAll|afterAll|test suite failed to run/i.test(messages)) {
+                return 'suite-hook';
+              }
+              return assertions.length > 0 ? 'assertion' : 'suite-runtime';
+            };
+
+            try {
+              const report = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+              const failedSuites = Array.isArray(report.testResults)
+                ? report.testResults.filter((suite) => suite.status === 'failed')
+                : [];
+
+              if (failedSuites.length === 0) {
+                process.stdout.write('HTTP diagnostic: no failed-suite details\n');
+              }
+              for (const suite of failedSuites) {
+                const name = basename(suite.name ?? '');
+                const safeName = /^[A-Za-z0-9._-]+\.e2e-spec\.ts$/i.test(name)
+                  ? name
+                  : '<unidentified>';
+                process.stdout.write('HTTP suite ' + safeName + ': ' + classify(suite) + '\n');
+              }
+            } catch {
+              process.stdout.write('HTTP diagnostic unavailable\n');
+            }
+          HTTP_REPORT
+            exit 1
+          fi
           CHECKS

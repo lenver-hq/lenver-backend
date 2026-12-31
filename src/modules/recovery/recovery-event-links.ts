@@ -1,3 +1,7 @@
+import {
+  appleDeletionTerminalEvents,
+  appleDeletionTerminalStatus,
+} from './deletion-provider-evidence';
 import { createHash } from 'node:crypto';
 import type { SignedEvidenceRecord } from './recovery-evidence';
 import {
@@ -83,6 +87,22 @@ function correspondingFields(
   });
 }
 
+function deletionProviderAtPurge(
+  tombstone: Record<string, unknown>,
+  request?: Record<string, unknown>,
+) {
+  return {
+    providerRequired:
+      request?.provider_required === true ||
+      typeof tombstone.apple_provider_status === 'string',
+    providerEvidencePreserved:
+      typeof tombstone.apple_provider_had_credential === 'boolean'
+        ? tombstone.apple_provider_had_credential
+        : request?.provider_refresh_token_ciphertext_present === true &&
+          request.provider_refresh_token_identity_id !== null,
+  };
+}
+
 /** All candidates come from the same bounded SQL snapshot as the inventory. */
 export function linkRecoveryEvents(
   records: readonly SignedEvidenceRecord[],
@@ -92,6 +112,18 @@ export function linkRecoveryEvents(
 ): RecoveryEventLink[] {
   const hmac = (value: string) => hmacRecoveryReference(value, key);
   const digest = (value: unknown) => hmac(canonicalJson(value));
+  const acceptedEffectMatches = (
+    effectDigest: string | undefined,
+    stored: unknown,
+    effect: Fields,
+  ) => {
+    const iso = instant(stored);
+    return (
+      iso !== undefined &&
+      (effectDigest === digest({ ...effect, acceptedAt: iso }) ||
+        effectDigest === digest({ ...effect, acceptedAt: stored }))
+    );
+  };
   const operationRef = (operation: string, value: unknown) =>
     `${operation}:${digest(value).split(':').at(-1)}`;
   const data = groupBy(snapshot, (row) => row.dataset);
@@ -188,10 +220,8 @@ export function linkRecoveryEvents(
           'request_id',
           requestId,
         ).find((row) => row.holder === tombstone.holder);
-        const providerRequired = request?.data.provider_required === true;
-        const providerEvidencePreserved =
-          request?.data.provider_refresh_token_ciphertext_present === true &&
-          request.data.provider_refresh_token_identity_id !== null;
+        const { providerRequired, providerEvidencePreserved } =
+          deletionProviderAtPurge(tombstone.data, request?.data);
         const onlyRetainedRows = holderRows.every((row) =>
           [
             'account_deletion_tombstones',
@@ -214,9 +244,16 @@ export function linkRecoveryEvents(
           matching('SESSION_REVOKED').length === 1 &&
           matching('DELETION_PURGE_PREPARED').length === 1 &&
           matching('DELETION_DATA_PURGED').length === 1 &&
-          accepted.effectDigest === digest({ acceptedAt, providerRequired }) &&
-          sessionsRevoked.effectDigest ===
-            digest({ acceptedAt, scope: 'all-families' }) &&
+          acceptedEffectMatches(
+            accepted.effectDigest,
+            tombstone.data.accepted_at,
+            { providerRequired },
+          ) &&
+          acceptedEffectMatches(
+            sessionsRevoked.effectDigest,
+            tombstone.data.accepted_at,
+            { scope: 'all-families' },
+          ) &&
           purgePrepared.effectDigest ===
             digest({ providerRequired, localPurge: true }) &&
           purged.effectDigest ===
@@ -240,7 +277,8 @@ export function linkRecoveryEvents(
           (request ||
             (instant(tombstone.data.status_expired_at) &&
               instant(tombstone.data.status_expiry_recorded_at) &&
-              !providerRequired)),
+              (!providerRequired ||
+                tombstone.data.apple_provider_terminal_at))),
         );
       });
     };
@@ -299,6 +337,8 @@ export function linkRecoveryEvents(
               'DELETION_PURGE_PREPARED',
               'DELETION_DATA_PURGED',
               'IDENTITY_SUPPRESSED',
+              'DELETION_APPLE_PREPARED',
+              ...Object.values(appleDeletionTerminalEvents),
             ].includes(record.eventType),
           ) &&
           prepared[0].sequence < rejected[0].sequence &&
@@ -667,6 +707,8 @@ export function linkRecoveryEvents(
       ].includes(row.dataset),
     );
     const requestState = request?.data;
+    const { providerRequired, providerEvidencePreserved } =
+      deletionProviderAtPurge(t, requestState);
     const expiredRetentionVerified = Boolean(
       !requestState &&
       instant(t.status_expired_at) &&
@@ -731,7 +773,8 @@ export function linkRecoveryEvents(
     if (
       hmac(JSON.stringify(['delete_account', t.request_id])) !==
         event.requestDigest ||
-      (requestState && instant(requestState.accepted_at) !== acceptedAt) ||
+      (requestState &&
+        timestamp(requestState.accepted_at) !== timestamp(t.accepted_at)) ||
       unique('DELETION_REJECTED_NO_COMMIT').length
     )
       return result('DIVERGENT');
@@ -766,12 +809,63 @@ export function linkRecoveryEvents(
     // Its removed provider attributes cannot be reconstructed from the tombstone.
     if (!requestState && !expiredRetentionVerified)
       return result('INCONCLUSIVE');
+    const providerTerminal = group.filter((record) =>
+      appleDeletionTerminalStatus(record.eventType),
+    );
+    if (
+      event.eventType === 'DELETION_APPLE_PREPARED' ||
+      appleDeletionTerminalStatus(event.eventType)
+    ) {
+      const [terminal] = providerTerminal;
+      const [applePrepared] = unique('DELETION_APPLE_PREPARED');
+      const [localPurge] = unique('DELETION_DATA_PURGED');
+      if (providerTerminal.length > 1) return result('DIVERGENT');
+      if (
+        !terminal ||
+        !applePrepared ||
+        !localPurge ||
+        unique('DELETION_APPLE_PREPARED').length !== 1 ||
+        unique('DELETION_DATA_PURGED').length !== 1 ||
+        !(
+          accepted.sequence < localPurge.sequence &&
+          localPurge.sequence < applePrepared.sequence &&
+          applePrepared.sequence < terminal.sequence
+        ) ||
+        !purged ||
+        !noLiveSessions ||
+        !providerRequired ||
+        !t.purge_evidence_recorded_at
+      )
+        return result('INCONCLUSIVE');
+      const status = appleDeletionTerminalStatus(terminal.eventType);
+      const terminalAt = instant(t.apple_provider_terminal_at);
+      if (
+        !terminalAt ||
+        t.apple_provider_status !== status ||
+        t.apple_provider_event_digest !== terminal.digest ||
+        t.apple_provider_had_credential !== (status !== 'no_credential') ||
+        (requestState &&
+          (requestState.status !== 'completed' ||
+            requestState.data_status !== 'complete' ||
+            requestState.provider_required !== true ||
+            requestState.provider_status !== status ||
+            requestState.provider_refresh_token_ciphertext_present !== false ||
+            requestState.provider_refresh_token_identity_id !== null ||
+            instant(requestState.terminal_at) !== terminalAt)) ||
+        (expiredRetentionVerified &&
+          instant(t.status_expired_at) !== terminalAt)
+      )
+        return result('INCONCLUSIVE');
+      return result(
+        expiredRetentionVerified ? 'LEGITIMATELY_REMOVED' : 'PRESERVED',
+      );
+    }
+
     switch (event.eventType) {
       case 'DELETION_REQUEST_PREPARED':
       case 'DELETION_ACCEPTED': {
         if (!requestState && !expiredRetentionVerified)
           return result('INCONCLUSIVE');
-        const providerRequired = requestState?.provider_required ?? false;
         const holder = holderRows.find((row) => row.dataset === 'users');
         const revocation = unique('SESSION_REVOKED');
         if (
@@ -781,11 +875,9 @@ export function linkRecoveryEvents(
           return result('INCONCLUSIVE');
 
         return result(
-          accepted.effectDigest ===
-            digest({
-              acceptedAt,
-              providerRequired,
-            }) &&
+          acceptedEffectMatches(accepted.effectDigest, t.accepted_at, {
+            providerRequired,
+          }) &&
             noLiveSessions &&
             (!holder ||
               instant(holder.data.deletion_requested_at) === acceptedAt) &&
@@ -800,7 +892,9 @@ export function linkRecoveryEvents(
         return result(
           preceding('DELETION_ACCEPTED') &&
             noLiveSessions &&
-            matching({ acceptedAt, scope: 'all-families' })
+            acceptedEffectMatches(event.effectDigest, t.accepted_at, {
+              scope: 'all-families',
+            })
             ? 'PRESERVED'
             : 'DIVERGENT',
         );
@@ -846,20 +940,14 @@ export function linkRecoveryEvents(
             (!requestState || requestState.data_status === 'complete') &&
             purge.effectDigest ===
               digest({
-                providerRequired: requestState?.provider_required ?? false,
+                providerRequired,
                 localPurge: true,
               }) &&
             complete.effectDigest ===
               digest({
                 dataStatus: 'complete',
-                providerStatus: requestState?.provider_required
-                  ? 'pending'
-                  : 'not_applicable',
-                providerEvidencePreserved: requestState
-                  ? requestState.provider_refresh_token_ciphertext_present ===
-                      true &&
-                    requestState.provider_refresh_token_identity_id !== null
-                  : false,
+                providerStatus: providerRequired ? 'pending' : 'not_applicable',
+                providerEvidencePreserved,
                 remainingData: 0,
                 liveSessions: 0,
                 tombstoneCompleted: true,

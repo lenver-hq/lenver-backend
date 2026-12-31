@@ -1,5 +1,13 @@
 # Lenver Backend
 
+## Portfolio staging
+
+The optional portfolio staging profile uses a single PostgreSQL database and a
+locally verified journal. It does not provide independent custody or observation.
+See the [decision](docs/adr/0008-portfolio-staging.md) and the
+[operational runbook](docs/staging-portfolio.md). The default runtime remains
+unchanged when this profile is not selected.
+
 The NestJS and PostgreSQL backend for Lenver, a personal finance project. The API uses authenticated, idempotent financial writes and explicit ownership checks.
 
 [Read the Lenver case study](https://github.com/lenver-hq/lenver-docs/blob/main/case-studies/lenver/README.md)

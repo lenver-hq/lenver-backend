@@ -1,3 +1,7 @@
+import {
+  appleDeletionTerminalSteps,
+  type AppleDeletionTerminalEvent,
+} from './deletion-provider-evidence';
 import { REQUIRED_RECOVERY_WRITER_DIGEST } from './recovery-writers';
 import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
 import {
@@ -22,6 +26,7 @@ import {
   type SignedEvidenceRecord,
 } from './recovery-evidence';
 import type { PostgresRecoveryProvenance } from './recovery-postgres-observer';
+import { assertPortfolioConfiguration, portfolioStagingRequested } from './portfolio-staging-config';
 
 type RecoveryWriterEvidenceOptions = {
   store: RecoveryEvidenceStore;
@@ -58,6 +63,8 @@ type DeletionEvent =
   | 'DELETION_PURGE_PREPARED'
   | 'DELETION_DATA_PURGED'
   | 'DELETION_PROVIDER_SIMULATED'
+  | 'DELETION_APPLE_PREPARED'
+  | AppleDeletionTerminalEvent
   | 'DELETION_STATUS_EXPIRY_PREPARED'
   | 'DELETION_STATUS_EXPIRED';
 const deletionWorkerEvents = {
@@ -67,6 +74,10 @@ const deletionWorkerEvents = {
   confirm_purge: 'DELETION_DATA_PURGED',
   expire: 'DELETION_STATUS_EXPIRY_PREPARED',
   confirm_expiry: 'DELETION_STATUS_EXPIRED',
+  apple_claim: 'DELETION_APPLE_PREPARED',
+  apple_temporary_failure: 'DELETION_APPLE_PREPARED',
+  apple_indeterminate: 'DELETION_APPLE_PREPARED',
+  ...appleDeletionTerminalSteps,
 } as const;
 
 export type DeletionWorkerStep = keyof typeof deletionWorkerEvents;
@@ -130,7 +141,8 @@ export class RecoveryWriterEvidenceService {
     const { store } = this.requireOptions();
     const records = await this.run(() => store.readVerifiedRecords());
     const epoch = recoveryEpochContext.getStore();
-    if (epoch) this.requireEpochSeal(records, epoch.evidenceDigest);
+    if (epoch && !epoch.localStaging)
+      this.requireEpochSeal(records, epoch.evidenceDigest);
     const accepted = new Set(
       records
         .filter((record) => record.eventType === 'DELETION_ACCEPTED')
@@ -285,6 +297,8 @@ export class RecoveryWriterEvidenceService {
     terminalAt?: string,
   ): Promise<{ expires: number; digest: string; mac: Buffer }> {
     const { deletionWorkerKey, provenance } = this.requireOptions();
+    const appleStep = step.startsWith('apple_');
+    const appleTerminalStep = Object.hasOwn(appleDeletionTerminalSteps, step);
     const expiryStep = step === 'expire' || step === 'confirm_expiry';
     if (deletionWorkerKey?.length !== 32 || expiryStep !== Boolean(terminalAt))
       throw inconclusive();
@@ -309,24 +323,25 @@ export class RecoveryWriterEvidenceService {
     const epoch = recoveryEpochContext.getStore();
     const { store } = this.requireOptions();
     const sealed = await store.readVerifiedRecords();
-    if (
-      !epoch ||
+    if (!epoch) throw inconclusive();
+    if (!epoch.localStaging && (
       !Number.isSafeInteger(epoch.sealSequence) ||
       epoch.sealSequence! < 1 ||
       sealed[epoch.sealSequence! - 1]?.digest !== epoch.evidenceDigest ||
       sealed[epoch.sealSequence! - 1]?.eventType !== 'COVERAGE_SEAL'
-    )
+    ))
       throw inconclusive();
-    this.requireEpochSeal(
-      sealed.slice(0, epoch.sealSequence),
-      epoch.evidenceDigest,
-    );
+    if (!epoch.localStaging)
+      this.requireEpochSeal(
+        sealed.slice(0, epoch.sealSequence),
+        epoch.evidenceDigest,
+      );
     const currentLineage = (record: SignedEvidenceRecord) =>
       record.sourceGeneration === source.sourceGeneration &&
       record.schemaMarker === source.schemaMarker &&
       comparePostgresLsn(source.sourcePosition, record.sourcePosition) >= 0;
     const sealedPrefix = (record: SignedEvidenceRecord) =>
-      record.sequence <= epoch.sealSequence! &&
+      !epoch.localStaging && record.sequence <= epoch.sealSequence! &&
       sealed[record.sequence - 1]?.digest === record.digest;
     const trustedForStep = (record: SignedEvidenceRecord) =>
       sealedPrefix(record) || currentLineage(record);
@@ -336,17 +351,24 @@ export class RecoveryWriterEvidenceService {
         'DELETION_ACCEPTED',
         'SESSION_REVOKED',
       ].map((kind) => acceptance.find((record) => record.eventType === kind)),
-      ...(expiryStep || step === 'confirm_purge'
+      ...(expiryStep || appleStep || step === 'confirm_purge'
         ? [
             acceptance.find(
               (record) => record.eventType === 'DELETION_PURGE_PREPARED',
             ),
           ]
         : []),
-      ...(expiryStep
+      ...(expiryStep || appleStep
         ? [
             acceptance.find(
               (record) => record.eventType === 'DELETION_DATA_PURGED',
+            ),
+          ]
+        : []),
+      ...(appleTerminalStep
+        ? [
+            acceptance.find(
+              (record) => record.eventType === 'DELETION_APPLE_PREPARED',
             ),
           ]
         : []),
@@ -1246,6 +1268,16 @@ export async function createDefaultRecoveryWriterEvidence(
   receiptExists: RecoveryWriterEvidenceOptions['receiptExists'],
   store: RecoveryEvidenceStore | null,
 ): Promise<RecoveryWriterEvidenceService> {
+  if (portfolioStagingRequested()) {
+    assertPortfolioConfiguration();
+    if (!store) throw new Error('Portfolio journal is required');
+    return new RecoveryWriterEvidenceService({
+      store, provenance, receiptExists,
+      referenceKey: Buffer.from(process.env.LENVER_PORTFOLIO_REFERENCE_KEY!, 'base64url'),
+      financialWriterKey: Buffer.from(process.env.LENVER_PORTFOLIO_FINANCIAL_KEY!, 'base64url'),
+      deletionWorkerKey: Buffer.from(process.env.LENVER_PORTFOLIO_DELETION_KEY!, 'base64url'),
+    });
+  }
   const referenceKeyPath = process.env.LENVER_RECOVERY_REFERENCE_HMAC_KEY_PATH;
   const deletionWorkerKeyPath =
     process.env.LENVER_DELETION_WORKER_EVIDENCE_KEY_PATH;

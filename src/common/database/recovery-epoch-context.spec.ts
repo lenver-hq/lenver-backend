@@ -3,6 +3,7 @@ import type { PoolClient } from 'pg';
 import {
   beginAuthorizedTransaction,
   recoveryEpochContext,
+  releaseTransactionClient,
 } from './recovery-epoch-context';
 
 const epoch = {
@@ -35,7 +36,7 @@ describe('authorized recovery transaction binding', () => {
     expect(release).not.toHaveBeenCalled();
   });
 
-  it('discards the client when rollback cannot confirm transaction cleanup', async () => {
+  it('leaves discard to the owner when rollback cannot confirm cleanup', async () => {
     const query = jest
       .fn()
       .mockResolvedValueOnce(undefined)
@@ -48,6 +49,8 @@ describe('authorized recovery transaction binding', () => {
       recoveryEpochContext.run(epoch, () => beginAuthorizedTransaction(client)),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
 
-    expect(release).toHaveBeenCalledWith(true);
+    expect(release).not.toHaveBeenCalled();
+    releaseTransactionClient(client);
+    expect(release.mock.calls).toEqual([[true]]);
   });
 });

@@ -1,4 +1,8 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+} from '../../common/database/recovery-epoch-context';
 import { lookupMvpReceipt } from './mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
@@ -362,7 +366,6 @@ export class MvpAuditService {
     const requestHash = this.requestHash(principal.userId, input, dto);
     const operationRef = `mvp.audit.confirm:${key}`;
     const client = await this.db.getClient();
-    let discard = false;
     let committed = false;
     try {
       await beginAuthorizedTransaction(
@@ -488,10 +491,7 @@ export class MvpAuditService {
       }
       return await commitAndConfirm(receipt);
     } catch (error) {
-      if (!committed)
-        await client.query('ROLLBACK').catch(() => {
-          discard = true;
-        });
+      if (!committed) await rollbackTransaction(client);
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -516,7 +516,7 @@ export class MvpAuditService {
         );
       throw error;
     } finally {
-      client.release(discard || undefined);
+      releaseTransactionClient(client);
     }
   }
 
@@ -746,7 +746,7 @@ export class MvpAuditService {
       );
       return await commitAndConfirm(receipt);
     } catch (error) {
-      if (!committed) await client.query('ROLLBACK');
+      if (!committed) await rollbackTransaction(client);
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -767,7 +767,7 @@ export class MvpAuditService {
         );
       throw error;
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 

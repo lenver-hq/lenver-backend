@@ -1,3 +1,4 @@
+import { appleDeletionTerminalEvents } from './deletion-provider-evidence';
 import type { KeyObject } from 'node:crypto';
 import {
   canonicalJson,
@@ -76,6 +77,8 @@ const RUNTIME_EVIDENCE_EVENTS = new Set([
   'DELETION_PURGE_PREPARED',
   'DELETION_DATA_PURGED',
   'DELETION_PROVIDER_SIMULATED',
+  'DELETION_APPLE_PREPARED',
+  ...Object.values(appleDeletionTerminalEvents),
   'DELETION_STATUS_EXPIRY_PREPARED',
   'DELETION_STATUS_EXPIRED',
 ]);

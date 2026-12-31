@@ -1,3 +1,7 @@
+import {
+  AppleDeletionRevocationService,
+  appleDeletionRevocationRequested,
+} from './modules/deletions/apple-deletion-revocation.service';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { ValidationPipe } from '@nestjs/common';
@@ -9,6 +13,10 @@ import {
   ProofIssuerDatabaseService,
 } from './common/database/database.service';
 import { AppModule } from './app.module';
+import { AppleClientSecretService } from './modules/auth/apple-client-secret.service';
+import {
+  assertPortfolioConfiguration, portfolioStagingRequested,
+} from './modules/recovery/portfolio-staging-config';
 import { RecoveryAdmissionGuard } from './modules/recovery/recovery-admission.guard';
 import { RecoveryAdmissionService } from './modules/recovery/recovery-admission';
 import {
@@ -17,6 +25,7 @@ import {
 } from './common/synthetic-staging';
 
 async function bootstrap() {
+  assertPortfolioConfiguration();
   assertSyntheticStagingConfiguration();
   const localEmail = process.env.LENVER_LOCAL_EMAIL_MAILBOX !== undefined;
   if (localEmail && process.env.NODE_ENV === 'production') {
@@ -33,6 +42,18 @@ async function bootstrap() {
   ) {
     throw new Error(
       'DeviceDevelopment requires local email and a private IPv4 bind address',
+    );
+  }
+
+  if (
+    process.env.LENVER_APPLE_ENVIRONMENT === 'staging' &&
+    process.env.LENVER_RECOVERY_ENVIRONMENT_ID !== undefined &&
+    !deviceDevelopment &&
+    !syntheticStagingRequested() &&
+    !appleDeletionRevocationRequested()
+  ) {
+    throw new Error(
+      'Regular Apple Staging requires account deletion revocation',
     );
   }
 
@@ -54,6 +75,16 @@ async function bootstrap() {
     AppModule,
     httpsOptions ? { httpsOptions } : {},
   );
+  if (portfolioStagingRequested()) {
+    try {
+      // Validate the protected key reference and P-256 signing locally.
+      // The generated short-lived value is never sent or logged.
+      app.get(AppleClientSecretService).generate();
+    } catch {
+      await app.close();
+      throw new Error('The protected Staging Apple key is invalid');
+    }
+  }
   app.useGlobalGuards(app.get(RecoveryAdmissionGuard));
 
   if (
@@ -76,6 +107,44 @@ async function bootstrap() {
     throw new Error(
       'Separate runtime database authorities on the same Lenver schema are required',
     );
+  }
+
+  if (appleDeletionRevocationRequested()) {
+    try {
+      const targets = [
+        process.env.DATABASE_URL,
+        process.env.IDENTITY_DATABASE_URL,
+        process.env.PROOF_ISSUER_DATABASE_URL,
+        process.env.DELETION_WORKER_DATABASE_URL,
+      ].map((value) => new URL(value ?? ''));
+      if (
+        targets.some(
+          (url) => url.searchParams.get('sslmode') !== 'verify-full',
+        ) ||
+        new Set(targets.map((url) => JSON.stringify([url.host, url.pathname])))
+          .size !== 1 ||
+        new Set(targets.map((url) => decodeURIComponent(url.username))).size !==
+          targets.length
+      ) {
+        throw new Error(
+          'Staging requires four distinct logins, one destination and verified TLS',
+        );
+      }
+      if (
+        !(await app
+          .get(RecoveryAdmissionService)
+          .isWriterCovered('deletions.worker'))
+      )
+        throw new Error('Regular Staging deletion worker is not admitted');
+      await app
+        .get(AppleDeletionRevocationService)
+        .assertConfigured(authorities[0]);
+    } catch {
+      await app.close();
+      throw new Error(
+        'Real Apple deletion requires Staging configuration and a restricted worker on the same schema',
+      );
+    }
   }
 
   app.set('trust proxy', localEmail ? false : 1);

@@ -1,0 +1,7 @@
+# Account and host bindings must be supplied by the J custodian.
+name = "lenver-staging-custody-j"
+main = "j-relay.ts"
+compatibility_date = "2026-12-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false

@@ -1,6 +1,11 @@
 import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
 import type { RecoveryEpoch } from '../../common/database/recovery-epoch-context';
 import { isRecoveryEpoch, type RecoveryEpochService } from './recovery-epoch';
+import {
+  DIRECT_WRITERS,
+  verifyWriterDisposition,
+  type SignedWriterDisposition,
+} from './recovery-writer-disposition';
 import { Injectable } from '@nestjs/common';
 import { readFile } from 'node:fs/promises';
 import { createPublicKey, type KeyObject } from 'node:crypto';
@@ -58,6 +63,7 @@ export type SignedAdmissionAuthorization = SignedDocument & {
   observationDigest: string;
   reconciliationDigest: string;
   authorizedAt: string;
+  writerDispositionDigest?: string;
   keyId: string;
 };
 
@@ -70,6 +76,12 @@ export type RecoveryAdmissionOptions = {
   reconciliationPath: string;
   authorizationPath: string;
   operatorPublicKey: string | KeyObject;
+  writerDisposition?: () => Promise<SignedWriterDisposition>;
+  runtimeBinding?: {
+    serviceId: string;
+    backendCommit: string;
+    destinationId: string;
+  };
   integratedWriters: readonly string[];
   now?: () => number;
   epochs?: RecoveryEpochService;
@@ -301,11 +313,39 @@ export class RecoveryAdmissionService {
         authorization.reconciliationDigest === digestDocument(reconciliation);
       if (!authorized) return false;
       if (
-        !REQUIRED_RECOVERY_WRITERS.every((writer) =>
-          this.options?.integratedWriters.includes(writer),
+        !REQUIRED_RECOVERY_WRITERS.every(
+          (writer) =>
+            writer === DIRECT_WRITERS ||
+            this.options?.integratedWriters.includes(writer),
         )
       )
         return false;
+      if (!this.options.integratedWriters.includes(DIRECT_WRITERS)) {
+        const binding = this.options.runtimeBinding;
+        if (
+          !binding ||
+          !epoch?.fenceRevision ||
+          !this.options.writerDisposition ||
+          binding.destinationId !== observation.checkpoint.destinationId ||
+          keyIdFor(this.observationPublicKey) ===
+            keyIdFor(this.operatorPublicKey)
+        )
+          return false;
+        const proof = await this.options.writerDisposition();
+        if (
+          !verifyWriterDisposition(proof, {
+            ...binding,
+            environmentId: this.options.environmentId,
+            fenceRevision: epoch.fenceRevision,
+            epoch: epoch.epoch,
+            provenance,
+            authorizationDigest: authorization.writerDispositionDigest,
+            publicKey: this.observationPublicKey,
+            now: this.options.now?.() ?? Date.now(),
+          })
+        )
+          return false;
+      }
       this.restoreDetected = false;
       return true;
     } catch {
@@ -454,6 +494,8 @@ export async function createDefaultRecoveryAdmission(
     process.env.LENVER_RECOVERY_OBSERVATION_PUBLIC_KEY_PATH;
   const operatorPublicKeyPath =
     process.env.LENVER_RECOVERY_OPERATOR_PUBLIC_KEY_PATH;
+  const writerDispositionPath =
+    process.env.LENVER_RECOVERY_WRITER_DISPOSITION_PATH;
   if (
     !environmentId ||
     !store ||
@@ -490,6 +532,17 @@ export async function createDefaultRecoveryAdmission(
         reconciliationPath,
         authorizationPath,
         operatorPublicKey,
+        writerDisposition: writerDispositionPath
+          ? async () =>
+              parseSignedDocument<SignedWriterDisposition>(
+                await readFile(writerDispositionPath, 'utf8'),
+              )
+          : undefined,
+        runtimeBinding: {
+          serviceId: process.env.RENDER_SERVICE_ID ?? '',
+          backendCommit: process.env.RENDER_GIT_COMMIT ?? '',
+          destinationId: process.env.LENVER_RECOVERY_DATABASE_TARGET_ID ?? '',
+        },
         integratedWriters: INTEGRATED_RECOVERY_WRITERS,
         epochs,
       },

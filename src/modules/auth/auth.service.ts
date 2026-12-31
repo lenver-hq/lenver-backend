@@ -1,6 +1,12 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  commitTransaction,
+  recoveryEpochContext,
+  releaseTransactionClient,
+  rollbackTransaction,
+  transactionStateIsUncertain,
+} from '../../common/database/recovery-epoch-context';
 import { isRecoveryEpoch } from '../recovery/recovery-epoch';
-import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
   ConflictException,
@@ -847,18 +853,17 @@ export class AuthService {
   ): Promise<T> {
     for (let attempt = 0; ; attempt += 1) {
       const client = await db.getClient();
-      let discard = false;
       let retryDeadlock = false;
+      let commitAttempted = false;
       try {
         await beginAuthorizedTransaction(client);
         await lockHolder(client, userId);
         const result = await work(client);
-        await client.query('COMMIT');
+        commitAttempted = true;
+        await commitTransaction(client);
         return result;
       } catch (error) {
-        await client.query('ROLLBACK').catch(() => {
-          discard = true;
-        });
+        await rollbackTransaction(client);
         if (
           typeof error === 'object' &&
           error !== null &&
@@ -867,13 +872,14 @@ export class AuthService {
         ) throw new ForbiddenException('Identity unavailable');
         retryDeadlock =
           attempt < 2 &&
+          !(commitAttempted && transactionStateIsUncertain(client)) &&
           typeof error === 'object' &&
           error !== null &&
           'code' in error &&
           error.code === '40P01';
         if (!retryDeadlock) throw error;
       } finally {
-        client.release(discard || undefined);
+        releaseTransactionClient(client);
       }
       await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
     }
@@ -983,7 +989,7 @@ export class AuthService {
         if (!userId || prior.user_id !== userId) throw new ServiceUnavailableException();
         await lockHolder(client, userId);
         await witness.reserve(client, userId, prior);
-        await client.query('COMMIT');
+        await commitTransaction(client);
         transactionOpen = false;
         await witness.confirm(prior);
         throw new UnauthorizedException('Invalid Apple authentication');
@@ -1024,16 +1030,16 @@ export class AuthService {
       const row = await witness.record(client, userId, [
         'apple-session-issued', identityId, familyId, refresh.hash, authorization.issuedAt,
       ]);
-      await client.query('COMMIT');
+      await commitTransaction(client);
       transactionOpen = false;
       await witness.confirm(row);
       return this.authResponse(userId, refresh.token, 'apple', familyId);
     } catch (error) {
-      if (transactionOpen) await client.query('ROLLBACK');
+      if (transactionOpen) await rollbackTransaction(client);
       if (isUsersEmailConflict(error)) throw accountLinkRequired();
       throw error;
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 
@@ -1065,7 +1071,7 @@ export class AuthService {
       ]);
       if (receipt && await receipt.exists(client)) {
         await this.reserveMethodEvidence(client, receipt);
-        await client.query('COMMIT');
+        await commitTransaction(client);
         transactionOpen = false;
         await this.confirmMethodEvidence(receipt);
         return;
@@ -1100,15 +1106,15 @@ export class AuthService {
       }
 
       await receipt.record(write);
-      await client.query('COMMIT');
+      await commitTransaction(client);
       transactionOpen = false;
       if (receipt) await this.confirmMethodEvidence(receipt);
     } catch (error) {
-      if (transactionOpen) await client.query('ROLLBACK');
+      if (transactionOpen) await rollbackTransaction(client);
       if (isAppleIdentityConflict(error)) throw appleIdentityLinkConflict();
       throw error;
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 

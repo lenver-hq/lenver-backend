@@ -1,6 +1,9 @@
 import {
   beginAuthorizedTransaction,
+  commitTransaction,
   recoveryEpochContext,
+  releaseTransactionClient,
+  rollbackTransaction,
 } from './recovery-epoch-context';
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { readFileSync } from 'node:fs';
@@ -78,6 +81,7 @@ export class DatabaseService implements OnModuleDestroy {
         'sslcert',
         'sslkey',
         'ssl',
+        'channel_binding',
       ]) {
         connectionUrl.searchParams.delete(parameter);
       }
@@ -88,7 +92,8 @@ export class DatabaseService implements OnModuleDestroy {
     return new Pool({
       connectionString: poolConnectionString,
       ...(ssl ? { ssl } : {}),
-      connectionTimeoutMillis: 5_000,
+      ...(ssl ? { enableChannelBinding: true } : {}),
+      connectionTimeoutMillis: process.env.LENVER_PORTFOLIO_MODE === 'postgres-v1' ? 15_000 : 5_000,
     });
   }
 
@@ -124,7 +129,6 @@ export class DatabaseService implements OnModuleDestroy {
     timeoutMilliseconds?: number,
   ): Promise<QueryResult<T>> {
     const client = await this.requirePool().connect();
-    let discard = false;
     try {
       await beginAuthorizedTransaction(client);
       if (timeoutMilliseconds !== undefined)
@@ -132,15 +136,13 @@ export class DatabaseService implements OnModuleDestroy {
           `${timeoutMilliseconds}ms`,
         ]);
       const result = await client.query<T>(text, params);
-      await client.query('COMMIT');
+      await commitTransaction(client);
       return result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => {
-        discard = true;
-      });
+      await rollbackTransaction(client);
       throw error;
     } finally {
-      client.release(discard || undefined);
+      releaseTransactionClient(client);
     }
   }
 
@@ -253,13 +255,20 @@ export class DatabaseService implements OnModuleDestroy {
              = ('${role}' = 'lenver_finance')
            AND has_function_privilege(r.oid, 'public.list_mvp_write_intents(uuid,uuid,text)', 'EXECUTE')
              = ('${role}' = 'lenver_finance')
+           AND (to_regprocedure('public.apply_apple_account_deletion_step(uuid,uuid,text,bigint,text,bytea)') IS NULL OR (
+             has_function_privilege(r.oid, to_regprocedure('public.apply_apple_account_deletion_step(uuid,uuid,text,bigint,text,bytea)'), 'EXECUTE')
+               = ('${role}' = 'lenver_deletion_worker')
+             AND has_function_privilege(r.oid, to_regprocedure('public.due_apple_account_deletions()'), 'EXECUTE')
+               = ('${role}' = 'lenver_deletion_worker')
+           ))
            AND ('${role}' <> 'lenver_deletion_worker' OR (
              has_function_privilege(r.oid,
                'public.apply_account_deletion_worker_step(uuid,uuid,text,bigint,bigint,text,bytea)', 'EXECUTE')
              AND has_function_privilege(r.oid, 'public.lenver_contextual_environment()', 'EXECUTE')
              AND (SELECT count(*) FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace
                AND p.prosecdef AND has_function_privilege(r.oid, p.oid, 'EXECUTE')) =
-               CASE WHEN to_regprocedure('public.bind_recovery_epoch(text,text,text,text)') IS NULL THEN 2 ELSE 3 END
+               (CASE WHEN to_regprocedure('public.bind_recovery_epoch(text,text,text,text)') IS NULL THEN 2 ELSE 3 END
+                 + CASE WHEN to_regprocedure('public.apply_apple_account_deletion_step(uuid,uuid,text,bigint,text,bytea)') IS NULL THEN 0 ELSE 2 END)
              AND NOT has_any_column_privilege(r.oid, 'public.deletion_worker_evidence_key', 'SELECT,INSERT,UPDATE')
              AND NOT has_table_privilege(r.oid, 'public.deletion_worker_evidence_key', 'DELETE,TRUNCATE')
              AND NOT has_any_column_privilege(r.oid, 'public.account_deletion_requests', 'SELECT,INSERT,UPDATE')

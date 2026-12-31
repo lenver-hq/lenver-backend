@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { AppleApiClient } from './apple-api.client';
+import { assertAppleAuthenticationAllowed } from '../../common/synthetic-staging';
+import { AppleApiClient, type AppleRevocationResult } from './apple-api.client';
 import { AppleAuthError } from './apple-auth.errors';
 import { AppleClientSecretService } from './apple-client-secret.service';
 import { AppleIdentityTokenVerifier } from './apple-identity-token.verifier';
@@ -64,6 +65,23 @@ export class AppleTokenService {
       email: identityWithEmail.email,
       isPrivateEmail: identityWithEmail.isPrivateEmail ?? false,
     };
+  }
+
+  async revokeStagingRefreshToken(
+    refreshToken: string,
+  ): Promise<AppleRevocationResult> {
+    try {
+      assertAppleAuthenticationAllowed();
+      const clientId = this.config.appleClientId;
+      if (clientId !== 'com.ferrari.lenver.staging') return 'indeterminate';
+      return await this.api.revokeRefreshToken(
+        refreshToken,
+        clientId,
+        this.clientSecrets.generate(),
+      );
+    } catch {
+      return 'indeterminate';
+    }
   }
 
   async validateRefreshToken(

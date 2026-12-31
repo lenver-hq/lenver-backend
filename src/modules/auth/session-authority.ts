@@ -1,5 +1,6 @@
 import {
   assertRecoveryFenceActive,
+  commitTransaction,
   recoveryEpochContext,
 } from '../../common/database/recovery-epoch-context';
 import {
@@ -72,5 +73,5 @@ export async function commitFinancialWrite(
 ) {
   if (principal) await sessionAuthority(client, principal, true);
   assertRecoveryFenceActive();
-  await client.query('COMMIT');
+  await commitTransaction(client);
 }

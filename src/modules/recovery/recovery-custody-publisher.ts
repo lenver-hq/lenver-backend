@@ -8,13 +8,14 @@ import {
   validateRecoveryEvidenceInput,
 } from './recovery-evidence';
 
-type DurableAppend = Readonly<{
+export type DurableAppend = Readonly<{
   environmentId: string;
   sequence: number;
   eventId: string;
   previousDigest: string;
   digest: string;
   objectVersionId: string;
+  anchorVersionId?: string;
 }>;
 
 /** All three ports live outside the application process. */
@@ -25,7 +26,7 @@ export interface RecoveryPublicationAuthorization {
    */
   underLiveLease<T>(
     request: RecoveryPublicationRequest,
-    publish: () => Promise<T>,
+    publish: (publicationId?: string) => Promise<T>,
   ): Promise<T>;
 }
 
@@ -49,6 +50,7 @@ export interface IndependentRecoveryPinWriter {
   confirm(
     append: DurableAppend,
     request: RecoveryPublicationRequest,
+    publicationId?: string,
   ): Promise<void>;
 }
 
@@ -88,7 +90,7 @@ export class RecoveryCustodyProducer implements RecoveryCustodyPublisher {
       !/^[a-f0-9]{64}$/.test(request.expectedHeadDigest)
     )
       throw new RecoveryEvidenceError('Invalid custody publication request');
-    return this.authorization.underLiveLease(request, async () => {
+    return this.authorization.underLiveLease(request, async (publicationId) => {
       const append = await this.log.append(request);
       if (append === 'conflict') return 'conflict';
       if (
@@ -101,7 +103,7 @@ export class RecoveryCustodyProducer implements RecoveryCustodyPublisher {
         !append.objectVersionId
       )
         throw new RecoveryEvidenceError('Invalid immutable append result');
-      await this.pin.confirm(append, request);
+      await this.pin.confirm(append, request, publicationId);
       return 'accepted';
     });
   }

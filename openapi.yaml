@@ -2249,7 +2249,14 @@ components:
         requestId: { type: string, format: uuid }
         status: { type: string, enum: [accepted, processing, partial, completed] }
         dataStatus: { type: string, enum: [pending, complete] }
-        providerStatus: { type: string, enum: [pending, simulated, not_applicable] }
+        providerStatus:
+          type: string
+          enum: [pending, simulated, not_applicable, temporary_failure, indeterminate, revoked, no_credential, unconfirmed]
+          description: >
+            The provider result is separate from Lenver data removal. Revoked
+            means Apple acknowledged the submitted credential. Temporary_failure
+            and indeterminate are retryable. No_credential and unconfirmed
+            complete Lenver deletion and direct the user to revoke Apple access manually.
         acceptedAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
         completedAt: { type: [string, 'null'], format: date-time }

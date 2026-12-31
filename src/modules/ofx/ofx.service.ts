@@ -10,7 +10,11 @@ import { createHash } from 'node:crypto';
 import { isUUID } from 'class-validator';
 import type { PoolClient } from 'pg';
 import { DatabaseService } from '../../common/database/database.service';
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+} from '../../common/database/recovery-epoch-context';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -522,7 +526,6 @@ export class OfxService {
     action: (client: PoolClient) => Promise<T>,
   ) {
     const client = await this.db.getClient();
-    let discard = false;
     try {
       await beginAuthorizedTransaction(
         client,
@@ -534,11 +537,7 @@ export class OfxService {
       await commitFinancialWrite(client, principal);
       return result;
     } catch (error: unknown) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        discard = true;
-      }
+      await rollbackTransaction(client);
       if (error instanceof ConflictException) {
         const response = error.getResponse();
         if (
@@ -566,7 +565,7 @@ export class OfxService {
         code: 'OFX_TEMPORARILY_UNAVAILABLE',
       });
     } finally {
-      client.release(discard);
+      releaseTransactionClient(client);
     }
   }
 }

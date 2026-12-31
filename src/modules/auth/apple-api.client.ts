@@ -3,6 +3,7 @@ import { AppleAuthError } from './apple-auth.errors';
 
 const APPLE_JWKS_URL = 'https://appleid.apple.com/auth/keys';
 const APPLE_TOKEN_URL = 'https://appleid.apple.com/auth/token';
+const APPLE_REVOKE_URL = 'https://appleid.apple.com/auth/revoke';
 const REQUEST_TIMEOUT_MS = 5_000;
 
 export interface AppleTokenResponse {
@@ -18,8 +19,48 @@ export interface AppleRefreshTokenResponse {
   idToken: string;
 }
 
+export type AppleRevocationResult =
+  'revoked' | 'temporary_failure' | 'indeterminate';
+
 @Injectable()
 export class AppleApiClient {
+  async revokeRefreshToken(
+    refreshToken: string,
+    clientId: string,
+    clientSecret: string,
+  ): Promise<AppleRevocationResult> {
+    try {
+      const response = await fetch(APPLE_REVOKE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: clientId,
+          client_secret: clientSecret,
+          token: refreshToken,
+          token_type_hint: 'refresh_token',
+        }),
+        redirect: 'error',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (response.status === 200) {
+        // Apple specifies an empty response. Bound the read and never parse
+        // or persist a provider body that could contain credential material.
+        const reader = response.body?.getReader();
+        if (!reader) return 'revoked';
+        const first = await reader.read();
+        if (first.done) return 'revoked';
+        await reader.cancel();
+        return 'indeterminate';
+      }
+      await response.body?.cancel();
+      if (response.status === 429 || response.status >= 500)
+        return 'temporary_failure';
+      return 'indeterminate';
+    } catch {
+      return 'indeterminate';
+    }
+  }
+
   async fetchJwks(): Promise<unknown> {
     try {
       const response = await fetch(APPLE_JWKS_URL, {

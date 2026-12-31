@@ -196,6 +196,9 @@ describeWithDatabase(
       await owner.query(
         readFileSync('migrations/20261225_mvp_ofx_imports.sql', 'utf8'),
       );
+      await owner.query(
+        readFileSync('migrations/20261231_apple_account_deletion_revocation.sql', 'utf8'),
+      );
       let financialWriterKey = (
         await owner.query<{ key_bytes: Buffer }>(
           'SELECT key_bytes FROM public.financial_writer_evidence_key WHERE singleton',

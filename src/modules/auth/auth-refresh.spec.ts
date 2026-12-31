@@ -240,7 +240,7 @@ describe('Apple refresh decisions and transaction cleanup', () => {
         InternalServerErrorException,
       );
       expect(f.query).toHaveBeenCalledWith('ROLLBACK');
-      expect(f.release).toHaveBeenCalledWith(rollbackFails ? true : undefined);
+      expect(f.release.mock.calls).toEqual([[true]]);
     },
   );
 });

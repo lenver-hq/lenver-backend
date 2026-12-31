@@ -1,4 +1,8 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+} from '../../common/database/recovery-epoch-context';
 import { lookupMvpReceipt } from './mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
@@ -386,7 +390,7 @@ export class MvpCheckService {
       );
       return await commitAndConfirm(created);
     } catch (error) {
-      if (!committed) await client.query('ROLLBACK');
+      if (!committed) await rollbackTransaction(client);
       const { code, constraint } = error as {
         code?: string;
         constraint?: string;
@@ -405,7 +409,7 @@ export class MvpCheckService {
       }
       throw error;
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 

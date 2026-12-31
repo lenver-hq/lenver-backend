@@ -1,3 +1,7 @@
+import {
+  createRemoteRecoveryProviders,
+  RECOVERY_REMOTE_PROVIDERS,
+} from './recovery-remote-config';
 import { recoveryReleaseParameters } from './recovery-reopen';
 import { constants } from 'node:fs';
 import { createPrivateKey, createPublicKey, type KeyObject } from 'node:crypto';
@@ -34,20 +38,56 @@ import {
   createDefaultRecoveryWriterEvidence,
 } from './recovery-writer-evidence';
 import { REQUIRED_RECOVERY_WRITER_DIGEST } from './recovery-writers';
+import { portfolioStagingRequested, assertPortfolioConfiguration } from './portfolio-staging-config';
+import { PortfolioStagingJournal } from './portfolio-staging-journal';
+import { PortfolioStagingAuthority } from './portfolio-staging-authority';
+import { PortfolioStagingAdmission } from './portfolio-staging-admission';
 
 export const RECOVERY_EVIDENCE_STORE = Symbol('RECOVERY_EVIDENCE_STORE');
 
 @Module({
   imports: [DatabaseModule],
   providers: [
-    { provide: RECOVERY_CUSTODY, useValue: null },
-    { provide: RECOVERY_FENCE, useValue: null },
-    // The local store is only an evidence writer for a valid disposable lane.
+    {
+      provide: RECOVERY_REMOTE_PROVIDERS,
+      useFactory: () => portfolioStagingRequested() ? null : createRemoteRecoveryProviders(),
+    },
+    {
+      provide: RECOVERY_CUSTODY,
+      inject: [RECOVERY_REMOTE_PROVIDERS],
+      useFactory: (
+        providers: Awaited<ReturnType<typeof createRemoteRecoveryProviders>>,
+      ) => providers?.custody ?? null,
+    },
+    {
+      provide: RECOVERY_FENCE,
+      inject: [RECOVERY_REMOTE_PROVIDERS],
+      useFactory: (
+        providers: Awaited<ReturnType<typeof createRemoteRecoveryProviders>>,
+      ) => providers?.fence ?? null,
+    },
+    // The portfolio journal and independent custody are mutually exclusive.
     {
       provide: RECOVERY_EVIDENCE_STORE,
-      inject: [PostgresRecoveryProvenanceObserver],
-      useFactory: (observer: PostgresRecoveryProvenanceObserver) =>
-        createDefaultSyntheticRecoveryEvidenceStore(() => observer.observe()),
+      inject: [PostgresRecoveryProvenanceObserver, RECOVERY_CUSTODY],
+      useFactory: async (
+        observer: PostgresRecoveryProvenanceObserver,
+        custody: VerifiedRecoveryCustody | null,
+      ) => {
+        if (portfolioStagingRequested()) {
+          assertPortfolioConfiguration();
+          return new PortfolioStagingJournal(
+            new DatabaseService(),
+            process.env.LENVER_PORTFOLIO_ENVIRONMENT_ID!,
+            Buffer.from(process.env.LENVER_PORTFOLIO_JOURNAL_KEY!, 'base64url'),
+          );
+        }
+        return process.env.LENVER_SYNTHETIC_STAGING === undefined
+          ? custody
+          : createDefaultSyntheticRecoveryEvidenceStore(() =>
+              observer.observe(),
+            );
+      },
     },
     {
       provide: RECOVERY_EPOCH_AUTHORITY,
@@ -63,6 +103,10 @@ export const RECOVERY_EVIDENCE_STORE = Symbol('RECOVERY_EVIDENCE_STORE');
         observer: PostgresRecoveryProvenanceObserver,
         database: DatabaseService,
       ) => {
+        if (portfolioStagingRequested()) {
+          assertPortfolioConfiguration();
+          return new PortfolioStagingAuthority(database, () => observer.observe());
+        }
         const environmentId = process.env.LENVER_RECOVERY_ENVIRONMENT_ID;
         const keyPath = process.env.LENVER_RECOVERY_FENCE_PUBLIC_KEY_PATH;
         const expectedDestinationId =
@@ -105,16 +149,23 @@ export const RECOVERY_EVIDENCE_STORE = Symbol('RECOVERY_EVIDENCE_STORE');
         observer: PostgresRecoveryProvenanceObserver,
         custody: VerifiedRecoveryCustody | null,
         epochs: RecoveryEpochService,
-      ): Promise<RecoveryAdmissionService> =>
-        createDefaultRecoveryAdmission(
+        store: RecoveryEvidenceStore | null,
+      ): Promise<RecoveryAdmissionService> | RecoveryAdmissionService => {
+        if (portfolioStagingRequested()) {
+          if (!store) throw new Error('Portfolio journal is required');
+          return new PortfolioStagingAdmission(epochs, store);
+        }
+        return createDefaultRecoveryAdmission(
           () => observer.observe(),
           custody,
           epochs,
-        ),
+        );
+      },
       inject: [
         PostgresRecoveryProvenanceObserver,
         RECOVERY_CUSTODY,
         RecoveryEpochService,
+        RECOVERY_EVIDENCE_STORE,
       ],
     },
     {

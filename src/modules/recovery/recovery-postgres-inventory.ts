@@ -1,3 +1,4 @@
+import { appleDeletionTerminalEvents } from './deletion-provider-evidence';
 import {
   linkRecoveryEvents,
   type RecoverySnapshotRow,
@@ -112,7 +113,7 @@ projections.provider_revocation_state = {
   ...deletion,
   filter: 'r.provider_required',
   pending:
-    "t.request_id IS NULL OR r.provider_status IN ('pending', 'simulated')",
+    "t.request_id IS NULL OR r.provider_status IN ('pending', 'simulated', 'temporary_failure', 'indeterminate')",
 };
 
 const MAX_INVENTORY_ROWS = 10_000;
@@ -311,6 +312,7 @@ export async function capturePostgresRecoveryInventory(input: {
         [
           'PROVIDER_REVOCATION_CONFIRMED',
           'DELETION_PROVIDER_SIMULATED',
+          ...Object.values(appleDeletionTerminalEvents),
         ].includes(record.eventType)
       ) {
         revocations.push(record);

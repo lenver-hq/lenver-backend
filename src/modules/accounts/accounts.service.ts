@@ -1,4 +1,9 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+  transactionStateIsUncertain,
+} from '../../common/database/recovery-epoch-context';
 import {
   authorizeFinancialWrite,
   commitFinancialWrite,
@@ -73,8 +78,9 @@ export class AccountsService {
         ]),
       )
       .digest('hex');
-    const response = await retryDeadlockedOperation(async () => {
+    const response = await retryDeadlockedOperation(async (stopRetrying) => {
       const client = await this.db.getClient();
+      let commitAttempted = false;
       try {
         await beginAuthorizedTransaction(client);
         await authorizeFinancialWrite(client, userId, principal);
@@ -125,13 +131,16 @@ export class AccountsService {
             );
           result = account;
         }
+        commitAttempted = true;
         await commitFinancialWrite(client, principal);
         return result;
       } catch (error) {
-        await client.query('ROLLBACK');
+        await rollbackTransaction(client);
+        if (commitAttempted && transactionStateIsUncertain(client))
+          stopRetrying();
         throw error;
       } finally {
-        client.release();
+        releaseTransactionClient(client);
       }
     });
     await this.recoveryEvidence.confirm(

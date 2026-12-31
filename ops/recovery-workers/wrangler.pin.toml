@@ -1,0 +1,19 @@
+# Fill in the selected account and Staging environment before publishing.
+name = "lenver-staging-custody-k"
+main = "authorities.ts"
+compatibility_date = "2026-12-30"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+preview_urls = false
+
+[vars]
+AUTHORITY = "pin"
+ENVIRONMENT_ID = ""
+
+[[durable_objects.bindings]]
+name = "AUTHORITY_OBJECT"
+class_name = "RecoveryAuthority"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RecoveryAuthority"]

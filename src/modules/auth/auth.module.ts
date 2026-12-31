@@ -9,7 +9,11 @@ import { AppleRefreshTokenCipherService } from './apple-refresh-token-cipher.ser
 import { AppleTokenService } from './apple-token.service';
 import { AuthConfig } from './auth.config';
 import { AuthController } from './auth.controller';
-import { AuthGuard, DeletionAcceptanceGuard, IdentityGuard } from './auth.guard';
+import {
+  AuthGuard,
+  DeletionAcceptanceGuard,
+  IdentityGuard,
+} from './auth.guard';
 import { AuthRateLimitMiddleware } from './auth-rate-limit.middleware';
 import { IdentityEmailDelivery } from './identity-email-delivery';
 import { IdentityService } from './identity.service';
@@ -34,7 +38,14 @@ import { AuthService } from './auth.service';
     AppleTokenService,
     AppleRefreshTokenCipherService,
   ],
-  exports: [AuthConfig, AuthGuard, DeletionAcceptanceGuard, AuthService],
+  exports: [
+    AuthConfig,
+    AuthGuard,
+    DeletionAcceptanceGuard,
+    AuthService,
+    AppleTokenService,
+    AppleRefreshTokenCipherService,
+  ],
 })
 export class AuthModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {

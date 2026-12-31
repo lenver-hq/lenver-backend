@@ -1,4 +1,9 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  commitTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+} from '../../common/database/recovery-epoch-context';
 import {
   ConflictException,
   HttpException,
@@ -19,7 +24,6 @@ export async function lookupMvpReceipt<Receipt>(
   if (!principal || principal.userId !== holder)
     throw new UnauthorizedException();
   const client = await db.getClient();
-  let discard = false;
   try {
     await beginAuthorizedTransaction(
       client,
@@ -41,19 +45,15 @@ export async function lookupMvpReceipt<Receipt>(
       });
     }
     await sessionAuthority(client, principal, true);
-    await client.query('COMMIT');
+    await commitTransaction(client);
     return row?.response ?? null;
   } catch (error) {
-    try {
-      await client.query('ROLLBACK');
-    } catch {
-      discard = true;
-    }
+    await rollbackTransaction(client);
     if (error instanceof HttpException) throw error;
     throw new ServiceUnavailableException(
       'Receipt lookup temporarily unavailable',
     );
   } finally {
-    client.release(discard);
+    releaseTransactionClient(client);
   }
 }

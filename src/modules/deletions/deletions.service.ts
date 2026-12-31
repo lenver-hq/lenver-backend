@@ -2,6 +2,9 @@ import { RecoveryEpochService } from '../recovery/recovery-epoch';
 import {
   assertRecoveryFenceActive,
   beginAuthorizedTransaction,
+  commitTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
 } from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
@@ -26,14 +29,27 @@ import {
   RecoveryWriterEvidenceService,
   type DeletionWorkerStep,
 } from '../recovery/recovery-writer-evidence';
+import {
+  AppleDeletionRevocationService,
+  appleDeletionRevocationRequested,
+} from './apple-deletion-revocation.service';
 import { DeletionReauthenticationDto } from './deletion.dto';
 import { syntheticStagingRequested } from '../../common/synthetic-staging';
+import { portfolioStagingRequested, assertPortfolioConfiguration } from '../recovery/portfolio-staging-config';
 
 export type DeletionStatus = {
   requestId: string;
   status: 'accepted' | 'processing' | 'partial' | 'completed';
   dataStatus: 'pending' | 'complete';
-  providerStatus: 'pending' | 'simulated' | 'not_applicable';
+  providerStatus:
+    | 'pending'
+    | 'simulated'
+    | 'not_applicable'
+    | 'temporary_failure'
+    | 'indeterminate'
+    | 'revoked'
+    | 'no_credential'
+    | 'unconfirmed';
   acceptedAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -62,7 +78,7 @@ type DeletionWorkerWitness = {
   holder_id: string;
   provider_required: boolean;
   data_status: 'pending' | 'complete';
-  provider_status: 'pending' | 'simulated' | 'not_applicable';
+  provider_status: DeletionStatus['providerStatus'];
   status: 'accepted' | 'processing' | 'partial' | 'completed';
   provider_evidence_preserved: boolean;
   holder_present: boolean;
@@ -82,6 +98,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(DeletionsService.name);
   private timer?: NodeJS.Timeout;
   private running = false;
+  private stopping = false;
 
   constructor(
     private readonly db: IdentityDatabaseService,
@@ -91,9 +108,15 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     private readonly recoveryEvidence: RecoveryWriterEvidenceService = new RecoveryWriterEvidenceService(),
     private readonly deletionWorker: DeletionWorkerDatabaseService = db as unknown as DeletionWorkerDatabaseService,
     private readonly epochs?: RecoveryEpochService,
+    private readonly appleRevocation?: AppleDeletionRevocationService,
   ) {}
 
   onModuleInit(): void {
+    if (portfolioStagingRequested()) {
+      assertPortfolioConfiguration();
+      this.schedulePortfolioWork(0);
+      return;
+    }
     if (process.env.NODE_ENV === 'production' || syntheticStagingRequested())
       return;
     this.timer = setInterval(() => void this.processOne(), 1_000);
@@ -102,6 +125,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
+    this.stopping = true;
     if (this.timer) clearInterval(this.timer);
   }
 
@@ -109,7 +133,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     principal: AuthPrincipal,
     dto: DeletionReauthenticationDto,
   ): Promise<{ proofId: string; expiresIn: 300 }> {
-    this.requireSyntheticRuntime();
+    this.requireDeletionRuntime();
     const requestId = dto.requestId.toLowerCase();
     const terms = { action: 'delete_account', requestId };
     const requestHash = createHash('sha256')
@@ -218,7 +242,7 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     proofId: string,
     lookupProof: string,
   ): Promise<DeletionStatus> {
-    this.requireSyntheticRuntime();
+    this.requireDeletionRuntime();
     const { userId, familyId, authMethod, expiresAt } = principal;
     if (!authMethod || !familyId || !expiresAt || expiresAt <= Date.now()) {
       throw new ForbiddenException('Current session required');
@@ -298,7 +322,11 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     const witness = await this.acceptanceWitness(requestId, lookupHash);
     if (witness?.holder_id !== userId || !witness.result)
       throw new ServiceUnavailableException();
-    return this.confirmAcceptance(witness, witness.result);
+    try {
+      return await this.confirmAcceptance(witness, witness.result);
+    } finally {
+      if (portfolioStagingRequested()) this.schedulePortfolioWork(0);
+    }
   }
 
   async status(
@@ -422,7 +450,11 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
     return createHash('sha256').update(bytes).digest('hex');
   }
 
-  private requireSyntheticRuntime(): void {
+  private requireDeletionRuntime(): void {
+    if (portfolioStagingRequested()) {
+      assertPortfolioConfiguration();
+      return;
+    }
     if (process.env.NODE_ENV === 'production') {
       throw new ServiceUnavailableException(
         'Deletion is not enabled for production',
@@ -431,20 +463,52 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async processOne(): Promise<void> {
-    if (this.running || process.env.NODE_ENV === 'production') return;
+    if (this.running ||
+      (process.env.NODE_ENV === 'production' && !portfolioStagingRequested())) return;
     this.running = true;
     try {
       if (!(await this.recoveryAdmission.isWriterCovered('deletions.worker')))
         return;
       if (!this.epochs) return;
-      await this.epochs.withCurrent(() => {
+      await this.epochs.withCurrent(async () => {
         assertRecoveryFenceActive();
-        return this.processQueue();
+        await this.processQueue();
+        if (appleDeletionRevocationRequested() && !syntheticStagingRequested())
+          await this.appleRevocation?.processDue();
       });
     } catch {
       this.logger.warn('Deletion queue check unavailable');
     } finally {
       this.running = false;
+    }
+  }
+
+  // A durable queue in PostgreSQL supplies the next wake time. With no work,
+  // there is no polling that would keep the free database compute awake.
+  private schedulePortfolioWork(delay: number): void {
+    if (this.stopping) return;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.runPortfolioWork();
+    }, delay);
+    this.timer.unref();
+  }
+
+  private async runPortfolioWork(): Promise<void> {
+    try {
+      await this.processOne();
+      if (!this.epochs) throw new Error('Staging epoch unavailable');
+      const next = await this.epochs.withCurrent(async () => {
+        const { rows } = await this.db.query<{ next: Date | null }>(
+          'SELECT public.portfolio_staging_next_work_at() AS next',
+        );
+        return rows[0]?.next;
+      });
+      if (!this.timer && next)
+        this.schedulePortfolioWork(Math.min(86_400_000, Math.max(30_000, next.getTime() - Date.now())));
+    } catch {
+      if (!this.timer) this.schedulePortfolioWork(60_000);
     }
   }
 
@@ -658,13 +722,13 @@ export class DeletionsService implements OnModuleInit, OnModuleDestroy {
           mac,
         ],
       );
-      await client.query('COMMIT');
+      await commitTransaction(client);
       return row.result;
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await rollbackTransaction(client);
       throw error;
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 

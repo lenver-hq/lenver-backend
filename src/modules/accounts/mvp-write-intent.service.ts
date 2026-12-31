@@ -1,4 +1,8 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+} from '../../common/database/recovery-epoch-context';
 import {
   BadRequestException,
   ConflictException,
@@ -176,10 +180,10 @@ export class MvpWriteIntentService {
         terminalAt: row.terminal_at,
       };
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await rollbackTransaction(client);
       throw this.mapError(error);
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
   }
 
@@ -370,10 +374,10 @@ export class MvpWriteIntentService {
       }
       await commitFinancialWrite(client, principal);
     } catch (error) {
-      await client.query('ROLLBACK').catch(() => undefined);
+      await rollbackTransaction(client);
       throw this.mapError(error);
     } finally {
-      client.release();
+      releaseTransactionClient(client);
     }
     if (
       command === 'close' &&

@@ -2,6 +2,11 @@ import { generateKeyPairSync, type KeyObject } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { recoveryEpochContext } from '../../common/database/recovery-epoch-context';
+import {
+  WRITER_SOURCES,
+  type SignedWriterDisposition,
+} from './recovery-writer-disposition';
 import {
   LocalRecoveryEvidenceStore,
   digestDocument,
@@ -208,6 +213,78 @@ describe('RecoveryAdmissionService', () => {
     }
   });
 
+  it('admits direct writer disposition only when independently signed and bound to operator approval', async () => {
+    const { service } = await configuredService({
+      restoreDetected: false,
+      integratedWriters: INTEGRATED_RECOVERY_WRITERS,
+      writerDisposition: async () => disposition,
+      runtimeBinding: {
+        serviceId: 'srv-lab',
+        backendCommit: 'a'.repeat(40),
+        destinationId: 'fixture-origin',
+      },
+    });
+    const disposition = signDocument(
+      {
+        kind: 'lenver-writer-disposition-v1' as const,
+        environmentId: 'lab-01',
+        serviceId: 'srv-lab',
+        backendCommit: 'a'.repeat(40),
+        destinationId: 'fixture-origin',
+        fenceRevision: '1',
+        epoch: '1',
+        sourceGeneration: 'generation-1',
+        schemaMarker: 'schema-v1',
+        writerCoverageDigest: REQUIRED_RECOVERY_WRITER_DIGEST,
+        observedAt: new Date(now).toISOString(),
+        sources: WRITER_SOURCES.map((source) => ({
+          source,
+          disposition: 'FENCED' as const,
+          evidenceDigest: 'b'.repeat(64),
+        })),
+        keyId: keyIdFor(observationPublicKey),
+      },
+      observationPrivateKey,
+    );
+    const head = await evidenceStore.verify();
+    const epoch = {
+      epoch: '1',
+      fenceRevision: '1',
+      sourceGeneration: 'generation-1',
+      schemaMarker: 'schema-v1',
+      replayDigest: 'c'.repeat(64),
+      evidenceDigest: head.digest,
+    };
+    await expect(
+      recoveryEpochContext.run(epoch, () => service.isOpen()),
+    ).resolves.toBe(false);
+    const path = join(directory, 'authorization.json');
+    const authorization = JSON.parse(await readFile(path, 'utf8')) as Record<
+      string,
+      unknown
+    >;
+    delete authorization.signature;
+    await writeFile(
+      path,
+      JSON.stringify(
+        signDocument(
+          {
+            ...authorization,
+            writerDispositionDigest: digestDocument(disposition),
+          },
+          operatorPrivateKey,
+        ),
+      ),
+    );
+    await expect(
+      recoveryEpochContext.run(epoch, () => service.isOpen()),
+    ).resolves.toBe(true);
+    epoch.fenceRevision = '2';
+    await expect(
+      recoveryEpochContext.run(epoch, () => service.isOpen()),
+    ).resolves.toBe(false);
+  });
+
   it.each(['DIVERGENT', 'INCONCLUSIVE', 'CONFIRMED_LOST'] as const)(
     'keeps admission closed for a %s reconciliation item',
     async (reconciliationState) => {
@@ -282,6 +359,12 @@ describe('RecoveryAdmissionService', () => {
     restoreDetected: boolean;
     databaseReconciliationMarker?: boolean;
     integratedWriters?: readonly string[];
+    writerDisposition?: () => Promise<SignedWriterDisposition>;
+    runtimeBinding?: {
+      serviceId: string;
+      backendCommit: string;
+      destinationId: string;
+    };
     reconciliationState?:
       'PRESERVED' | 'CONFIRMED_LOST' | 'INCONCLUSIVE' | 'DIVERGENT';
   }): Promise<{
@@ -309,6 +392,8 @@ describe('RecoveryAdmissionService', () => {
         reconciliationPath: join(directory, 'reconciliation.json'),
         authorizationPath: join(directory, 'authorization.json'),
         operatorPublicKey,
+        writerDisposition: options.writerDisposition,
+        runtimeBinding: options.runtimeBinding,
         integratedWriters:
           options.integratedWriters ?? REQUIRED_RECOVERY_WRITERS,
         now: () => now,

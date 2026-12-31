@@ -1,4 +1,6 @@
 import { Injectable } from '@nestjs/common';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { AppleAuthError } from './apple-auth.errors';
 
 @Injectable()
@@ -34,6 +36,23 @@ export class AuthConfig {
   }
 
   get applePrivateKeyP8(): string {
+    const file = process.env.APPLE_PRIVATE_KEY_P8_FILE;
+    if (file !== undefined) {
+      if (!isAbsolute(file) || process.env.APPLE_PRIVATE_KEY_P8 !== undefined)
+        throw invalidAppleKeyReference();
+      let descriptor: number | undefined;
+      try {
+        descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+        const info = fstatSync(descriptor);
+        if (!info.isFile() || info.size < 1 || info.size > 16_384 || (info.mode & 0o022))
+          throw invalidAppleKeyReference();
+        return readFileSync(descriptor, 'utf8').replace(/\\n/g, '\n');
+      } catch {
+        throw invalidAppleKeyReference();
+      } finally {
+        if (descriptor !== undefined) closeSync(descriptor);
+      }
+    }
     const value = process.env.APPLE_PRIVATE_KEY_P8;
     if (!value || value.trim().length === 0) {
       throw new AppleAuthError(
@@ -93,6 +112,13 @@ export class AuthConfig {
 
     return value;
   }
+}
+
+function invalidAppleKeyReference(): AppleAuthError {
+  return new AppleAuthError(
+    'INVALID_APPLE_CONFIGURATION',
+    'Apple private key reference is invalid',
+  );
 }
 
 function invalidAppleEncryptionKey(): AppleAuthError {

@@ -48,6 +48,24 @@ describe('AuthService holder transaction deadlock retry', () => {
     expect(clients[1].release).toHaveBeenCalledTimes(1);
   });
 
+  it('discards the client and does not retry a failed commit', async () => {
+    const connection = client(() => false);
+    const failure = deadlock();
+    const query = connection.query as jest.Mock;
+    query.mockImplementation(async (sql: string) => {
+      if (sql === 'COMMIT') throw failure;
+      return { rows: [], rowCount: 0 };
+    });
+    const { auth, db } = serviceWithClients([connection]);
+    const work = jest.fn(async () => 'synthetic result');
+
+    await expect(auth.holderTransaction('synthetic-holder', work)).rejects.toBe(failure);
+    expect(db.getClient).toHaveBeenCalledTimes(1);
+    expect(work).toHaveBeenCalledTimes(1);
+    expect(query.mock.calls.slice(-2)).toEqual([['COMMIT'], ['ROLLBACK']]);
+    expect((connection.release as jest.Mock).mock.calls).toEqual([[true]]);
+  });
+
   it('stops after three complete transaction attempts', async () => {
     const clients = [client(() => true), client(() => true), client(() => true)];
     const { auth, db } = serviceWithClients(clients);

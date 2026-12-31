@@ -12,6 +12,8 @@ import type { App } from 'supertest/types';
 import { AppModule } from '../src/app.module';
 import { assertSyntheticStagingConfiguration } from '../src/common/synthetic-staging';
 import { AuthService } from '../src/modules/auth/auth.service';
+import { AppleDeletionRevocationService } from '../src/modules/deletions/apple-deletion-revocation.service';
+import { AppleTokenService } from '../src/modules/auth/apple-token.service';
 import { AppleRefreshTokenCipherService } from '../src/modules/auth/apple-refresh-token-cipher.service';
 import { RecoveryWriterEvidenceService } from '../src/modules/recovery/recovery-writer-evidence';
 import { RecoveryAdmissionService } from '../src/modules/recovery/recovery-admission';
@@ -22,6 +24,10 @@ import {
   beginAuthorizedTransaction,
   recoveryEpochContext,
 } from '../src/common/database/recovery-epoch-context';
+import {
+  linkRecoveryEvents,
+  type RecoverySnapshotRow,
+} from '../src/modules/recovery/recovery-event-links';
 import { digestDocument } from '../src/modules/recovery/recovery-evidence';
 import { recoveryReplayDigest } from '../src/modules/recovery/recovery-epoch-replay';
 import { readPostgresRecoveryProvenance } from '../src/modules/recovery/recovery-postgres-observer';
@@ -118,6 +124,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       'migrations/20261217_v6b_recovery_epoch.sql',
       'migrations/20261217_v6b_recovery_reopen.sql',
       'migrations/20261225_mvp_ofx_imports.sql',
+      'migrations/20261231_apple_account_deletion_revocation.sql',
     ]) {
       await pool.query(readFileSync(file, 'utf8'));
     }
@@ -863,9 +870,7 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       coverageStart: '2026-01-01T00:00:00Z',
       referenceZone: 'UTC',
     };
-    await postAs('/mvp/account/reserve', openingKey)
-      .send(opening)
-      .expect(200);
+    await postAs('/mvp/account/reserve', openingKey).send(opening).expect(200);
     const opened = await postAs('/mvp/account', openingKey)
       .send(opening)
       .expect(201);
@@ -924,8 +929,9 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
         ],
       })
       .expect(200);
-    expect(imported.body.items.map((item: { status: string }) => item.status))
-      .toEqual(['linked', 'imported']);
+    expect(
+      imported.body.items.map((item: { status: string }) => item.status),
+    ).toEqual(['linked', 'imported']);
     expect(imported.body.items[0].movementId).toBe(manualReceipt.body.id);
 
     const beforeDeletion = await pool.query<{
@@ -1309,6 +1315,239 @@ describeDatabase('Coordinated deletion and independent evidence', () => {
       covered.mockRestore();
     }
   });
+
+  it.each([['revoked'], ['no_credential'], ['unconfirmed']] as const)(
+    'projects Apple outcome %s with sealed evidence and token disposal',
+    async (expected) => {
+      const user = await holder();
+      const requestId = randomUUID();
+      const lookupProof = randomBytes(32).toString('base64url');
+      const identityId = randomUUID();
+      const providerCiphertext =
+        expected === 'no_credential'
+          ? null
+          : app
+              .get(AppleRefreshTokenCipherService)
+              .encrypt('synthetic-refresh', identityId);
+      await pool.query(
+        `INSERT INTO public.auth_identities
+        (id, user_id, provider, provider_subject, provider_refresh_token_ciphertext)
+       VALUES ($1, $2, 'apple', $3, $4)`,
+        [identityId, user.userId, `apple:${user.userId}`, providerCiphertext],
+      );
+      const token = user.bearer().token;
+      const proofId = (await reauthenticate(token, requestId).expect(201)).body
+        .proofId as string;
+      await accept(token, requestId, proofId, lookupProof).expect(202);
+
+      const env = {
+        clientId: process.env.APPLE_CLIENT_ID,
+        appleEnvironment: process.env.LENVER_APPLE_ENVIRONMENT,
+      };
+      process.env.APPLE_CLIENT_ID = 'com.ferrari.lenver.staging';
+      process.env.LENVER_APPLE_ENVIRONMENT = 'staging';
+      const worker = app.get(DeletionsService) as unknown as {
+        processOne(): Promise<void>;
+      };
+      const providerWorker = app.get(AppleDeletionRevocationService);
+      const issue = jest.spyOn(
+        app.get(AppleTokenService),
+        'revokeStagingRefreshToken',
+      );
+      const admission = jest
+        .spyOn(app.get(RecoveryAdmissionService), 'isWriterCovered')
+        .mockImplementation(async (writer) => writer === 'deletions.worker');
+      const runProvider = () =>
+        recoveryEpochContext.run(activeEpoch!, () =>
+          providerWorker.processDue(),
+        );
+      const makeDue = () =>
+        pool.query(
+          'UPDATE public.account_deletion_requests SET next_attempt_at = clock_timestamp() WHERE request_id = $1',
+          [requestId],
+        );
+      const readState = async () =>
+        (await status(requestId, lookupProof).expect(200)).body;
+      try {
+        await worker.processOne();
+        expect(await readState()).toMatchObject({
+          dataStatus: 'complete',
+          providerStatus: 'pending',
+        });
+        const {
+          rows: [{ environment }],
+        } = await pool.query<{ environment: string }>(
+          'SELECT public.lenver_contextual_environment() AS environment',
+        );
+        await providerWorker.assertConfigured(environment);
+        if (expected === 'revoked') {
+          issue
+            .mockResolvedValueOnce('temporary_failure')
+            .mockResolvedValueOnce('indeterminate')
+            .mockResolvedValueOnce('revoked');
+          await runProvider();
+          expect(await readState()).toMatchObject({
+            status: 'partial',
+            providerStatus: 'temporary_failure',
+          });
+          await runProvider();
+          expect(issue).toHaveBeenCalledTimes(1);
+          await makeDue();
+          await runProvider();
+          expect(await readState()).toMatchObject({
+            status: 'partial',
+            providerStatus: 'indeterminate',
+          });
+          await makeDue();
+
+          // Interrupt after independent publication and before projecting to SQL.
+          const evidenceService = evidence.evidence;
+          const authorize =
+            evidenceService.authorizeDeletionWorkerStep.bind(evidenceService);
+          const interrupted = jest
+            .spyOn(evidenceService, 'authorizeDeletionWorkerStep')
+            .mockImplementation(async (...args) => {
+              if (args[3] === 'apple_revoked')
+                throw new Error('interrupted before projection');
+              return authorize(...args);
+            });
+          try {
+            await expect(runProvider()).rejects.toThrow(
+              'interrupted before projection',
+            );
+          } finally {
+            interrupted.mockRestore();
+          }
+          expect(await readState()).toMatchObject({
+            status: 'partial',
+            providerStatus: 'indeterminate',
+          });
+        } else if (expected === 'unconfirmed') {
+          issue.mockResolvedValue('temporary_failure');
+          await runProvider();
+          // Simulate a purge acknowledged more than 24 hours ago.
+          await pool.query(
+            "UPDATE public.account_deletion_tombstones SET purge_evidence_recorded_at = clock_timestamp() - interval '25 hours' WHERE request_id = $1",
+            [requestId],
+          );
+        }
+        await Promise.all([runProvider(), runProvider()]);
+        const response = await readState();
+        expect(response).toMatchObject({
+          status: 'completed',
+          dataStatus: 'complete',
+          providerStatus: expected,
+        });
+        expect(issue).toHaveBeenCalledTimes(
+          expected === 'revoked' ? 3 : expected === 'unconfirmed' ? 1 : 0,
+        );
+        const result = await pool.query(
+          `SELECT r.provider_refresh_token_ciphertext IS NULL AND r.provider_refresh_token_identity_id IS NULL AS discarded,
+                t.apple_provider_status, t.apple_provider_event_digest
+           FROM public.account_deletion_requests r JOIN public.account_deletion_tombstones t USING (request_id)
+          WHERE r.request_id = $1`,
+          [requestId],
+        );
+        const ref = evidence.evidence.operationReference('deletions.accept', [
+          user.userId,
+          requestId,
+        ]);
+        const events = (await evidence.readRecords()).filter(
+          (event) =>
+            event.operationRef === ref &&
+            [
+              'DELETION_APPLE_REVOKED',
+              'DELETION_APPLE_NO_CREDENTIAL',
+              'DELETION_APPLE_UNCONFIRMED',
+            ].includes(event.eventType),
+        );
+        expect(events).toHaveLength(1);
+        expect(events[0].eventType).toBe(
+          `DELETION_APPLE_${expected.toUpperCase()}`,
+        );
+        expect(result.rows[0]).toEqual({
+          discarded: true,
+          apple_provider_status: expected,
+          apple_provider_event_digest: events[0].digest,
+        });
+        await runProvider();
+        expect(issue).toHaveBeenCalledTimes(
+          expected === 'revoked' ? 3 : expected === 'unconfirmed' ? 1 : 0,
+        );
+
+        const snapshotClient = await pool.connect();
+        const snapshot = await (async () => {
+          try {
+            await snapshotClient.query(
+              "BEGIN READ ONLY; SET LOCAL TIME ZONE 'UTC'",
+            );
+            const { rows } = await snapshotClient.query<RecoverySnapshotRow>(
+              `SELECT 'account_deletion_requests' AS dataset, 'request' AS "rowRef",
+                t.holder_id AS holder, (to_jsonb(r) - ARRAY['lookup_proof_hash', 'provider_refresh_token_ciphertext'])
+                  || jsonb_build_object('provider_refresh_token_ciphertext_present', false) AS data
+           FROM public.account_deletion_requests r JOIN public.account_deletion_tombstones t USING (request_id)
+          WHERE r.request_id = $1
+         UNION ALL
+         SELECT 'account_deletion_tombstones', 'tombstone', t.holder_id, to_jsonb(t)
+           FROM public.account_deletion_tombstones t WHERE t.request_id = $1`,
+              [requestId],
+            );
+            await snapshotClient.query('COMMIT');
+            return rows;
+          } finally {
+            snapshotClient.release();
+          }
+        })();
+        const records = (await evidence.readRecords()).filter(
+          (event) => event.operationRef === ref,
+        );
+        const project = (rows: RecoverySnapshotRow[]) =>
+          linkRecoveryEvents(records, rows, evidence.referenceKey, new Map());
+        expect(project(snapshot)).toEqual(
+          records.map((event) =>
+            expect.objectContaining({
+              eventId: event.eventId,
+              state: 'PRESERVED',
+            }),
+          ),
+        );
+        const stale = snapshot.map((row) =>
+          row.dataset === 'account_deletion_requests'
+            ? {
+                ...row,
+                data: {
+                  ...row.data,
+                  status: 'partial',
+                  provider_status: 'indeterminate',
+                  terminal_at: null,
+                },
+              }
+            : {
+                ...row,
+                data: {
+                  ...row.data,
+                  apple_provider_status: null,
+                  apple_provider_terminal_at: null,
+                  apple_provider_event_digest: null,
+                  apple_provider_had_credential: null,
+                },
+              },
+        );
+        expect(
+          project(stale).find((event) => event.eventId === events[0].eventId)
+            ?.state,
+        ).toBe('INCONCLUSIVE');
+      } finally {
+        issue.mockRestore();
+        admission.mockRestore();
+        if (env.clientId === undefined) delete process.env.APPLE_CLIENT_ID;
+        else process.env.APPLE_CLIENT_ID = env.clientId;
+        if (env.appleEnvironment === undefined)
+          delete process.env.LENVER_APPLE_ENVIRONMENT;
+        else process.env.LENVER_APPLE_ENVIRONMENT = env.appleEnvironment;
+      }
+    },
+  );
 
   it('purges Apple data locally while retaining encrypted revocation evidence as pending', async () => {
     const user = await holder();

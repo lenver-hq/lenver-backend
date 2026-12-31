@@ -56,12 +56,20 @@ export class AppleRefreshTokenCipherService {
         Buffer.from(`apple-refresh-token:${VERSION}:${authIdentityId}`, 'utf8'),
       );
       decipher.setAuthTag(tag);
-      const plaintext = Buffer.concat([
-        decipher.update(ciphertext),
-        decipher.final(),
-      ]).toString('utf8');
-      if (!plaintext) throw invalidEnvelope();
-      return plaintext;
+      const bytes = decipher.update(ciphertext);
+      let tail: Buffer | undefined;
+      let plaintext: Buffer | undefined;
+      try {
+        tail = decipher.final();
+        plaintext = Buffer.concat([bytes, tail]);
+        const token = plaintext.toString('utf8');
+        if (!token) throw invalidEnvelope();
+        return token;
+      } finally {
+        bytes.fill(0);
+        tail?.fill(0);
+        plaintext?.fill(0);
+      }
     } catch {
       throw invalidEnvelope();
     }

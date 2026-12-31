@@ -1,4 +1,9 @@
-import { beginAuthorizedTransaction } from '../../common/database/recovery-epoch-context';
+import {
+  beginAuthorizedTransaction,
+  releaseTransactionClient,
+  rollbackTransaction,
+  transactionStateIsUncertain,
+} from '../../common/database/recovery-epoch-context';
 import { lookupMvpReceipt } from '../accounts/mvp-receipt-lookup';
 import {
   authorizeFinancialWrite,
@@ -101,9 +106,10 @@ export class TransactionsService {
       hash,
       [hash, legacyHash],
     );
-    return retryDeadlockedOperation(async () => {
+    return retryDeadlockedOperation(async (stopRetrying) => {
       const client = await this.db.getClient();
       let committed = false;
+      let commitAttempted = false;
       try {
         await beginAuthorizedTransaction(client);
         await client.query("SET LOCAL lock_timeout = '3s'");
@@ -121,8 +127,10 @@ export class TransactionsService {
           [userId, key],
         );
         const commitAndConfirm = async (response: MvpTransactionReceipt) => {
+          commitAttempted = true;
           await commitFinancialWrite(client, principal);
           committed = true;
+          stopRetrying();
           if (!evidenceCovered) return response;
           const previousRevision = (BigInt(response.revision) - 1n).toString();
           await this.recoveryEvidence.confirm(
@@ -238,7 +246,9 @@ export class TransactionsService {
         );
         return await commitAndConfirm(response);
       } catch (error) {
-        if (!committed) await client.query('ROLLBACK');
+        if (!committed) await rollbackTransaction(client);
+        if (commitAttempted && transactionStateIsUncertain(client))
+          stopRetrying();
         const { code, constraint } = error as {
           code?: string;
           constraint?: string;
@@ -281,7 +291,7 @@ export class TransactionsService {
         }
         throw error;
       } finally {
-        client.release();
+        releaseTransactionClient(client);
       }
     });
   }
@@ -304,9 +314,10 @@ export class TransactionsService {
     const requestHashes = this.getCompatibleRequestHashes(dto);
     const operationRef = `transactions.create:${idempotencyKey}`;
 
-    return retryDeadlockedOperation(async () => {
+    return retryDeadlockedOperation(async (stopRetrying) => {
       const client = await this.db.getClient();
       let committed = false;
+      let commitAttempted = false;
 
       try {
         await beginAuthorizedTransaction(client);
@@ -343,8 +354,10 @@ export class TransactionsService {
           Boolean(existingIdempotencyKey),
         );
         const commitAndConfirm = async (response: TransactionResponseDto) => {
+          commitAttempted = true;
           await commitFinancialWrite(client, principal);
           committed = true;
+          stopRetrying();
           if (!evidenceCovered) return response;
           await this.recoveryEvidence.confirm(
             operationRef,
@@ -471,7 +484,9 @@ export class TransactionsService {
 
         return await commitAndConfirm(response);
       } catch (error) {
-        if (!committed) await client.query('ROLLBACK');
+        if (!committed) await rollbackTransaction(client);
+        if (commitAttempted && transactionStateIsUncertain(client))
+          stopRetrying();
 
         if (error instanceof HttpException) {
           throw error;
@@ -489,7 +504,7 @@ export class TransactionsService {
 
         throw error;
       } finally {
-        client.release();
+        releaseTransactionClient(client);
       }
     });
   }

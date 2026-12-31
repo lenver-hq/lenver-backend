@@ -52,7 +52,8 @@ describe('TransactionsService', () => {
 
   let service: TransactionsService;
   let query: jest.Mock<Promise<TestQueryResult>, [string, unknown[]?]>;
-  let release: jest.Mock<void, []>;
+  let release: jest.Mock<void, [discard?: boolean]>;
+  let confirm: jest.Mock;
   type TestClientQuery = (
     text: string,
     params?: unknown[],
@@ -64,7 +65,8 @@ describe('TransactionsService', () => {
 
   beforeEach(async () => {
     query = jest.fn<Promise<TestQueryResult>, [string, unknown[]?]>();
-    release = jest.fn<void, []>();
+    release = jest.fn<void, [discard?: boolean]>();
+    confirm = jest.fn().mockResolvedValue(undefined);
     getClient = jest
       .fn<Promise<{ query: TestClientQuery; release: typeof release }>, []>()
       .mockResolvedValue({
@@ -94,7 +96,7 @@ describe('TransactionsService', () => {
               expires: Date.now() + 15_000,
               mac: Buffer.alloc(32),
             }),
-            confirm: jest.fn().mockResolvedValue(undefined),
+            confirm,
           },
         },
       ],
@@ -151,6 +153,39 @@ describe('TransactionsService', () => {
     );
     expect(release).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['COMMIT', 'confirmation'])(
+    'does not retry a deadlock-coded failure at %s',
+    async (phase) => {
+      const requestHash = await getRequestHash();
+      getClient.mockClear();
+      release.mockClear();
+      confirm.mockClear();
+      query.mockReset();
+
+      // Use the retry classifier's code to verify that transaction phase takes precedence.
+      const failure = Object.assign(new Error('synthetic failure'), { code: '40P01' });
+      query
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [] })
+        .mockResolvedValueOnce({ rows: [{ response, request_hash: requestHash }] });
+      if (phase === 'COMMIT') {
+        query.mockRejectedValueOnce(failure).mockResolvedValueOnce({ rows: [] });
+      } else {
+        query.mockResolvedValueOnce({ rows: [] });
+        confirm.mockRejectedValueOnce(failure);
+      }
+
+      await expect(service.createTransaction(dto, idempotencyKey, userId))
+        .rejects.toBe(failure);
+      expect(getClient).toHaveBeenCalledTimes(1);
+      expect(query.mock.calls.filter(([sql]) => sql === 'COMMIT')).toHaveLength(1);
+      expect(query.mock.calls.filter(([sql]) => sql === 'ROLLBACK'))
+        .toHaveLength(phase === 'COMMIT' ? 1 : 0);
+      expect(confirm).toHaveBeenCalledTimes(phase === 'COMMIT' ? 0 : 1);
+      expect(release.mock.calls).toEqual([[phase === 'COMMIT' ? true : undefined]]);
+    },
+  );
 
   it('normalizes a legacy snake_case stored response on identical replay', async () => {
     const requestHash = await getRequestHash();

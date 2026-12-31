@@ -2,16 +2,82 @@
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
+-- This pin is supplied by the operator after verifying the external approval,
+-- the destination, and the disposition of every role. Never derive it from
+-- the target at application time. A trusted migrator remains a precondition.
+DO $$
+DECLARE
+  expected text := current_setting('lenver_p04.approved_catalog_sha256', true);
+  actual text;
+BEGIN
+  IF session_user <> current_user OR expected IS NULL OR expected !~ '^[0-9a-f]{64}$' THEN
+    RAISE EXCEPTION 'Approved authority catalog is required' USING ERRCODE = '42501';
+  END IF;
+  SELECT catalog_digest INTO STRICT actual FROM (
+    -- PostgreSQL >=16. No password verifier, secret, or customer row is read.
+    SELECT encode(sha256(convert_to(jsonb_build_object(
+      'database', (SELECT jsonb_build_array(oid, datname, datdba, datacl, datallowconn)
+        FROM pg_catalog.pg_database WHERE datname = current_database()),
+      'session_user', session_user,
+      'effective_role', current_user,
+      'server_version_num', current_setting('server_version_num'),
+      'roles', (SELECT jsonb_agg(jsonb_build_array(oid, rolname, rolsuper, rolinherit, rolcreaterole,
+        rolcreatedb, rolcanlogin, rolreplication, rolbypassrls, rolconnlimit,
+        extract(epoch FROM rolvaliduntil)::text, rolconfig) ORDER BY oid)
+        FROM pg_catalog.pg_roles),
+      'memberships', (SELECT coalesce(jsonb_agg(jsonb_build_array(roleid, member, grantor,
+        admin_option, inherit_option, set_option) ORDER BY roleid, member, grantor), '[]'::jsonb)
+        FROM pg_catalog.pg_auth_members),
+      'public_schema', (SELECT jsonb_build_array(oid, nspowner, nspacl)
+        FROM pg_catalog.pg_namespace WHERE nspname = 'public'),
+      'role_overrides', (SELECT coalesce(jsonb_agg(jsonb_build_array(setdatabase, setrole, setconfig) ORDER BY setdatabase, setrole), '[]'::jsonb)
+        FROM pg_catalog.pg_db_role_setting
+        WHERE setdatabase IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()))),
+      'public_acl', jsonb_build_object(
+        'tables', (SELECT jsonb_agg(jsonb_build_array(oid, relowner, relacl, relrowsecurity, relforcerowsecurity) ORDER BY oid)
+          FROM pg_catalog.pg_class WHERE relnamespace = 'public'::regnamespace),
+        'columns', (SELECT jsonb_agg(jsonb_build_array(attrelid, attnum, attacl) ORDER BY attrelid, attnum)
+          FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+          WHERE c.relnamespace = 'public'::regnamespace AND a.attacl IS NOT NULL),
+        'routines', (SELECT jsonb_agg(jsonb_build_array(oid, proowner, proacl, prosecdef, proconfig) ORDER BY oid)
+          FROM pg_catalog.pg_proc WHERE pronamespace = 'public'::regnamespace),
+        'defaults', (SELECT jsonb_agg(jsonb_build_array(oid, defaclrole, defaclnamespace, defaclobjtype, defaclacl) ORDER BY oid)
+          FROM pg_catalog.pg_default_acl WHERE defaclnamespace IN (0, 'public'::regnamespace))
+      ),
+      'role_dependencies', (SELECT coalesce(jsonb_agg(jsonb_build_array(dbid, classid, objid, objsubid, refobjid, deptype)
+        ORDER BY dbid, classid, objid, objsubid, refobjid, deptype), '[]'::jsonb)
+        FROM pg_catalog.pg_shdepend
+        WHERE refclassid = 'pg_catalog.pg_authid'::regclass
+          AND dbid IN (0, (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database())))
+    )::text, 'UTF8')), 'hex') AS catalog_digest
+  ) AS snapshot;
+  IF actual IS DISTINCT FROM expected THEN
+    RAISE EXCEPTION 'Unapproved authority catalog or destination' USING ERRCODE = '42501';
+  END IF;
+END
+$$;
+
 -- Groups are cluster-wide. Reuse an existing group only before any login has been provisioned.
 DO $$
 DECLARE
   role_name name;
+  migration_admin name := current_user;
 BEGIN
   FOREACH role_name IN ARRAY ARRAY[
     'lenver_finance', 'lenver_identity', 'lenver_proof_issuer', 'lenver_protected_effect'
   ] LOOP
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = role_name) THEN
-      EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+      IF role_name = 'lenver_protected_effect' THEN
+        CREATE ROLE lenver_p04_temporary_creator NOLOGIN CREATEROLE NOINHERIT
+          NOSUPERUSER NOCREATEDB NOREPLICATION NOBYPASSRLS;
+        EXECUTE format('GRANT lenver_p04_temporary_creator TO %I WITH SET TRUE, INHERIT FALSE', migration_admin);
+        SET LOCAL ROLE lenver_p04_temporary_creator;
+        CREATE ROLE lenver_protected_effect NOLOGIN;
+        EXECUTE format('GRANT lenver_protected_effect TO %I WITH ADMIN TRUE, SET TRUE, INHERIT TRUE', migration_admin);
+        RESET ROLE;
+      ELSE
+        EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+      END IF;
     ELSIF EXISTS (
       SELECT FROM pg_roles r WHERE r.rolname = role_name
         AND (r.rolcanlogin OR r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication
@@ -35,12 +101,6 @@ BEGIN
   IF (SELECT version FROM public.lenver_schema_version WHERE singleton)
       IS DISTINCT FROM '20261130_v4_contextual_reauth_guard' THEN
     RAISE EXCEPTION 'ER03-P04 requires the V4 contextual guard schema';
-  END IF;
-  IF EXISTS (
-    SELECT 1 FROM pg_roles WHERE rolcanlogin AND rolname <> current_user
-      AND rolname IS DISTINCT FROM legacy
-  ) THEN
-    RAISE EXCEPTION 'Unexpected login before provisioning the authority split';
   END IF;
   IF legacy = current_user THEN
     RAISE EXCEPTION 'The migration owner cannot be retired as an application login';
@@ -654,6 +714,7 @@ BEGIN
 END
 $$;
 REVOKE ALL ON FUNCTION public.recover_mvp_contextual_receipt(uuid,uuid,text,uuid,bigint,text,jsonb) FROM PUBLIC;
+GRANT CREATE ON SCHEMA public TO lenver_protected_effect;
 ALTER FUNCTION public.recover_mvp_contextual_receipt(uuid,uuid,text,uuid,bigint,text,jsonb) OWNER TO lenver_protected_effect;
 GRANT EXECUTE ON FUNCTION public.recover_mvp_contextual_receipt(uuid,uuid,text,uuid,bigint,text,jsonb) TO lenver_finance;
 

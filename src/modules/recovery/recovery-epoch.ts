@@ -62,7 +62,8 @@ export class RecoveryEpochService {
         )
           throw unavailable();
         entered = true;
-        await this.evidence.assertRecoveryEpochEvidence(current.evidenceDigest);
+        if (!current.localStaging)
+          await this.evidence.assertRecoveryEpochEvidence(current.evidenceDigest);
         return recoveryEpochContext.run(Object.freeze({ ...current }), work);
       });
       if (!entered) throw unavailable();

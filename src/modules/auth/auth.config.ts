@@ -2,6 +2,10 @@ import { Injectable } from '@nestjs/common';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { AppleAuthError } from './apple-auth.errors';
+import {
+  isAuthorizedRenderAppleSecret,
+  readRenderAppleSecretFile,
+} from './render-apple-secret-file';
 
 @Injectable()
 export class AuthConfig {
@@ -42,6 +46,8 @@ export class AuthConfig {
         throw invalidAppleKeyReference();
       let descriptor: number | undefined;
       try {
+        if (isAuthorizedRenderAppleSecret(file, process.env))
+          return readRenderAppleSecretFile();
         descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
         const info = fstatSync(descriptor);
         if (!info.isFile() || info.size < 1 || info.size > 16_384 || (info.mode & 0o022))

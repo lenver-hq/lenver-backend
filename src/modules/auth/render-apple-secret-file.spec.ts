@@ -161,6 +161,30 @@ projectionSuite('Render projected Apple secret', () => {
     },
   );
 
+  it.each(['0', '920365913', '4294967295'])(
+    'accepts the canonical uint32 generation suffix %s', (suffix) => {
+      const alternateGeneration = generation.replace(/\.\d+$/, '.' + suffix);
+      fs.renameSync(path.dirname(leaf), path.join(directory, alternateGeneration));
+      fs.unlinkSync(path.join(directory, '..data'));
+      fs.symlinkSync(alternateGeneration, path.join(directory, '..data'));
+      expect(readRenderAppleSecretFile(directory)).toBe(pem);
+
+      fs.unlinkSync(reference);
+      fs.symlinkSync(alternateGeneration + '/' + name, reference);
+      expect(readRenderAppleSecretFile(directory)).toBe(pem);
+    },
+  );
+
+  it.each(['0123456789', '4294967296', '12345678901'])(
+    'rejects an out-of-format generation suffix %s', (suffix) => {
+      const alternateGeneration = generation.replace(/\.\d+$/, '.' + suffix);
+      fs.renameSync(path.dirname(leaf), path.join(directory, alternateGeneration));
+      fs.unlinkSync(path.join(directory, '..data'));
+      fs.symlinkSync(alternateGeneration, path.join(directory, '..data'));
+      expect(() => readRenderAppleSecretFile(directory)).toThrow('Invalid secret generation');
+    },
+  );
+
   it('rejects a data link outside the generation format', () => {
     fs.unlinkSync(path.join(directory, '..data'));
     fs.symlinkSync('/etc', path.join(directory, '..data'));

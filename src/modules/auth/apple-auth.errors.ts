@@ -18,3 +18,12 @@ export class AppleAuthError extends Error {
     this.name = 'AppleAuthError';
   }
 }
+
+export class AppleSigningStartupError extends AppleAuthError {
+  constructor(
+    readonly stage: 'open' | 'generation' | 'metadata' | 'pem' | 'es256',
+    message: string,
+  ) {
+    super('INVALID_APPLE_CONFIGURATION', message);
+  }
+}

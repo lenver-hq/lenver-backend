@@ -1,7 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { AppleAuthError } from './apple-auth.errors';
+import { AppleAuthError, AppleSigningStartupError } from './apple-auth.errors';
 import {
   isAuthorizedRenderAppleSecret,
   readRenderAppleSecretFile,
@@ -53,7 +53,13 @@ export class AuthConfig {
         if (!info.isFile() || info.size < 1 || info.size > 16_384 || (info.mode & 0o022))
           throw invalidAppleKeyReference();
         return readFileSync(descriptor, 'utf8').replace(/\\n/g, '\n');
-      } catch {
+      } catch (error) {
+        if (error instanceof AppleSigningStartupError) {
+          throw new AppleSigningStartupError(
+            error.stage,
+            invalidAppleKeyReference().message,
+          );
+        }
         throw invalidAppleKeyReference();
       } finally {
         if (descriptor !== undefined) closeSync(descriptor);

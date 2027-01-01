@@ -4,7 +4,7 @@ import {
 } from './modules/deletions/apple-deletion-revocation.service';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
-import { ValidationPipe } from '@nestjs/common';
+import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import {
@@ -13,6 +13,7 @@ import {
   ProofIssuerDatabaseService,
 } from './common/database/database.service';
 import { AppModule } from './app.module';
+import { AppleSigningStartupError } from './modules/auth/apple-auth.errors';
 import { AppleClientSecretService } from './modules/auth/apple-client-secret.service';
 import {
   assertPortfolioConfiguration, portfolioStagingRequested,
@@ -76,14 +77,16 @@ async function bootstrap() {
     httpsOptions ? { httpsOptions } : {},
   );
   if (portfolioStagingRequested()) {
+    const logger = new Logger('StagingAppleStartup');
     try {
-      // Validate the protected key reference and P-256 signing locally.
-      // The generated short-lived value is never sent or logged.
-      app.get(AppleClientSecretService).generate();
-    } catch {
+      app.get(AppleClientSecretService).assertStartupSignature();
+    } catch (error) {
+      const stage = error instanceof AppleSigningStartupError ? error.stage : 'es256';
+      logger.error(JSON.stringify({ ok: false, stage }));
       await app.close();
       throw new Error('The protected Staging Apple key is invalid');
     }
+    logger.log(JSON.stringify({ ok: true, stage: 'es256' }));
   }
   app.useGlobalGuards(app.get(RecoveryAdmissionGuard));
 

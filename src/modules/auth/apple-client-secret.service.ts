@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
-import { createPrivateKey, KeyObject, sign } from 'crypto';
-import { AppleAuthError } from './apple-auth.errors';
+import { createPrivateKey, createPublicKey, KeyObject, sign, verify } from 'crypto';
+import { AppleSigningStartupError } from './apple-auth.errors';
 import { AuthConfig } from './auth.config';
 
 const APPLE_AUDIENCE = 'https://appleid.apple.com';
@@ -28,28 +28,42 @@ export class AppleClientSecretService {
       Buffer.from(`${header}.${payload}`, 'ascii'),
       { key: this.key(), dsaEncoding: 'ieee-p1363' },
     );
-    if (signature.length !== 64) throw invalidConfiguration();
+    if (signature.length !== 64) throw invalidConfiguration('es256');
     return `${header}.${payload}.${signature.toString('base64url')}`;
+  }
+
+  assertStartupSignature(): void {
+    const [header, payload, signature] = this.generate().split('.');
+    const valid = verify(
+      'sha256',
+      Buffer.from(`${header}.${payload}`, 'ascii'),
+      { key: createPublicKey(this.key()), dsaEncoding: 'ieee-p1363' },
+      Buffer.from(signature, 'base64url'),
+    );
+    if (!valid) throw invalidConfiguration('es256');
   }
 
   private key(): KeyObject {
     if (this.signingKey) return this.signingKey;
 
+    // Keep protected file validation errors distinct from PEM decoding errors.
+    const pem = this.config.applePrivateKeyP8;
+    let key: KeyObject;
     try {
-      const key = createPrivateKey(this.config.applePrivateKeyP8);
-      const curve = key.asymmetricKeyDetails?.namedCurve;
-      if (
-        key.asymmetricKeyType !== 'ec' ||
-        (curve !== 'prime256v1' && curve !== 'P-256')
-      ) {
-        throw new Error('Not a P-256 private key');
-      }
-      this.signingKey = key;
-      return key;
-    } catch (error) {
-      if (error instanceof AppleAuthError) throw error;
-      throw invalidConfiguration();
+      key = createPrivateKey(pem);
+    } catch {
+      throw invalidConfiguration('pem');
     }
+    const curve = key.asymmetricKeyDetails?.namedCurve;
+    if (
+      key.asymmetricKeyType !== 'ec' ||
+      (curve !== 'prime256v1' && curve !== 'P-256')
+    ) {
+      throw invalidConfiguration('es256');
+    }
+
+    this.signingKey = key;
+    return key;
   }
 }
 
@@ -57,9 +71,9 @@ function encodeJson(value: object): string {
   return Buffer.from(JSON.stringify(value)).toString('base64url');
 }
 
-function invalidConfiguration(): AppleAuthError {
-  return new AppleAuthError(
-    'INVALID_APPLE_CONFIGURATION',
+function invalidConfiguration(stage: 'pem' | 'es256'): AppleSigningStartupError {
+  return new AppleSigningStartupError(
+    stage,
     'Apple private key configuration is invalid',
   );
 }

@@ -8,10 +8,11 @@ import {
   readSync,
   type BigIntStats,
 } from 'node:fs';
+import { AppleSigningStartupError } from './apple-auth.errors';
 
 export const RENDER_APPLE_SECRET = '/etc/secrets/lenver-apple-staging.p8';
 const SECRET_NAME = 'lenver-apple-staging.p8';
-const GENERATION = /^\.\.\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2}\.\d{10}$/;
+const GENERATION = /^\.\.\d{4}_\d{2}_\d{2}_\d{2}_\d{2}_\d{2}\.(0|[1-9]\d{0,9})$/;
 const MAX_BYTES = 16_384;
 
 export function isAuthorizedRenderAppleSecret(
@@ -35,7 +36,7 @@ export function isAuthorizedRenderAppleSecret(
 export function readRenderAppleSecretFile(directory = '/etc/secrets'): string {
   if (process.platform !== 'linux' ||
       !/^\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(directory))
-    throw new Error('Invalid secret directory');
+    throw new AppleSigningStartupError('open', 'Invalid secret directory');
 
   const descriptors: number[] = [];
   const checks: Array<() => void> = [];
@@ -64,10 +65,13 @@ export function readRenderAppleSecretFile(directory = '/etc/secrets'): string {
         generation = readOwnedLink(descriptorPath(parent, '..data'), checks);
       } else {
         const suffix = '/' + SECRET_NAME;
-        if (!destination.endsWith(suffix)) throw new Error('Invalid secret link');
+        if (!destination.endsWith(suffix)) throw new AppleSigningStartupError('generation', 'Invalid secret link');
         generation = destination.slice(0, -suffix.length);
       }
-      if (!GENERATION.test(generation)) throw new Error('Invalid secret generation');
+      // AtomicWriter appends an unpadded decimal uint32 to the timestamp.
+      const generationName = GENERATION.exec(generation);
+      if (!generationName || Number(generationName[1]) > 0xffff_ffff)
+        throw new AppleSigningStartupError('generation', 'Invalid secret generation');
       const generationFd = openDirectory(
         descriptorPath(parent, generation), false, descriptors, checks,
       );
@@ -78,12 +82,12 @@ export function readRenderAppleSecretFile(directory = '/etc/secrets'): string {
     const before = lstatSync(leaf, { bigint: true });
     assertSecret(before);
     if (leaf === reference && !sameFile(referenceInfo, before))
-      throw new Error('Secret changed');
+      throw new AppleSigningStartupError('metadata', 'Secret changed');
     const fd = openSync(leaf, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     descriptors.push(fd);
     const opened = fstatSync(fd, { bigint: true });
     assertSecret(opened);
-    if (!sameFile(before, opened)) throw new Error('Secret changed');
+    if (!sameFile(before, opened)) throw new AppleSigningStartupError('metadata', 'Secret changed');
 
     // Bound the read even if the file grows after fstat.
     const bytes = Buffer.alloc(MAX_BYTES + 1);
@@ -96,13 +100,16 @@ export function readRenderAppleSecretFile(directory = '/etc/secrets'): string {
     const after = fstatSync(fd, { bigint: true });
     if (BigInt(length) !== opened.size || !sameFile(opened, after) ||
         !sameFile(after, lstatSync(leaf, { bigint: true })))
-      throw new Error('Secret changed');
+      throw new AppleSigningStartupError('metadata', 'Secret changed');
     for (const check of checks.reverse()) check();
 
     const pem = bytes.subarray(0, length).toString('utf8').replace(/\\n/g, '\n');
     if (!/^-----BEGIN PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END PRIVATE KEY-----\r?\n?$/.test(pem))
-      throw new Error('Invalid private key format');
+      throw new AppleSigningStartupError('pem', 'Invalid private key format');
     return pem;
+  } catch (error) {
+    if (error instanceof AppleSigningStartupError) throw error;
+    throw new AppleSigningStartupError('open', 'Could not read protected secret');
   } finally {
     for (const fd of descriptors.reverse()) closeSync(fd);
   }
@@ -127,11 +134,11 @@ function openDirectory(
   descriptors.push(fd);
   const opened = fstatSync(fd, { bigint: true });
   assertDirectory(opened, secretDirectory);
-  if (!sameIdentity(before, opened)) throw new Error('Directory changed');
+  if (!sameIdentity(before, opened)) throw new AppleSigningStartupError('metadata', 'Directory changed');
   checks.push(() => {
     const current = lstatSync(entry, { bigint: true });
     assertDirectory(current, secretDirectory);
-    if (!sameIdentity(opened, current)) throw new Error('Directory changed');
+    if (!sameIdentity(opened, current)) throw new AppleSigningStartupError('metadata', 'Directory changed');
   });
   return fd;
 }
@@ -143,7 +150,7 @@ function assertDirectory(info: BigIntStats, secretDirectory: boolean): void {
   const protectedMode = (permissions & 0o022n) === 0n ||
     (secretDirectory && permissions === 0o3777n);
   if (!info.isDirectory() || info.uid !== 0n || !protectedMode)
-    throw new Error('Unsafe secret directory');
+    throw new AppleSigningStartupError('metadata', 'Unsafe secret directory');
 }
 
 function readOwnedLink(
@@ -151,12 +158,12 @@ function readOwnedLink(
   checks: Array<() => void>,
   before: BigIntStats = lstatSync(entry, { bigint: true }),
 ): string {
-  if (!before.isSymbolicLink() || before.uid !== 0n) throw new Error('Unsafe secret link');
+  if (!before.isSymbolicLink() || before.uid !== 0n) throw new AppleSigningStartupError('metadata', 'Unsafe secret link');
   const destination = readlinkSync(entry);
   const check = () => {
     const current = lstatSync(entry, { bigint: true });
     if (!sameFile(before, current) || readlinkSync(entry) !== destination)
-      throw new Error('Secret link changed');
+      throw new AppleSigningStartupError('metadata', 'Secret link changed');
   };
   check();
   checks.push(check);
@@ -166,7 +173,7 @@ function readOwnedLink(
 function assertSecret(info: BigIntStats): void {
   if (!info.isFile() || info.uid !== 0n || info.nlink !== 1n ||
       (info.mode & 0o7022n) !== 0n || info.size < 1n || info.size > BigInt(MAX_BYTES))
-    throw new Error('Unsafe secret file');
+    throw new AppleSigningStartupError('metadata', 'Unsafe secret file');
 }
 
 function sameIdentity(a: BigIntStats, b: BigIntStats): boolean {

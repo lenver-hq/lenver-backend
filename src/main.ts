@@ -4,6 +4,7 @@ import {
 } from './modules/deletions/apple-deletion-revocation.service';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
+import type { NextFunction, Request, Response } from 'express';
 import { Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
@@ -163,6 +164,24 @@ async function bootstrap() {
       },
     }),
   );
+
+  // Public association metadata is served only by the admitted Portfolio runtime.
+  if (
+    portfolioStagingRequested() &&
+    process.env.RENDER_SERVICE_ID === 'srv-dcqun208v5cc73afhn3g'
+  ) {
+    app.use((request: Request, response: Response, next: NextFunction) => {
+      if (
+        request.method !== 'GET' ||
+        request.path !== '/.well-known/apple-app-site-association'
+      ) {
+        return next();
+      }
+      response.type('application/json').send({
+        webcredentials: { apps: ['4QUZ84UWG2.com.ferrari.lenver.staging'] },
+      });
+    });
+  }
 
   app.enableShutdownHooks();
 
